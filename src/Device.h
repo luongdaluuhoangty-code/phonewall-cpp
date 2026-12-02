@@ -43,7 +43,8 @@ public:
 
     void start();
     void stop();                                 // dừng hẳn (đợi luồng kết thúc)
-    void restart(const Quality &q);              // đổi độ nét: đóng phiên, tự mở lại
+    void restart(const Quality &q);
+    void kick();                                 // nối lại ngay (bỏ qua chờ)              // đổi độ nét: đóng phiên, tự mở lại
     Quality quality() const;
     bool wanted() const { return m_wanted; }
     bool controlReady() const;
@@ -68,6 +69,7 @@ signals:
     void status(const QString &text);
     void clipboard(const QString &text);
     void inputDropped(const QString &reason);
+    void logLine(const QString &text);
 
 private:
     void mainLoop();
@@ -87,6 +89,7 @@ private:
     QString m_model;
     std::atomic<bool> m_wanted{false};
     std::atomic<bool> m_restarting{false};
+    std::atomic<bool> m_kick{false};
     std::atomic<bool> m_quit{false};
     sock_t m_video = SOCK_INVALID;
     sock_t m_ctrl = SOCK_INVALID;

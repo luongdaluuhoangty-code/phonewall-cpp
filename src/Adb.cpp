@@ -25,6 +25,19 @@ QMutex g_cacheMutex;
 const int kScanPorts[] = {5037, 5039, 5040, 5041, 5042, 5043};
 } // namespace
 
+namespace {
+void logAdbError(const QString &msg)
+{
+    static QMutex m;
+    QMutexLocker l(&m);
+    QFile f(QCoreApplication::applicationDirPath() + "/logs/adb.log");
+    if (f.size() > 2 * 1024 * 1024)
+        f.remove();
+    if (f.open(QIODevice::Append | QIODevice::Text))
+        f.write((QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss ") + msg + "\n").toUtf8());
+}
+} // namespace
+
 namespace Adb {
 
 QString exe()
@@ -122,6 +135,10 @@ QStringList listDevices()
         if (port != 5037 && !Net::portOpen(port))
             continue;                                   // không tự bật server mới tranh máy
         Result r = run(QString(), {"-P", QString::number(port), "devices"}, 6000);
+        if (!QString::fromUtf8(r.out).contains("List of devices")) {
+            logAdbError(QString("adb -P %1 devices lỗi: %2 → thử lại").arg(port).arg(r.text().left(300)));
+            r = run(QString(), {"-P", QString::number(port), "devices"}, 15000);   // server đang khởi động lại
+        }
         const QStringList lines = QString::fromUtf8(r.out).split('\n');
         for (int i = 1; i < lines.size(); ++i) {
             const QStringList parts = lines[i].simplified().split(' ');

@@ -839,15 +839,23 @@ void MainWindow::refresh()
     QSet<QString> all(serials.begin(), serials.end());
     for (auto it = m_devices.begin(); it != m_devices.end(); ++it)
         all.insert(it.key());
+    int kicked = 0;
     for (const QString &s : serials) {
-        if (m_devices.contains(s))
+        if (m_devices.contains(s)) {
+            Device *d = m_devices[s];
+            if (d->wanted() && !d->controlReady()) {    // máy đang kẹt "chờ cắm lại" → nối lại ngay
+                d->kick();
+                ++kicked;
+            }
             continue;
+        }
         auto *d = new Device(s, m_nextPort++, startQuality(all.size()), this);
         connect(d, &Device::clipboard, this, [this, d](const QString &text) {
             QApplication::clipboard()->setText(text);
             log(QString("Copy từ %1: %2").arg(label(d), text.left(40)));
         });
         connect(d, &Device::inputDropped, this, [this, d](const QString &r) { onInputDropped(d, r); });
+        connect(d, &Device::logLine, this, [this, d](const QString &t) { log(label(d) + ": " + t); });
         m_devices[s] = d;
         auto *t = new Tile(d, this);
         t->view->setFixedWidthMode(m_size->value());
@@ -866,6 +874,8 @@ void MainWindow::refresh()
     }
     relayout();
     log(QString("%1 máy · adb: %2").arg(m_devices.size()).arg(Adb::exe()));
+    if (kicked)
+        log(QString("Nối lại ngay %1 máy đang mất kết nối").arg(kicked));
     if (!m_active && !m_tiles.isEmpty()) {
         QStringList keys = m_tiles.keys();
         keys.sort();

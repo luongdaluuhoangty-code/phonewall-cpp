@@ -120,6 +120,13 @@ void Device::stop()
         m_thread.join();
 }
 
+void Device::kick()
+{
+    m_kick = true;                                      // đang chờ máy → thử nối lại ngay
+    m_restarting = true;
+    closeSockets();
+}
+
 void Device::restart(const Quality &q)
 {
     {
@@ -150,11 +157,13 @@ void Device::mainLoop()
 void Device::mainLoopInner()
 {
     while (m_wanted) {
+        QString lastErr;
         try {
             launch();                                   // mở phiên + chạy tới khi rớt / đổi độ nét
         } catch (const std::exception &e) {
+            lastErr = QString::fromStdString(e.what());
             if (m_wanted && !m_restarting)
-                emit status(QStringLiteral("Lỗi: ") + QString::fromStdString(e.what()));
+                emit status(QStringLiteral("Lỗi: ") + lastErr);
         }
         cleanup();
         Adb::run(serial, {"forward", "--remove", QString("tcp:%1").arg(m_localPort)}, 5000);
@@ -164,19 +173,28 @@ void Device::mainLoopInner()
             m_restarting = false;
             continue;
         }
+        if (!lastErr.isEmpty())
+            emit logLine(QStringLiteral("mất kết nối: ") + lastErr);
         // rớt → nối lại: đợi máy có trong adb, đợi Android khởi động xong
         emit status(QStringLiteral("Mất kết nối - đang nối lại..."));
         sleepMs(1000);
         bool shown = false;
-        while (m_wanted && !Adb::listDevicesCached().contains(serial)) {
+        for (int waited = 0; m_wanted && !m_kick; ++waited) {
+            if (Adb::listDevicesCached().contains(serial))
+                break;
+            // danh sách adb có thể trả rỗng tạm thời (adb server khởi động lại) → hỏi thẳng máy
+            if (waited % 4 == 3 && Adb::run(serial, {"get-state"}, 8000).text().endsWith("device"))
+                break;
             if (!shown) {
                 emit status(QStringLiteral("Máy đã rút - chờ cắm lại..."));
+                emit logLine(QStringLiteral("adb không thấy máy - chờ cắm lại (bấm Quét máy để thử nối lại ngay)"));
                 shown = true;
             }
             sleepMs(1000);
         }
+        m_kick = false;
         shown = false;
-        for (int i = 0; i < 60 && m_wanted; ++i) {
+        for (int i = 0; i < 60 && m_wanted && !m_kick; ++i) {
             if (Adb::shell(serial, "getprop sys.boot_completed", 6000).endsWith("1"))
                 break;
             if (!shown) {

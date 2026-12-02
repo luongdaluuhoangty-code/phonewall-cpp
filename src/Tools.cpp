@@ -303,6 +303,37 @@ Outcome resetDisplay(const QString &serial)
     return {true, QString("về mặc định: %1x%2 · %3dpi").arg(now.w).arg(now.h).arg(now.dpi)};
 }
 
+QStringList launchableApps(const QString &serial)
+{
+    QSet<QString> pk;
+    // Android 7+: liệt kê app có biểu tượng ngoài màn hình chính
+    const QString out = Adb::shell(serial, "cmd package query-activities --brief -a android.intent.action.MAIN "
+                                           "-c android.intent.category.LAUNCHER 2>/dev/null", 20000);
+    for (const QString &l : out.split('\n')) {
+        const QString t = l.trimmed();
+        if (t.contains('/') && !t.contains(' '))
+            pk.insert(t.section('/', 0, 0));
+    }
+    if (pk.isEmpty())                                     // máy cũ: app người dùng cài
+        for (const QString &p : userPackages(serial))
+            pk.insert(p);
+    QStringList list = pk.values();
+    list.sort();
+    return list;
+}
+
+Outcome launchApp(const QString &serial, const QString &pkg, bool fresh)
+{
+    QString cmd = "input keyevent 224; ";
+    if (fresh)
+        cmd += "am force-stop " + shQuote(pkg) + "; sleep 0.3; ";      // mở lại từ đầu → mọi máy cùng màn hình
+    cmd += "monkey -p " + shQuote(pkg) + " -c android.intent.category.LAUNCHER 1";
+    const QString out = Adb::shell(serial, cmd, 20000);
+    if (out.contains("No activities found") || out.contains("monkey aborted"))
+        return {false, "máy không có app này"};
+    return {true, "đã mở " + pkg};
+}
+
 Outcome wake(const QString &serial)
 {
     Adb::shell(serial, "input keyevent 224; sleep 0.5; wm dismiss-keyguard");

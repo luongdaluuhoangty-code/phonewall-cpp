@@ -43,6 +43,10 @@ Display readDisplay(const QString &serial);
 Outcome setDisplay(const QString &serial, const Display &d, bool setFont);
 Outcome resetDisplay(const QString &serial);
 
+// App: danh sách app mở được (có biểu tượng) + mở app từ màn hình chính của app
+QStringList launchableApps(const QString &serial);
+Outcome launchApp(const QString &serial, const QString &pkg, bool fresh);
+
 // Shell: bọc chuỗi trong nháy đơn an toàn
 QString shQuote(const QString &s);
 

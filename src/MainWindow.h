@@ -205,6 +205,7 @@ private:
     void wakeDevices();
     void reconnectBad();
     void syncDisplayDialog();
+    void launchAppDialog();
     // Mạng USB
     void openNetWindow();
     void updateNetBadges();

@@ -10,6 +10,7 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDialogButtonBox>
+#include <QListWidget>
 #include <QDockWidget>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -661,6 +662,8 @@ void MainWindow::buildUi()
     amenu->addAction("🧦 Điền proxy vào SocksDroid (app đã mở sẵn)...", this, &MainWindow::proxyDialog);
     apkBtn->setMenu(amenu);
     tb->addWidget(apkBtn);
+    tb->addAction("📲 Mở app", this, &MainWindow::launchAppDialog)
+        ->setToolTip("Mở cùng 1 app trên mọi máy đang đồng bộ (không phụ thuộc icon nằm đâu) → các máy cùng 1 màn hình");
     tb->addAction("🌐 Mạng USB", this, &MainWindow::openNetWindow)
         ->setToolTip("Cấp mạng cho điện thoại qua cáp USB, mỗi máy 1 proxy (thay NetLink)");
     auto *diagBtn = new QToolButton;
@@ -1979,4 +1982,59 @@ void MainWindow::syncDisplayDialog()
                  d->restart(d->quality());          // mở lại phiên hình theo kích thước mới
                  return r;
              }, 10);
+}
+
+// ---------------------------------------------------------------- mở app đồng loạt
+void MainWindow::launchAppDialog()
+{
+    Device *src = m_active;
+    if (!src) {
+        log("Hãy click chọn 1 máy trước");
+        return;
+    }
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    QStringList apps = Tools::launchableApps(src->serial);
+    QApplication::restoreOverrideCursor();
+    if (apps.isEmpty()) {
+        log("Không đọc được danh sách app của máy");
+        return;
+    }
+    QSettings st("PhoneWall", "PhoneWall");
+    const QString last = st.value("last_app").toString();
+    QDialog dlg(this);
+    dlg.setWindowTitle("Mở app đồng loạt");
+    dlg.resize(460, 520);
+    auto *v = new QVBoxLayout(&dlg);
+    v->addWidget(new QLabel(QString("App trên %1 — gõ để lọc:").arg(label(src))));
+    auto *filter = new QLineEdit;
+    filter->setPlaceholderText("vd: facebook, tiktok, zalo, chrome...");
+    v->addWidget(filter);
+    auto *list = new QListWidget;
+    list->addItems(apps);
+    v->addWidget(list, 1);
+    if (const auto f = list->findItems(last, Qt::MatchExactly); !f.isEmpty())
+        list->setCurrentItem(f.first());
+    connect(filter, &QLineEdit::textChanged, &dlg, [list](const QString &t) {
+        for (int i = 0; i < list->count(); ++i)
+            list->item(i)->setHidden(!t.isEmpty() && !list->item(i)->text().contains(t, Qt::CaseInsensitive));
+    });
+    auto *fresh = new QCheckBox("Mở lại từ đầu (tắt app rồi mở) → mọi máy cùng màn hình đầu của app");
+    fresh->setChecked(st.value("app_fresh", "true").toString() == "true");
+    v->addWidget(fresh);
+    auto *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    bb->button(QDialogButtonBox::Ok)->setText("Mở trên các máy");
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    connect(list, &QListWidget::itemDoubleClicked, &dlg, &QDialog::accept);
+    v->addWidget(bb);
+    if (dlg.exec() != QDialog::Accepted || !list->currentItem())
+        return;
+    const QString pkg = list->currentItem()->text();
+    const bool fr = fresh->isChecked();
+    st.setValue("last_app", pkg);
+    st.setValue("app_fresh", fr ? "true" : "false");
+    QList<Device *> devs = targets(src);
+    if (devs.isEmpty())
+        devs = {src};
+    runBatch("Mở " + pkg, devs, [pkg, fr](Device *d) { return Tools::launchApp(d->serial, pkg, fr); }, 10);
 }

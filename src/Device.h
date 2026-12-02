@@ -44,7 +44,8 @@ public:
     void start();
     void stop();                                 // dừng hẳn (đợi luồng kết thúc)
     void restart(const Quality &q);
-    void kick();                                 // nối lại ngay (bỏ qua chờ)              // đổi độ nét: đóng phiên, tự mở lại
+    void kick();
+    QString phase() const;                       // đang ở bước nào (để báo lỗi rõ hơn)                                 // nối lại ngay (bỏ qua chờ)              // đổi độ nét: đóng phiên, tự mở lại
     Quality quality() const;
     bool wanted() const { return m_wanted; }
     bool controlReady() const;
@@ -79,6 +80,7 @@ private:
     void ctrlReadLoop(sock_t s);
     void senderLoop();
     void cleanup();
+    void setPhase(const QString &p);
     void closeSockets();
     void send(std::string data, bool droppable = false);
     sock_t connectServer(bool first, class QProcess *proc);
@@ -87,6 +89,7 @@ private:
     mutable std::mutex m_mtx;                    // bảo vệ m_quality, m_model, socket
     Quality m_quality;
     QString m_model;
+    QString m_phase;
     std::atomic<bool> m_wanted{false};
     std::atomic<bool> m_restarting{false};
     std::atomic<bool> m_kick{false};

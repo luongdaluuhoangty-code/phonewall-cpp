@@ -1048,6 +1048,9 @@ void MainWindow::updateDisplaySizes()
         if (now - it->second >= wait) {
             m_autoSince.remove(d->serial);
             d->restart(want);
+            log(QString("%1: đổi nét %2 → %3 (%4 hình/s)").arg(label(d))
+                    .arg(cur.maxSize ? QString("%1p").arg(cur.maxSize) : QString("gốc"))
+                    .arg(want.maxSize ? QString("%1p").arg(want.maxSize) : QString("gốc")).arg(want.fps));
         }
     }
 }

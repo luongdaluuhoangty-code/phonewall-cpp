@@ -120,8 +120,21 @@ void Device::stop()
         m_thread.join();
 }
 
+void Device::setPhase(const QString &p)
+{
+    std::lock_guard<std::mutex> l(m_mtx);
+    m_phase = p;
+}
+
+QString Device::phase() const
+{
+    std::lock_guard<std::mutex> l(m_mtx);
+    return m_phase;
+}
+
 void Device::kick()
 {
+    setPhase(QStringLiteral("đang nối lại"));
     m_kick = true;                                      // đang chờ máy → thử nối lại ngay
     m_restarting = true;
     closeSockets();
@@ -129,6 +142,7 @@ void Device::kick()
 
 void Device::restart(const Quality &q)
 {
+    setPhase(QStringLiteral("đang đổi độ nét"));
     {
         std::lock_guard<std::mutex> l(m_mtx);
         m_quality = q;
@@ -187,6 +201,7 @@ void Device::mainLoopInner()
                 break;
             if (!shown) {
                 emit status(QStringLiteral("Máy đã rút - chờ cắm lại..."));
+                setPhase(QStringLiteral("adb không thấy máy"));
                 emit logLine(QStringLiteral("adb không thấy máy - chờ cắm lại (bấm Quét máy để thử nối lại ngay)"));
                 shown = true;
             }
@@ -199,6 +214,7 @@ void Device::mainLoopInner()
                 break;
             if (!shown) {
                 emit status(QStringLiteral("Máy đang khởi động..."));
+                setPhase(QStringLiteral("máy đang khởi động"));
                 shown = true;
             }
             sleepMs(2000);
@@ -236,9 +252,11 @@ sock_t Device::connectServer(bool first, QProcess *proc)
 void Device::launch()
 {
     emit status(QStringLiteral("Đang kết nối..."));
+    setPhase(QStringLiteral("đang chờ lượt mở phiên"));
     vidW = 0;
     vidH = 0;
     auto slot = std::make_unique<LaunchSlot>();         // chỉ giữ suất lúc MỞ phiên
+    setPhase(QStringLiteral("đang mở phiên"));
     const QString dir = QCoreApplication::applicationDirPath();
     const QString serverFile = dir + "/scrcpy-server";
     if (!QFileInfo::exists(serverFile))
@@ -292,6 +310,7 @@ void Device::launch()
     if (codecId == 0 || codecId == 1)
         throw err(QStringLiteral("server tắt video / lỗi cấu hình"));
     emit status(QString("%1 (%2)").arg(model, serial));
+    setPhase(QStringLiteral("đã kết nối nhưng chưa có hình"));
     slot.reset();                                       // mở xong → nhả suất cho máy khác
 
     // phiên đang chạy: giữ proc sống tới khi videoLoop kết thúc
@@ -328,6 +347,7 @@ void Device::videoLoop()
         if (ptsFlags & kFlagSession) {                  // kích thước màn hình mới (xoay máy...)
             vidW = int(be32(hdr + 4));
             vidH = int(be32(hdr + 8));
+            setPhase(QStringLiteral("đang chạy"));
             continue;
         }
         if (size > 32 * 1024 * 1024)
@@ -465,7 +485,7 @@ void Device::touch(int action, double nx, double ny)
     }
     if (!w || !h || !ready) {
         if (action == ACTION_DOWN)
-            emit inputDropped(m_wanted ? QStringLiteral("chưa kết nối xong") : QStringLiteral("đã ngắt kết nối"));
+            emit inputDropped(m_wanted ? QStringLiteral("chưa kết nối xong (%1)").arg(phase()) : QStringLiteral("đã ngắt kết nối"));
         return;
     }
     const int x = std::clamp(int(nx * w), 0, w - 1);
@@ -489,7 +509,7 @@ void Device::key(int keycode, int meta)
     {
         std::lock_guard<std::mutex> l(m_mtx);
         if (m_ctrl == SOCK_INVALID) {
-            emit inputDropped(QStringLiteral("chưa kết nối xong"));
+            emit inputDropped(QStringLiteral("chưa kết nối xong (%1)").arg(phase()));
             return;
         }
     }

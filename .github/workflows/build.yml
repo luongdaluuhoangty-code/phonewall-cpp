@@ -19,8 +19,17 @@ jobs:
 
       - name: Tải FFmpeg
         shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $url = "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n7.1-latest-win64-lgpl-shared-7.1.zip"
+          $h = @{ Authorization = "Bearer $env:GH_TOKEN" }
+          $rel = Invoke-RestMethod -Headers $h https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest
+          $names = $rel.assets | ForEach-Object { $_.name } | Where-Object { $_ -match 'win64-lgpl-shared' -and $_ -match '\.zip$' }
+          Write-Host "Có: $($names -join ', ')"
+          $pick = $names | Where-Object { $_ -match '^ffmpeg-n\d' } | Sort-Object -Descending | Select-Object -First 1
+          if (-not $pick) { $pick = $names | Select-Object -First 1 }
+          Write-Host "Dùng: $pick"
+          $url = ($rel.assets | Where-Object { $_.name -eq $pick }).browser_download_url
           Invoke-WebRequest $url -OutFile ffmpeg.zip
           Expand-Archive ffmpeg.zip -DestinationPath ffmpeg_tmp
           $d = Get-ChildItem ffmpeg_tmp | Select-Object -First 1

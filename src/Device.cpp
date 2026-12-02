@@ -1,0 +1,506 @@
+#include "Device.h"
+#include "Adb.h"
+#include "VideoDecoder.h"
+
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QFileInfo>
+#include <QProcess>
+#include <QRandomGenerator>
+
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+
+namespace {
+
+const char *kServerVersion = "5.0.1";
+const char *kDeviceServerPath = "/data/local/tmp/scrcpy-server.jar";
+const quint64 kFlagSession = 1ULL << 63;
+const quint64 kFlagConfig = 1ULL << 62;
+enum { MSG_KEY = 0, MSG_TEXT = 1, MSG_TOUCH = 2, MSG_GET_CLIPBOARD = 8, MSG_SET_CLIPBOARD = 9 };
+enum { DEV_MSG_CLIPBOARD = 0, DEV_MSG_ACK_CLIPBOARD = 1, DEV_MSG_UHID = 2 };
+
+std::atomic<bool> g_gpuAllowed{true};       // GPU lỗi 1 lần → tắt cho mọi máy
+
+// Tối đa 3 máy mở phiên cùng lúc (10 máy cắm lại không làm nghẽn USB/adb)
+std::mutex g_launchMtx;
+std::condition_variable g_launchCv;
+int g_launching = 0;
+struct LaunchSlot {
+    LaunchSlot()
+    {
+        std::unique_lock<std::mutex> l(g_launchMtx);
+        g_launchCv.wait(l, [] { return g_launching < 3; });
+        ++g_launching;
+    }
+    ~LaunchSlot()
+    {
+        {
+            std::lock_guard<std::mutex> l(g_launchMtx);
+            --g_launching;
+        }
+        g_launchCv.notify_one();
+    }
+};
+
+void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+qint64 nowMs() { return QDateTime::currentMSecsSinceEpoch(); }
+
+quint32 be32(const char *p)
+{
+    const auto *u = reinterpret_cast<const unsigned char *>(p);
+    return (quint32(u[0]) << 24) | (quint32(u[1]) << 16) | (quint32(u[2]) << 8) | quint32(u[3]);
+}
+quint64 be64(const char *p) { return (quint64(be32(p)) << 32) | be32(p + 4); }
+
+void put8(std::string &s, int v) { s.push_back(char(v & 0xFF)); }
+void put16(std::string &s, int v) { put8(s, v >> 8); put8(s, v); }
+void put32(std::string &s, qint64 v) { put16(s, int((v >> 16) & 0xFFFF)); put16(s, int(v & 0xFFFF)); }
+void put64(std::string &s, qint64 v) { put32(s, (v >> 32) & 0xFFFFFFFF); put32(s, v & 0xFFFFFFFF); }
+
+std::runtime_error err(const QString &m) { return std::runtime_error(m.toStdString()); }
+
+} // namespace
+
+Device::Device(const QString &serial_, int localPort, const Quality &q, QObject *parent)
+    : QObject(parent), serial(serial_), m_localPort(localPort), m_quality(q)
+{
+    m_sendThread = std::thread([this] { senderLoop(); });
+}
+
+Device::~Device()
+{
+    stop();
+    m_quit = true;
+    m_qcv.notify_all();
+    if (m_sendThread.joinable())
+        m_sendThread.join();
+}
+
+QString Device::model() const
+{
+    std::lock_guard<std::mutex> l(m_mtx);
+    return m_model;
+}
+
+Quality Device::quality() const
+{
+    std::lock_guard<std::mutex> l(m_mtx);
+    return m_quality;
+}
+
+bool Device::controlReady() const
+{
+    std::lock_guard<std::mutex> l(m_mtx);
+    return m_ctrl != SOCK_INVALID && (vidW > 0 || frameW > 0);
+}
+
+void Device::start()
+{
+    if (m_thread.joinable()) {
+        if (m_wanted)
+            return;
+        m_thread.join();
+    }
+    m_wanted = true;
+    m_thread = std::thread([this] { mainLoop(); });
+}
+
+void Device::stop()
+{
+    m_wanted = false;
+    closeSockets();
+    if (m_thread.joinable())
+        m_thread.join();
+}
+
+void Device::restart(const Quality &q)
+{
+    {
+        std::lock_guard<std::mutex> l(m_mtx);
+        m_quality = q;
+    }
+    m_restarting = true;
+    closeSockets();
+}
+
+void Device::closeSockets()
+{
+    std::lock_guard<std::mutex> l(m_mtx);
+    Net::shutdownSock(m_video);
+    Net::shutdownSock(m_ctrl);
+}
+
+// ---------------------------------------------------------------- vòng đời
+void Device::mainLoop()
+{
+    while (m_wanted) {
+        try {
+            launch();                                   // mở phiên + chạy tới khi rớt / đổi độ nét
+        } catch (const std::exception &e) {
+            if (m_wanted && !m_restarting)
+                emit status(QStringLiteral("Lỗi: ") + QString::fromStdString(e.what()));
+        }
+        cleanup();
+        Adb::run(serial, {"forward", "--remove", QString("tcp:%1").arg(m_localPort)}, 5000);
+        if (!m_wanted)
+            break;
+        if (m_restarting) {
+            m_restarting = false;
+            continue;
+        }
+        // rớt → nối lại: đợi máy có trong adb, đợi Android khởi động xong
+        emit status(QStringLiteral("Mất kết nối - đang nối lại..."));
+        sleepMs(1000);
+        bool shown = false;
+        while (m_wanted && !Adb::listDevicesCached().contains(serial)) {
+            if (!shown) {
+                emit status(QStringLiteral("Máy đã rút - chờ cắm lại..."));
+                shown = true;
+            }
+            sleepMs(1000);
+        }
+        shown = false;
+        for (int i = 0; i < 60 && m_wanted; ++i) {
+            if (Adb::shell(serial, "getprop sys.boot_completed", 6000).endsWith("1"))
+                break;
+            if (!shown) {
+                emit status(QStringLiteral("Máy đang khởi động..."));
+                shown = true;
+            }
+            sleepMs(2000);
+        }
+    }
+}
+
+sock_t Device::connectServer(bool first, QProcess *proc)
+{
+    const qint64 deadline = nowMs() + 20000;
+    while (nowMs() < deadline) {
+        if (!m_wanted || m_restarting)
+            throw err("đã dừng");
+        if (proc->waitForFinished(0))
+            throw err(QStringLiteral("scrcpy-server dừng (xem logs\\scrcpy_%1.log)").arg(serial));
+        sock_t s = Net::connectLocal(m_localPort);
+        if (s == SOCK_INVALID) {
+            sleepMs(200);
+            continue;
+        }
+        if (!first)
+            return s;
+        Net::setRecvTimeout(s, 5000);
+        char dummy;
+        if (Net::recvAll(s, &dummy, 1)) {                // byte giả = server đã sẵn sàng
+            Net::setRecvTimeout(s, 0);
+            return s;
+        }
+        Net::closeSock(s);
+        sleepMs(200);
+    }
+    throw err(QStringLiteral("server không phản hồi"));
+}
+
+void Device::launch()
+{
+    emit status(QStringLiteral("Đang kết nối..."));
+    vidW = 0;
+    vidH = 0;
+    auto slot = std::make_unique<LaunchSlot>();         // chỉ giữ suất lúc MỞ phiên
+    const QString dir = QCoreApplication::applicationDirPath();
+    const QString serverFile = dir + "/scrcpy-server";
+    if (!QFileInfo::exists(serverFile))
+        throw err(QStringLiteral("thiếu file scrcpy-server cạnh PhoneWall.exe"));
+    // chỉ chép server khi máy chưa có / khác bản
+    const QString remoteSize = Adb::shell(serial, QString("stat -c %s %1 2>/dev/null").arg(kDeviceServerPath), 10000);
+    if (remoteSize != QString::number(QFileInfo(serverFile).size())) {
+        Adb::Result r = Adb::run(serial, {"push", serverFile, kDeviceServerPath}, 60000);
+        if (r.code != 0)
+            throw err(QStringLiteral("push lỗi: ") + r.text().right(120));
+    }
+    const quint32 scid = QRandomGenerator::global()->bounded(1, 0x7FFFFFFF);
+    const QString scidHex = QString("%1").arg(scid, 8, 16, QChar('0'));
+    Adb::run(serial, {"forward", QString("tcp:%1").arg(m_localPort), "localabstract:scrcpy_" + scidHex}, 10000);
+    const Quality q = quality();
+
+    QProcess proc;
+    Adb::hideWindow(proc);
+    QDir().mkpath(dir + "/logs");
+    proc.setStandardOutputFile(dir + QString("/logs/scrcpy_%1.log").arg(serial));
+    proc.setProcessChannelMode(QProcess::MergedChannels);
+    QStringList args = Adb::base(serial);
+    args << "shell" << QString("CLASSPATH=%1").arg(kDeviceServerPath) << "app_process" << "/"
+         << "com.genymobile.scrcpy.Server" << kServerVersion << "scid=" + scidHex << "tunnel_forward=true"
+         << "audio=false" << "control=true" << "video_codec=h264" << QString("max_size=%1").arg(q.maxSize)
+         << QString("video_bit_rate=%1").arg(q.bitrate) << QString("max_fps=%1").arg(q.fps) << "stay_awake=true"
+         << "cleanup=true" << "log_level=info" << "clipboard_autosync=true";
+    proc.start(Adb::exe(), args);
+    if (!proc.waitForStarted(5000))
+        throw err(QStringLiteral("không chạy được adb"));
+
+    sock_t video = connectServer(true, &proc);
+    sock_t ctrl = connectServer(false, &proc);
+    {
+        std::lock_guard<std::mutex> l(m_mtx);
+        m_video = video;
+        m_ctrl = ctrl;
+    }
+    m_ctrlThread = std::thread([this, ctrl] { ctrlReadLoop(ctrl); });
+
+    char name[64];
+    char codec[4];
+    if (!Net::recvAll(video, name, 64) || !Net::recvAll(video, codec, 4))
+        throw err(QStringLiteral("mất kết nối khi bắt đầu"));
+    const QString model = QString::fromUtf8(name, int(strnlen(name, 64)));
+    {
+        std::lock_guard<std::mutex> l(m_mtx);
+        m_model = model;
+    }
+    const quint32 codecId = be32(codec);
+    if (codecId == 0 || codecId == 1)
+        throw err(QStringLiteral("server tắt video / lỗi cấu hình"));
+    emit status(QString("%1 (%2)").arg(model, serial));
+    slot.reset();                                       // mở xong → nhả suất cho máy khác
+
+    // phiên đang chạy: giữ proc sống tới khi videoLoop kết thúc
+    videoLoop();
+    proc.kill();
+    proc.waitForFinished(2000);
+    throw err(QStringLiteral("mất kết nối"));
+}
+
+void Device::videoLoop()
+{
+    sock_t video;
+    {
+        std::lock_guard<std::mutex> l(m_mtx);
+        video = m_video;
+    }
+    if (video == SOCK_INVALID)
+        return;
+    const Quality q = quality();
+    VideoDecoder dec;
+    const bool wantHw = g_gpuAllowed && (q.maxSize == 0 || q.maxSize >= 720);
+    if (!dec.open(wantHw))
+        throw err(QStringLiteral("không mở được bộ giải mã"));
+    gpu = dec.usingHw();
+
+    std::string config, buf;
+    qint64 lastEmit = 0;
+    char hdr[12];
+    while (m_wanted && !m_restarting) {
+        if (!Net::recvAll(video, hdr, 12))
+            return;
+        const quint64 ptsFlags = be64(hdr);
+        const quint32 size = be32(hdr + 8);
+        if (ptsFlags & kFlagSession) {                  // kích thước màn hình mới (xoay máy...)
+            vidW = int(be32(hdr + 4));
+            vidH = int(be32(hdr + 8));
+            continue;
+        }
+        if (size > 32 * 1024 * 1024)
+            return;
+        buf.resize(size);
+        if (size && !Net::recvAll(video, &buf[0], int(size)))
+            return;
+        if (ptsFlags & kFlagConfig) {                   // SPS/PPS
+            config = buf;
+            continue;
+        }
+        if (!config.empty()) {
+            buf.insert(0, config);
+            config.clear();
+        }
+        const bool ok = dec.decode(reinterpret_cast<const uint8_t *>(buf.data()), int(buf.size()), [&](AVFrame *f) {
+            ++nDecoded;
+            frameW = f->width;
+            frameH = f->height;
+            const int dw = dispW, dh = dispH;
+            if (dw <= 0 || dh <= 0)
+                return;                                 // máy đang ẩn: chỉ giải mã
+            const qint64 t = nowMs();
+            if (frameBusy && t - lastEmit < 500)
+                return;                                 // giao diện chưa vẽ kịp → bỏ khung (không dồn trễ)
+            QImage img = dec.toImage(f, dw, dh);
+            if (img.isNull())
+                return;
+            frameBusy = true;
+            lastEmit = t;
+            ++nShown;
+            emit frame(img);
+        });
+        if (!ok && dec.usingHw()) {                     // GPU lỗi → tắt GPU, mở lại phiên bằng CPU
+            g_gpuAllowed = false;
+            m_restarting = true;
+            return;
+        }
+    }
+}
+
+void Device::cleanup()
+{
+    {
+        std::lock_guard<std::mutex> l(m_mtx);
+        Net::shutdownSock(m_video);
+        Net::shutdownSock(m_ctrl);
+    }
+    if (m_ctrlThread.joinable())
+        m_ctrlThread.join();
+    std::lock_guard<std::mutex> l(m_mtx);
+    Net::closeSock(m_video);
+    Net::closeSock(m_ctrl);
+    m_video = m_ctrl = SOCK_INVALID;
+    std::lock_guard<std::mutex> lq(m_qmtx);
+    m_queue.clear();                                    // bỏ thao tác cũ, không gửi nhầm sang phiên mới
+}
+
+// ---------------------------------------------------------------- điều khiển
+void Device::ctrlReadLoop(sock_t s)
+{
+    char t;
+    while (Net::recvAll(s, &t, 1)) {
+        if (t == DEV_MSG_CLIPBOARD) {
+            char n4[4];
+            if (!Net::recvAll(s, n4, 4))
+                return;
+            quint32 n = be32(n4);
+            if (n > 16 * 1024 * 1024)
+                return;
+            std::string text(n, '\0');
+            if (n && !Net::recvAll(s, &text[0], int(n)))
+                return;
+            emit clipboard(QString::fromUtf8(text.data(), int(text.size())));
+        } else if (t == DEV_MSG_ACK_CLIPBOARD) {
+            char b[8];
+            if (!Net::recvAll(s, b, 8))
+                return;
+        } else if (t == DEV_MSG_UHID) {
+            char b[4];
+            if (!Net::recvAll(s, b, 4))
+                return;
+            int n = (quint8(b[2]) << 8) | quint8(b[3]);
+            std::string skip(n, '\0');
+            if (n && !Net::recvAll(s, &skip[0], n))
+                return;
+        } else {
+            return;
+        }
+    }
+}
+
+void Device::senderLoop()
+{
+    while (true) {
+        std::string data;
+        {
+            std::unique_lock<std::mutex> l(m_qmtx);
+            m_qcv.wait(l, [this] { return m_quit || !m_queue.empty(); });
+            if (m_quit)
+                return;
+            data = std::move(m_queue.front());
+            m_queue.pop_front();
+        }
+        sock_t s;
+        {
+            std::lock_guard<std::mutex> l(m_mtx);
+            s = m_ctrl;
+        }
+        if (s != SOCK_INVALID && !Net::sendAll(s, data.data(), int(data.size())))
+            emit inputDropped(QStringLiteral("lỗi gửi lệnh - đang mất kết nối"));
+    }
+}
+
+void Device::send(std::string data, bool droppable)
+{
+    std::lock_guard<std::mutex> l(m_qmtx);
+    if (droppable && m_queue.size() > 30)
+        return;                                         // máy chậm: bỏ bớt điểm kéo, giữ chạm/nhả
+    m_queue.push_back(std::move(data));
+    m_qcv.notify_one();
+}
+
+void Device::touch(int action, double nx, double ny)
+{
+    int w = vidW, h = vidH;
+    if (!w) {
+        w = frameW;
+        h = frameH;
+    }
+    bool ready;
+    {
+        std::lock_guard<std::mutex> l(m_mtx);
+        ready = m_ctrl != SOCK_INVALID;
+    }
+    if (!w || !h || !ready) {
+        if (action == ACTION_DOWN)
+            emit inputDropped(m_wanted ? QStringLiteral("chưa kết nối xong") : QStringLiteral("đã ngắt kết nối"));
+        return;
+    }
+    const int x = std::clamp(int(nx * w), 0, w - 1);
+    const int y = std::clamp(int(ny * h), 0, h - 1);
+    std::string m;
+    put8(m, MSG_TOUCH);
+    put8(m, action);
+    put64(m, -2);                                       // POINTER_FINGER
+    put32(m, x);
+    put32(m, y);
+    put16(m, w);
+    put16(m, h);
+    put16(m, action == ACTION_UP ? 0 : 0xFFFF);
+    put32(m, 0);
+    put32(m, 0);
+    send(std::move(m), action == ACTION_MOVE);
+}
+
+void Device::key(int keycode, int meta)
+{
+    {
+        std::lock_guard<std::mutex> l(m_mtx);
+        if (m_ctrl == SOCK_INVALID) {
+            emit inputDropped(QStringLiteral("chưa kết nối xong"));
+            return;
+        }
+    }
+    for (int action : {ACTION_DOWN, ACTION_UP}) {
+        std::string m;
+        put8(m, MSG_KEY);
+        put8(m, action);
+        put32(m, keycode);
+        put32(m, 0);
+        put32(m, meta);
+        send(std::move(m));
+    }
+}
+
+void Device::text(const QString &s)
+{
+    const QByteArray b = s.toUtf8();
+    std::string m;
+    put8(m, MSG_TEXT);
+    put32(m, b.size());
+    m.append(b.constData(), size_t(b.size()));
+    send(std::move(m));
+}
+
+void Device::setClipboard(const QString &s, bool paste)
+{
+    const QByteArray b = s.toUtf8();
+    std::string m;
+    put8(m, MSG_SET_CLIPBOARD);
+    put64(m, ++m_clipSeq);
+    put8(m, paste ? 1 : 0);
+    put32(m, b.size());
+    m.append(b.constData(), size_t(b.size()));
+    send(std::move(m));
+}
+
+void Device::getClipboard(int copyKey)
+{
+    std::string m;
+    put8(m, MSG_GET_CLIPBOARD);
+    put8(m, copyKey);
+    send(std::move(m));
+}

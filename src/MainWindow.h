@@ -1,0 +1,187 @@
+// MainWindow.h — giao diện PhoneWall: lưới máy, khung máy to, nhóm, đồng bộ, đo hiệu năng.
+#pragma once
+#include "Device.h"
+#include "Store.h"
+
+#include <QCheckBox>
+#include <QComboBox>
+#include <QFrame>
+#include <QHash>
+#include <QImage>
+#include <QLabel>
+#include <QMainWindow>
+#include <QPlainTextEdit>
+#include <QPointer>
+#include <QScrollArea>
+#include <QSlider>
+#include <QSpinBox>
+#include <QSplitter>
+#include <QWidget>
+
+#include <atomic>
+#include <thread>
+
+class MainWindow;
+class QGridLayout;
+
+// Vẽ màn hình 1 máy + nhận chuột/bàn phím
+class ScreenView : public QWidget
+{
+    Q_OBJECT
+public:
+    ScreenView(Device *d, MainWindow *w, QSize minSize, QWidget *parent = nullptr);
+    Device *device() const { return m_dev; }
+    void setFixedWidthMode(int w);              // ô nhỏ: rộng cố định, cao theo tỉ lệ máy
+    QImage image() const { return m_img; }
+    void setImage(const QImage &img) { m_img = img; update(); }
+signals:
+    void resized();
+public slots:
+    void onFrame(const QImage &img);
+protected:
+    void paintEvent(QPaintEvent *) override;
+    void mousePressEvent(QMouseEvent *e) override;
+    void mouseMoveEvent(QMouseEvent *e) override;
+    void mouseReleaseEvent(QMouseEvent *e) override;
+    void keyPressEvent(QKeyEvent *e) override;
+private:
+    QRect target() const;
+    bool norm(const QPointF &p, double &nx, double &ny) const;
+    void applySize(bool force = false);
+    double aspect() const;
+    Device *m_dev;
+    MainWindow *m_wall;
+    QImage m_img;
+    int m_fixedW = 0;
+    double m_ratio = 0;
+};
+
+class Tile : public QFrame
+{
+    Q_OBJECT
+public:
+    Tile(Device *d, MainWindow *w);
+    Device *device;
+    ScreenView *view;
+    QCheckBox *check;
+    QLabel *num, *groupLbl, *title;
+    void setIndex(int i);
+    void setGroup(const QString &name, const QString &color);
+    void setActive(bool on);
+    void flashWarn();
+    void refreshTitle();
+    QString statusText;
+private:
+    void fit();
+    MainWindow *m_wall;
+};
+
+class FocusPanel : public QFrame
+{
+    Q_OBJECT
+public:
+    explicit FocusPanel(MainWindow *w);
+    void setDevice(Device *d, const QImage &first);
+    Device *device() const { return m_dev; }
+    ScreenView *view() const { return m_view; }
+    void refreshTitle();
+private:
+    MainWindow *m_wall;
+    Device *m_dev = nullptr;
+    ScreenView *m_view = nullptr;
+    QLabel *m_title, *m_hint;
+    class QVBoxLayout *m_holder;
+};
+
+class BigWindow : public QWidget
+{
+    Q_OBJECT
+public:
+    BigWindow(Device *d, MainWindow *w);
+    Device *device;
+    ScreenView *view;
+    void refreshTitle();
+};
+
+class MainWindow : public QMainWindow
+{
+    Q_OBJECT
+public:
+    MainWindow();
+    ~MainWindow() override;
+
+    // phát lệnh (đồng bộ)
+    QList<Device *> targets(Device *source) const;
+    void dispatchTouch(Device *src, int action, double nx, double ny);
+    void dispatchKey(Device *src, int keycode, int meta = 0);
+    void dispatchText(Device *src, const QString &text);
+    bool handleKey(QKeyEvent *e, Device *dev);
+    void setActive(Device *d);
+    void openBig(Device *d);
+    void renameDevice(Device *d);
+    QString label(Device *d) const;
+    void log(const QString &msg);
+    Device *active() const { return m_active; }
+
+signals:
+    void hotplug();
+    void logLine(const QString &msg);
+
+protected:
+    bool eventFilter(QObject *o, QEvent *e) override;
+    void closeEvent(QCloseEvent *e) override;
+
+private slots:
+    void refresh();
+    void relayout();
+    void updateDisplaySizes();
+    void updateStats();
+    void onInputDropped(Device *d, const QString &reason);
+
+private:
+    void buildUi();
+    Quality startQuality(int nTotal) const;
+    int autoCols() const;
+    void checkAll(bool v);
+    // nhóm
+    void reloadGroupCombo(const QString &select = {});
+    void groupSelected();
+    QString currentGroup() const;
+    QString groupOf(const QString &serial) const;
+    QString groupColor(const QString &name) const;
+    void createGroup();
+    void updateGroup();
+    void deleteGroup();
+    QStringList checkedSerials() const;
+    void pasteToPhone();
+    void copyFromPhone(int key);
+    void refreshNames();
+
+    QHash<QString, Device *> m_devices;
+    QHash<QString, Tile *> m_tiles;
+    QList<QPointer<BigWindow>> m_bigs;
+    Device *m_active = nullptr;
+    Groups::List m_groups;
+
+    QCheckBox *m_sync, *m_onlyGroup, *m_focusOn;
+    QComboBox *m_quality, *m_groupCombo;
+    QSlider *m_size;
+    QSpinBox *m_cols;
+    QWidget *m_gridHost;
+    QGridLayout *m_grid;
+    QScrollArea *m_scroll;
+    QSplitter *m_splitter;
+    FocusPanel *m_focus;
+    QPlainTextEdit *m_log;
+    QLabel *m_stats;
+    int m_lastCols = -1;
+    int m_nextPort = 27200;
+
+    QHash<QString, QPair<Quality, qint64>> m_autoSince;
+    QHash<QString, qint64> m_dropWarned;
+    qint64 m_statsT = 0;
+    long long m_statsDec = 0, m_statsShown = 0;
+
+    std::atomic<bool> m_quit{false};
+    std::thread m_hotplugThread;
+};

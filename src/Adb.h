@@ -1,0 +1,27 @@
+// Adb.h — gọi adb.exe (cùng adb với toolclick/bản Python), quét máy trên nhiều cổng adb server.
+#pragma once
+#include <QByteArray>
+#include <QString>
+#include <QStringList>
+
+class QProcess;
+
+namespace Adb {
+
+struct Result {
+    int code = -1;
+    QByteArray out;
+    QByteArray err;
+    QString text() const { return QString::fromUtf8(out + err).trimmed(); }
+};
+
+QString exe();                                    // đường dẫn adb.exe đang dùng
+QStringList base(const QString &serial);          // [-P cổng] -s serial
+void hideWindow(QProcess &p);                     // không bật cửa sổ đen
+Result run(const QString &serial, const QStringList &args, int timeoutMs = 20000);
+QString shell(const QString &serial, const QString &cmd, int timeoutMs = 20000);
+QStringList listDevices();                        // quét 5037 + 5039..5043 (chỉ cổng đang có server)
+QStringList listDevicesCached(int maxAgeMs = 1500);
+int portOf(const QString &serial);
+
+} // namespace Adb

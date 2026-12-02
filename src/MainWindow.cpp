@@ -1,0 +1,1195 @@
+#include "MainWindow.h"
+#include "Adb.h"
+
+#include <QAction>
+#include <QApplication>
+#include <QClipboard>
+#include <QCloseEvent>
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDockWidget>
+#include <QFileInfo>
+#include <QGridLayout>
+#include <QHBoxLayout>
+#include <QInputDialog>
+#include <QKeyEvent>
+#include <QMenu>
+#include <QMessageBox>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPushButton>
+#include <QSettings>
+#include <QShortcut>
+#include <QStatusBar>
+#include <QTimer>
+#include <QToolBar>
+#include <QVBoxLayout>
+#include <QWheelEvent>
+
+#include <algorithm>
+#include <cmath>
+#include <functional>
+#include <vector>
+
+namespace {
+
+const QStringList kGroupColors = {"#e53935", "#1e88e5", "#43a047", "#fb8c00", "#8e24aa",
+                                  "#00897b", "#6d4c41", "#d81b60", "#3949ab", "#7cb342"};
+const char *kAuto = "Tự động (khuyên dùng)";
+
+struct Preset { const char *name; Quality q; };
+const Preset kPresets[] = {
+    {"Thấp (480p)", {480, 1000000, 20}},
+    {"Vừa (720p)", {720, 2500000, 25}},
+    {"Cao (1080p)", {1080, 5000000, 30}},
+    {"Gốc", {0, 8000000, 30}},
+};
+
+// Bậc nét Tự động: (cạnh dài hiển thị tối đa, thông số)
+struct Tier { int limit; Quality q; };
+const Tier kTiers[] = {
+    {300, {320, 400000, 12}},
+    {500, {480, 800000, 15}},
+    {800, {720, 2000000, 24}},
+    {1000000000, {1080, 5000000, 30}},
+};
+const Quality kIdle = {320, 250000, 3};      // máy khuất > 15 giây: gần như nghỉ
+
+Quality autoTier(int longSide, int nDevices)
+{
+    if (longSide <= 0)
+        return kIdle;
+    Quality q = kTiers[3].q;
+    for (const Tier &t : kTiers)
+        if (longSide <= t.limit) {
+            q = t.q;
+            break;
+        }
+    if (q.maxSize <= 480) {                       // càng nhiều máy, ô nhỏ càng ít hình/giây
+        if (nDevices > 60) {
+            q.fps = std::min(q.fps, 8);
+            q.bitrate = int(q.bitrate * 0.7);
+        } else if (nDevices > 30) {
+            q.fps = std::min(q.fps, 10);
+            q.bitrate = int(q.bitrate * 0.8);
+        }
+    }
+    return q;
+}
+
+qint64 nowMs() { return QDateTime::currentMSecsSinceEpoch(); }
+
+// Bộ lọc sự kiện dùng lambda (khỏi phải tạo lớp con cho QLabel)
+class LambdaFilter : public QObject
+{
+public:
+    LambdaFilter(QObject *parent, std::function<bool(QEvent *)> f) : QObject(parent), m_f(std::move(f)) {}
+    bool eventFilter(QObject *, QEvent *e) override { return m_f(e); }
+private:
+    std::function<bool(QEvent *)> m_f;
+};
+
+QPushButton *keyButton(const QString &text, const QString &tip, QWidget *parent)
+{
+    auto *b = new QPushButton(text, parent);
+    b->setToolTip(tip);
+    return b;
+}
+
+} // namespace
+
+// =====================================================================================
+// ScreenView
+// =====================================================================================
+ScreenView::ScreenView(Device *d, MainWindow *w, QSize minSize, QWidget *parent)
+    : QWidget(parent), m_dev(d), m_wall(w)
+{
+    setMinimumSize(minSize);
+    setAttribute(Qt::WA_OpaquePaintEvent);
+    setFocusPolicy(Qt::ClickFocus);
+    connect(d, &Device::frame, this, &ScreenView::onFrame);
+}
+
+double ScreenView::aspect() const
+{
+    int w = m_dev->vidW, h = m_dev->vidH;
+    if (!w || !h) {
+        w = m_dev->frameW;
+        h = m_dev->frameH;
+    }
+    if (w && h)
+        return double(h) / w;                      // theo màn hình THẬT → ô không co giãn liên tục
+    if (!m_img.isNull())
+        return double(m_img.height()) / m_img.width();
+    return 2.0;
+}
+
+void ScreenView::applySize(bool force)
+{
+    if (!m_fixedW)
+        return;
+    const double r = aspect();
+    if (!force && m_ratio > 0 && std::fabs(r - m_ratio) < 0.01)
+        return;
+    m_ratio = r;
+    setFixedSize(m_fixedW, std::max(40, int(std::lround(m_fixedW * r))));
+    emit resized();
+}
+
+void ScreenView::setFixedWidthMode(int w)
+{
+    m_fixedW = w;
+    applySize(true);
+}
+
+void ScreenView::onFrame(const QImage &img)
+{
+    m_dev->frameBusy = false;
+    if (!isVisible())
+        return;
+    m_img = img;
+    if (m_fixedW)
+        applySize();
+    update();
+}
+
+QRect ScreenView::target() const
+{
+    if (m_img.isNull())
+        return {};
+    QSize s = m_img.size().scaled(size(), Qt::KeepAspectRatio);
+    return QRect((width() - s.width()) / 2, (height() - s.height()) / 2, s.width(), s.height());
+}
+
+void ScreenView::paintEvent(QPaintEvent *)
+{
+    QPainter p(this);
+    p.fillRect(rect(), Qt::white);
+    const QRect r = target();
+    if (r.isValid()) {
+        if (r.size() != m_img.size())
+            p.setRenderHint(QPainter::SmoothPixmapTransform);
+        p.drawImage(r, m_img);
+    } else {
+        p.setPen(QColor("#888"));
+        p.drawText(rect(), Qt::AlignCenter, "...");
+    }
+}
+
+bool ScreenView::norm(const QPointF &pos, double &nx, double &ny) const
+{
+    const QRect r = target();
+    if (!r.isValid() || r.width() == 0)
+        return false;
+    nx = std::clamp((pos.x() - r.x()) / r.width(), 0.0, 1.0);
+    ny = std::clamp((pos.y() - r.y()) / r.height(), 0.0, 1.0);
+    return true;
+}
+
+void ScreenView::mousePressEvent(QMouseEvent *e)
+{
+    setFocus();
+    m_wall->setActive(m_dev);
+    double nx, ny;
+    if (e->button() == Qt::LeftButton && norm(e->position(), nx, ny))
+        m_wall->dispatchTouch(m_dev, ACTION_DOWN, nx, ny);
+    else if (e->button() == Qt::RightButton)
+        m_wall->dispatchKey(m_dev, KEY_BACK);
+}
+
+void ScreenView::mouseMoveEvent(QMouseEvent *e)
+{
+    double nx, ny;
+    if ((e->buttons() & Qt::LeftButton) && norm(e->position(), nx, ny))
+        m_wall->dispatchTouch(m_dev, ACTION_MOVE, nx, ny);
+}
+
+void ScreenView::mouseReleaseEvent(QMouseEvent *e)
+{
+    double nx, ny;
+    if (e->button() == Qt::LeftButton && norm(e->position(), nx, ny))
+        m_wall->dispatchTouch(m_dev, ACTION_UP, nx, ny);
+}
+
+void ScreenView::keyPressEvent(QKeyEvent *e)
+{
+    if (!m_wall->handleKey(e, m_dev))
+        QWidget::keyPressEvent(e);
+}
+
+// =====================================================================================
+// Tile (ô máy nhỏ)
+// =====================================================================================
+static const int kHeaderH = 22, kPad = 3;
+
+Tile::Tile(Device *d, MainWindow *w) : device(d), m_wall(w)
+{
+    setObjectName("tile");
+    setActive(false);
+    auto *header = new QWidget;
+    header->setFixedHeight(kHeaderH);
+    auto *head = new QHBoxLayout(header);
+    head->setContentsMargins(0, 0, 0, 0);
+    check = new QCheckBox;
+    check->setChecked(true);
+    num = new QLabel;
+    num->setStyleSheet("font-size:11px; font-weight:bold; border:none");
+    groupLbl = new QLabel;
+    groupLbl->hide();
+    title = new QLabel(d->serial);
+    title->setStyleSheet("font-size:11px; border:none");
+    title->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    title->setContextMenuPolicy(Qt::CustomContextMenu);
+    title->installEventFilter(new LambdaFilter(title, [this](QEvent *e) {
+        if (e->type() == QEvent::MouseButtonDblClick) {
+            m_wall->openBig(device);
+            return true;
+        }
+        return false;
+    }));
+    connect(title, &QLabel::customContextMenuRequested, this, [this](const QPoint &pos) {
+        QMenu m(this);
+        m.addAction("✏️ Đặt tên máy...", this, [this] { m_wall->renameDevice(device); });
+        m.addAction("🔍 Mở cửa sổ riêng", this, [this] { m_wall->openBig(device); });
+        m.exec(title->mapToGlobal(pos));
+    });
+    head->addWidget(check);
+    head->addWidget(num);
+    head->addWidget(groupLbl);
+    head->addWidget(title, 1);
+
+    view = new ScreenView(d, w, QSize(40, 40));
+    connect(view, &ScreenView::resized, this, &Tile::fit);
+    auto *lay = new QVBoxLayout(this);
+    lay->setContentsMargins(kPad, kPad, kPad, kPad);
+    lay->setSpacing(2);
+    lay->addWidget(header);
+    lay->addWidget(view);
+    statusText = d->serial;
+    connect(d, &Device::status, this, [this](const QString &t) {
+        statusText = t;
+        refreshTitle();
+    });
+    refreshTitle();
+}
+
+void Tile::fit()
+{
+    const int b = 2;
+    setFixedSize(view->minimumWidth() + 2 * (kPad + b), view->minimumHeight() + kHeaderH + 2 + 2 * (kPad + b));
+}
+
+void Tile::setIndex(int i) { num->setText(QString("#%1").arg(i)); }
+
+void Tile::setGroup(const QString &name, const QString &color)
+{
+    if (name.isEmpty()) {
+        groupLbl->hide();
+        return;
+    }
+    groupLbl->setText(" " + name + " ");
+    groupLbl->setStyleSheet(QString("background:%1; color:white; border-radius:3px; font-size:10px;"
+                                    "font-weight:bold; border:none").arg(color));
+    groupLbl->show();
+}
+
+void Tile::setActive(bool on)
+{
+    setStyleSheet(QString("#tile{border:2px solid %1; border-radius:4px}").arg(on ? "#1a73e8" : "#c8c8c8"));
+}
+
+void Tile::flashWarn()
+{
+    setStyleSheet("#tile{border:3px solid #e53935; border-radius:4px}");
+    QTimer::singleShot(1500, this, [this] { setActive(m_wall->active() == device); });
+}
+
+void Tile::refreshTitle()
+{
+    const QString nick = Names::get(device->serial);
+    const QString model = device->model();
+    QString text = statusText;
+    if (!nick.isEmpty()) {
+        const bool connected = statusText == QString("%1 (%2)").arg(model, device->serial);
+        text = connected ? QString("%1 (%2)").arg(nick, device->serial) : nick + " · " + statusText;
+    }
+    title->setText(text);
+    QString tip = text;
+    if (!model.isEmpty())
+        tip += "\nModel: " + model;
+    tip += "\nChuột phải vào tên = đặt tên · Double-click = mở cửa sổ riêng";
+    title->setToolTip(tip);
+}
+
+// =====================================================================================
+// FocusPanel (máy đang chọn hiện to)
+// =====================================================================================
+FocusPanel::FocusPanel(MainWindow *w) : m_wall(w)
+{
+    setObjectName("focus");
+    setStyleSheet("#focus{border:2px solid #1a73e8; border-radius:4px; background:#fff}");
+    setMinimumWidth(200);
+    auto *lay = new QVBoxLayout(this);
+    lay->setContentsMargins(4, 4, 4, 4);
+    lay->setSpacing(4);
+    m_title = new QLabel("Click 1 máy để hiện to ở đây");
+    m_title->setAlignment(Qt::AlignCenter);
+    m_title->setStyleSheet("font-size:13px; font-weight:bold; color:#1a73e8; border:none");
+    m_title->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    m_title->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_title, &QLabel::customContextMenuRequested, this, [this] {
+        if (m_dev)
+            m_wall->renameDevice(m_dev);
+    });
+    lay->addWidget(m_title);
+    m_holder = new QVBoxLayout;
+    m_hint = new QLabel("Chưa chọn máy");
+    m_hint->setAlignment(Qt::AlignCenter);
+    m_hint->setStyleSheet("color:#999; border:none");
+    m_holder->addWidget(m_hint, 1);
+    lay->addLayout(m_holder, 1);
+    auto *bar = new QHBoxLayout;
+    const struct { const char *t; int k; const char *tip; } keys[] = {
+        {"◀", KEY_BACK, "Back"}, {"●", KEY_HOME, "Home"}, {"■", KEY_RECENTS, "Recents"},
+        {"🔉", KEY_VOL_DOWN, "Vol-"}, {"🔊", KEY_VOL_UP, "Vol+"}, {"⏻", KEY_POWER, "Power"}};
+    for (const auto &k : keys) {
+        auto *b = keyButton(QString::fromUtf8(k.t), k.tip, this);
+        const int code = k.k;
+        connect(b, &QPushButton::clicked, this, [this, code] {
+            if (m_dev)
+                m_wall->dispatchKey(m_dev, code);
+        });
+        bar->addWidget(b);
+    }
+    lay->addLayout(bar);
+}
+
+void FocusPanel::setDevice(Device *d, const QImage &first)
+{
+    if (d == m_dev)
+        return;
+    if (m_view) {
+        m_holder->removeWidget(m_view);
+        m_view->deleteLater();
+        m_view = nullptr;
+    }
+    m_dev = d;
+    if (!d) {
+        m_hint->show();
+        m_title->setText("Click 1 máy để hiện to ở đây");
+        return;
+    }
+    m_hint->hide();
+    m_view = new ScreenView(d, m_wall, QSize(160, 280));
+    if (!first.isNull())
+        m_view->setImage(first);                   // hiện ngay khung hình hiện tại
+    m_holder->addWidget(m_view, 1);
+    refreshTitle();
+}
+
+void FocusPanel::refreshTitle()
+{
+    if (!m_dev)
+        return;
+    QString name = Names::get(m_dev->serial);
+    if (name.isEmpty())
+        name = m_dev->model();
+    m_title->setText(name.isEmpty() ? "⭐ " + m_dev->serial : QString("⭐ %1 (%2)").arg(name, m_dev->serial));
+}
+
+// =====================================================================================
+// BigWindow (cửa sổ riêng)
+// =====================================================================================
+BigWindow::BigWindow(Device *d, MainWindow *w) : device(d)
+{
+    setAttribute(Qt::WA_DeleteOnClose);
+    resize(450, 900);
+    auto *lay = new QVBoxLayout(this);
+    view = new ScreenView(d, w, QSize(300, 600));
+    lay->addWidget(view, 1);
+    auto *bar = new QHBoxLayout;
+    const struct { const char *t; int k; } keys[] = {{"◀", KEY_BACK}, {"●", KEY_HOME}, {"■", KEY_RECENTS}, {"⏻", KEY_POWER}};
+    for (const auto &k : keys) {
+        auto *b = new QPushButton(QString::fromUtf8(k.t));
+        const int code = k.k;
+        connect(b, &QPushButton::clicked, this, [w, d, code] { w->dispatchKey(d, code); });
+        bar->addWidget(b);
+    }
+    lay->addLayout(bar);
+    refreshTitle();
+}
+
+void BigWindow::refreshTitle()
+{
+    const QString nick = Names::get(device->serial);
+    setWindowTitle(nick.isEmpty() ? (device->model().isEmpty() ? device->serial : device->model())
+                                  : QString("%1 (%2)").arg(nick, device->serial));
+}
+
+// =====================================================================================
+// MainWindow
+// =====================================================================================
+MainWindow::MainWindow()
+{
+    setWindowTitle("PhoneWall (C++)");
+    resize(1400, 850);
+    buildUi();
+    m_groups = Groups::load();
+    reloadGroupCombo();
+
+    auto *sizeTimer = new QTimer(this);
+    connect(sizeTimer, &QTimer::timeout, this, &MainWindow::updateDisplaySizes);
+    sizeTimer->start(400);
+    auto *statsTimer = new QTimer(this);
+    connect(statsTimer, &QTimer::timeout, this, &MainWindow::updateStats);
+    statsTimer->start(2000);
+    m_statsT = nowMs();
+    auto *namesTimer = new QTimer(this);
+    connect(namesTimer, &QTimer::timeout, this, [this] {
+        if (Names::changedSinceLastCheck())
+            refreshNames();                         // toolclick / Coord / bản Python vừa đổi tên
+    });
+    namesTimer->start(2000);
+    Names::changedSinceLastCheck();
+
+    // tự nhận máy mới cắm (không cần bấm Quét máy)
+    m_hotplugThread = std::thread([this] {
+        for (int i = 0; i < 50 && !m_quit; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        while (!m_quit) {
+            const QString server = QCoreApplication::applicationDirPath() + "/scrcpy-server";
+            if (QFileInfo::exists(server)) {
+                const QStringList devs = Adb::listDevicesCached(2500);
+                QMetaObject::invokeMethod(this, [this, devs] {
+                    for (const QString &s : devs)
+                        if (!m_devices.contains(s)) {
+                            refresh();
+                            break;
+                        }
+                }, Qt::QueuedConnection);
+            }
+            for (int i = 0; i < 30 && !m_quit; ++i)
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    });
+    QTimer::singleShot(200, this, &MainWindow::refresh);
+}
+
+MainWindow::~MainWindow()
+{
+    m_quit = true;
+    if (m_hotplugThread.joinable())
+        m_hotplugThread.join();
+}
+
+void MainWindow::buildUi()
+{
+    QSettings st("PhoneWall", "PhoneWall");
+
+    // ---- hàng 1 ----
+    QToolBar *tb = addToolBar("main");
+    tb->setMovable(false);
+    tb->addAction("🔄 Quét máy", this, &MainWindow::refresh);
+    tb->addAction("✏️ Đặt tên", this, [this] { renameDevice(m_active); });
+    m_sync = new QCheckBox("Đồng bộ");
+    m_sync->setToolTip("Thao tác trên 1 máy được phát cho mọi máy được tick");
+    tb->addWidget(m_sync);
+    tb->addAction("Chọn hết", this, [this] { checkAll(true); });
+    tb->addAction("Bỏ chọn", this, [this] { checkAll(false); });
+    tb->addSeparator();
+    const struct { const char *t; int k; } keys[] = {{"Back", KEY_BACK}, {"Home", KEY_HOME}, {"Recents", KEY_RECENTS},
+                                                     {"Vol+", KEY_VOL_UP}, {"Vol-", KEY_VOL_DOWN}, {"Power", KEY_POWER}};
+    for (const auto &k : keys) {
+        const int code = k.k;
+        tb->addAction(k.t, this, [this, code] { dispatchKey(m_active, code); });
+    }
+    tb->addSeparator();
+    tb->addAction("📋 Copy", this, [this] { copyFromPhone(COPY_KEY_COPY); });
+    tb->addAction("📥 Dán", this, &MainWindow::pasteToPhone);
+
+    // ---- hàng 2: nhóm + hiển thị ----
+    addToolBarBreak();
+    QToolBar *gb = addToolBar("groups");
+    gb->setMovable(false);
+    gb->addWidget(new QLabel(" Nhóm: "));
+    m_groupCombo = new QComboBox;
+    m_groupCombo->setMinimumWidth(140);
+    connect(m_groupCombo, &QComboBox::currentIndexChanged, this, [this] { groupSelected(); });
+    gb->addWidget(m_groupCombo);
+    gb->addAction("➕ Tạo nhóm", this, &MainWindow::createGroup)->setToolTip("Tạo nhóm từ các máy đang tick");
+    gb->addAction("✏️ Cập nhật", this, &MainWindow::updateGroup)->setToolTip("Nhóm đang chọn = các máy đang tick");
+    gb->addAction("🗑 Xoá nhóm", this, &MainWindow::deleteGroup);
+    gb->addSeparator();
+    m_onlyGroup = new QCheckBox("Chỉ hiện nhóm");
+    connect(m_onlyGroup, &QCheckBox::toggled, this, [this] { relayout(); });
+    gb->addWidget(m_onlyGroup);
+    gb->addSeparator();
+    m_focusOn = new QCheckBox("🔍 Máy chọn hiện to");
+    gb->addWidget(m_focusOn);
+    gb->addSeparator();
+    gb->addWidget(new QLabel(" Nét: "));
+    m_quality = new QComboBox;
+    m_quality->addItem(kAuto);
+    for (const Preset &p : kPresets)
+        m_quality->addItem(p.name);
+    const QString savedQ = st.value("quality", kAuto).toString();
+    if (m_quality->findText(savedQ) >= 0)
+        m_quality->setCurrentText(savedQ);
+    m_quality->setToolTip("Tự động: ô nhỏ nét thấp + ít hình/giây (càng nhiều máy càng nhẹ), máy hiện to 1080p.");
+    connect(m_quality, &QComboBox::currentTextChanged, this, [this](const QString &name) {
+        QSettings("PhoneWall", "PhoneWall").setValue("quality", name);
+        for (const Preset &p : kPresets)
+            if (name == p.name) {
+                for (Device *d : m_devices)
+                    if (d->quality() != p.q)
+                        d->restart(p.q);
+                log("Đổi độ nét: " + name);
+                return;
+            }
+        m_autoSince.clear();
+        log("Độ nét: Tự động");
+    });
+    gb->addWidget(m_quality);
+    gb->addWidget(new QLabel(" Cỡ: "));
+    m_size = new QSlider(Qt::Horizontal);
+    m_size->setRange(80, 900);
+    m_size->setValue(220);
+    m_size->setFixedWidth(110);
+    m_size->setToolTip("Kéo để đổi cỡ ô (hoặc Ctrl + lăn chuột)");
+    connect(m_size, &QSlider::valueChanged, this, [this](int w) {
+        for (Tile *t : m_tiles)
+            t->view->setFixedWidthMode(w);
+        relayout();
+    });
+    gb->addWidget(m_size);
+    gb->addWidget(new QLabel(" Cột: "));
+    m_cols = new QSpinBox;
+    m_cols->setRange(0, 40);
+    m_cols->setSpecialValueText("Tự động");
+    connect(m_cols, &QSpinBox::valueChanged, this, [this] { relayout(); });
+    gb->addWidget(m_cols);
+
+    for (int i = 1; i <= 9; ++i)
+        connect(new QShortcut(QKeySequence(QString("Ctrl+%1").arg(i)), this), &QShortcut::activated, this,
+                [this, i] { if (i < m_groupCombo->count()) m_groupCombo->setCurrentIndex(i); });
+    connect(new QShortcut(QKeySequence("Ctrl+0"), this), &QShortcut::activated, this,
+            [this] { m_groupCombo->setCurrentIndex(0); });
+
+    // ---- khu chính: khung to | lưới máy ----
+    m_gridHost = new QWidget;
+    m_gridHost->setStyleSheet("background:#fff");
+    m_grid = new QGridLayout(m_gridHost);
+    m_grid->setSpacing(6);
+    m_grid->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+    m_scroll = new QScrollArea;
+    m_scroll->setWidgetResizable(true);
+    m_scroll->setWidget(m_gridHost);
+    m_scroll->viewport()->installEventFilter(this);
+    m_focus = new FocusPanel(this);
+    m_splitter = new QSplitter(Qt::Horizontal);
+    m_splitter->addWidget(m_focus);
+    m_splitter->addWidget(m_scroll);
+    m_splitter->setStretchFactor(0, 0);
+    m_splitter->setStretchFactor(1, 1);
+    m_splitter->setChildrenCollapsible(false);
+    m_splitter->setHandleWidth(6);
+    setCentralWidget(m_splitter);
+    const bool focusOn = st.value("focus_on", "true").toString() == "true";
+    m_focusOn->setChecked(focusOn);
+    m_focus->setVisible(focusOn);
+    connect(m_focusOn, &QCheckBox::toggled, this, [this](bool on) {
+        m_focus->setVisible(on);
+        QSettings("PhoneWall", "PhoneWall").setValue("focus_on", on ? "true" : "false");
+        if (on && m_active)
+            m_focus->setDevice(m_active, m_tiles.contains(m_active->serial) ? m_tiles[m_active->serial]->view->image() : QImage());
+        else if (!on)
+            m_focus->setDevice(nullptr, {});
+        QTimer::singleShot(0, this, &MainWindow::relayout);
+    });
+    QList<int> sizes;
+    for (const QVariant &v : st.value("splitter").toList())
+        sizes << v.toInt();
+    m_splitter->setSizes(sizes.size() == 2 && sizes[0] > 50 ? sizes : QList<int>{460, 940});
+
+    // ---- nhật ký + đồng hồ đo ----
+    m_log = new QPlainTextEdit;
+    m_log->setReadOnly(true);
+    m_log->setMaximumBlockCount(500);
+    auto *dock = new QDockWidget("Nhật ký", this);
+    dock->setWidget(m_log);
+    dock->setFeatures(QDockWidget::DockWidgetClosable | QDockWidget::DockWidgetMovable);
+    addDockWidget(Qt::BottomDockWidgetArea, dock);
+    resizeDocks({dock}, {110}, Qt::Vertical);
+    m_stats = new QLabel;
+    m_stats->setToolTip("Nhận = số hình máy gửi về/giây · Hiện = số hình vẽ lên màn hình/giây\n"
+                        "Bỏ cao + UI trễ cao = PC quá tải. Nhận thấp = máy / cáp USB chậm.");
+    statusBar()->addPermanentWidget(m_stats);
+    statusBar()->showMessage("Click vào 1 máy để chọn. Ctrl+V dán chữ từ PC, Ctrl+C copy từ máy.");
+}
+
+void MainWindow::log(const QString &msg)
+{
+    m_log->appendPlainText(QDateTime::currentDateTime().toString("HH:mm:ss ") + msg);
+    statusBar()->showMessage(msg, 5000);
+}
+
+QString MainWindow::label(Device *d) const
+{
+    if (!d)
+        return {};
+    QString n = Names::get(d->serial);
+    if (n.isEmpty())
+        n = d->model();
+    return n.isEmpty() ? d->serial : n;
+}
+
+Quality MainWindow::startQuality(int nTotal) const
+{
+    for (const Preset &p : kPresets)
+        if (m_quality->currentText() == p.name)
+            return p.q;
+    return autoTier(int(m_size->value() * 2.05), nTotal);
+}
+
+// ---------------------------------------------------------------- thiết bị
+void MainWindow::refresh()
+{
+    const QString server = QCoreApplication::applicationDirPath() + "/scrcpy-server";
+    if (!QFileInfo::exists(server)) {
+        QMessageBox::warning(this, "Thiếu file", "Không thấy file scrcpy-server cạnh PhoneWall.exe:\n" + server);
+        return;
+    }
+    const QStringList serials = Adb::listDevices();
+    QSet<QString> all(serials.begin(), serials.end());
+    for (auto it = m_devices.begin(); it != m_devices.end(); ++it)
+        all.insert(it.key());
+    for (const QString &s : serials) {
+        if (m_devices.contains(s))
+            continue;
+        auto *d = new Device(s, m_nextPort++, startQuality(all.size()), this);
+        connect(d, &Device::clipboard, this, [this, d](const QString &text) {
+            QApplication::clipboard()->setText(text);
+            log(QString("Copy từ %1: %2").arg(label(d), text.left(40)));
+        });
+        connect(d, &Device::inputDropped, this, [this, d](const QString &r) { onInputDropped(d, r); });
+        m_devices[s] = d;
+        auto *t = new Tile(d, this);
+        t->view->setFixedWidthMode(m_size->value());
+        m_tiles[s] = t;
+        const QString g = groupOf(s);
+        t->setGroup(g, groupColor(g));
+        const QString cg = currentGroup();
+        if (!cg.isEmpty()) {
+            bool in = false;
+            for (const auto &grp : m_groups)
+                if (grp.first == cg)
+                    in = grp.second.contains(s);
+            t->check->setChecked(in);
+        }
+        d->start();
+    }
+    relayout();
+    log(QString("%1 máy · adb: %2").arg(m_devices.size()).arg(Adb::exe()));
+    if (!m_active && !m_tiles.isEmpty()) {
+        QStringList keys = m_tiles.keys();
+        keys.sort();
+        setActive(m_devices[keys.first()]);
+    }
+}
+
+void MainWindow::checkAll(bool v)
+{
+    for (Tile *t : m_tiles)
+        t->check->setChecked(v);
+}
+
+void MainWindow::setActive(Device *d)
+{
+    m_active = d;
+    for (Tile *t : m_tiles)
+        t->setActive(t->device == d);
+    if (m_focusOn->isChecked() && d)
+        m_focus->setDevice(d, m_tiles.contains(d->serial) ? m_tiles[d->serial]->view->image() : QImage());
+}
+
+void MainWindow::openBig(Device *d)
+{
+    if (!d)
+        return;
+    auto *w = new BigWindow(d, this);
+    w->show();
+    m_bigs.append(w);
+}
+
+void MainWindow::renameDevice(Device *d)
+{
+    if (!d) {
+        log("Hãy click chọn 1 máy trước");
+        return;
+    }
+    bool ok = false;
+    const QString name = QInputDialog::getText(this, "Đặt tên máy", QString("Tên cho %1 (để trống = xoá tên):").arg(d->serial),
+                                               QLineEdit::Normal, Names::get(d->serial), &ok).trimmed();
+    if (!ok)
+        return;
+    const QString dup = name.isEmpty() ? QString() : Names::findDuplicate(name, d->serial);
+    if (!dup.isEmpty() && QMessageBox::question(this, "Trùng tên", QString("Tên '%1' đang dùng cho máy %2. Vẫn đặt trùng?")
+                                                                     .arg(name, dup)) != QMessageBox::Yes)
+        return;
+    Names::set(d->serial, name);
+    refreshNames();
+    log(QString("%1: %2 (toolclick & Coord tự cập nhật)").arg(d->serial, name.isEmpty() ? "đã xoá tên" : "đặt tên '" + name + "'"));
+}
+
+void MainWindow::refreshNames()
+{
+    for (Tile *t : m_tiles)
+        t->refreshTitle();
+    m_focus->refreshTitle();
+    for (const auto &w : m_bigs)
+        if (w)
+            w->refreshTitle();
+}
+
+// ---------------------------------------------------------------- bố cục
+int MainWindow::autoCols() const
+{
+    if (m_cols->value())
+        return m_cols->value();
+    const int avail = m_scroll->viewport()->width() - 10;
+    return std::max(1, avail / (m_size->value() + 20));
+}
+
+void MainWindow::relayout()
+{
+    for (Tile *t : m_tiles)
+        m_grid->removeWidget(t);
+    const int c = m_lastCols = autoCols();
+    const QString g = currentGroup();
+    QStringList members;
+    for (const auto &grp : m_groups)
+        if (grp.first == g)
+            members = grp.second;
+    QStringList keys = m_tiles.keys();
+    keys.sort();
+    int pos = 0;
+    for (int i = 0; i < keys.size(); ++i) {
+        Tile *t = m_tiles[keys[i]];
+        t->setIndex(i + 1);
+        if (m_onlyGroup->isChecked() && !g.isEmpty() && !members.contains(keys[i])) {
+            t->hide();
+            continue;
+        }
+        t->show();
+        m_grid->addWidget(t, pos / c, pos % c, Qt::AlignTop | Qt::AlignLeft);
+        ++pos;
+    }
+}
+
+bool MainWindow::eventFilter(QObject *o, QEvent *e)
+{
+    if (o == m_scroll->viewport()) {
+        if (e->type() == QEvent::Resize && autoCols() != m_lastCols)
+            QTimer::singleShot(0, this, &MainWindow::relayout);
+        else if (e->type() == QEvent::Wheel && (static_cast<QWheelEvent *>(e)->modifiers() & Qt::ControlModifier)) {
+            const int step = static_cast<QWheelEvent *>(e)->angleDelta().y() > 0 ? 20 : -20;
+            m_size->setValue(m_size->value() + step);
+            return true;
+        }
+    }
+    return QMainWindow::eventFilter(o, e);
+}
+
+// ---------------------------------------------------------------- độ nét tự động + cỡ vẽ
+void MainWindow::updateDisplaySizes()
+{
+    bool autoMode = m_quality->currentText() == kAuto;
+    const qint64 now = nowMs();
+    const int n = m_devices.size();
+    for (Device *d : m_devices) {
+        QList<ScreenView *> views;
+        if (m_tiles.contains(d->serial))
+            views << m_tiles[d->serial]->view;
+        if (m_focus->device() == d && m_focus->view())
+            views << m_focus->view();
+        for (const auto &w : m_bigs)
+            if (w && w->device == d && w->isVisible())
+                views << w->view;
+        double dpr = 1.0;
+        int w = 0, h = 0;
+        for (ScreenView *v : views) {
+            if (!v->isVisible() || v->visibleRegion().isEmpty())
+                continue;
+            dpr = std::max(dpr, v->devicePixelRatioF());
+            w = std::max(w, v->width());
+            h = std::max(h, v->height());
+        }
+        const int nw = int(w * dpr), nh = int(h * dpr);
+        const int ow = d->dispW, oh = d->dispH;
+        if ((nw == 0) != (ow == 0) || !ow || std::abs(nw - ow) > ow * 0.15 || std::abs(nh - oh) > oh * 0.15) {
+            d->dispW = nw;                          // chỉ đổi khi khác hẳn → khung hình giữ cỡ ổn định
+            d->dispH = nh;
+        }
+        if (!autoMode || !d->wanted())
+            continue;
+        const int longSide = std::max(w, h);
+        Quality want = autoTier(longSide, n);
+        const Quality cur = d->quality();
+        if (longSide && cur != kIdle) {             // vùng đệm 15%: cỡ sát ngưỡng không đổi nét qua lại
+            int curLim = -1, prevLim = 0;
+            for (const Tier &t : kTiers) {
+                if (t.q.maxSize == cur.maxSize) {
+                    curLim = t.limit;
+                    break;
+                }
+                prevLim = t.limit;
+            }
+            if (curLim > 0 && prevLim * 0.85 < longSide && longSide <= curLim * 1.15)
+                want = autoTier(std::min(curLim, std::max(longSide, prevLim + 1)), n);
+        }
+        if (want == cur) {
+            m_autoSince.remove(d->serial);
+            continue;
+        }
+        const int wMax = want.maxSize ? want.maxSize : 1 << 30, cMax = cur.maxSize ? cur.maxSize : 1 << 30;
+        const bool up = std::make_pair(wMax, want.fps) > std::make_pair(cMax, cur.fps);
+        auto it = m_autoSince.find(d->serial);
+        if (it == m_autoSince.end() || it->first != want) {
+            m_autoSince[d->serial] = {want, now};
+            continue;
+        }
+        const qint64 wait = up ? 600 : (want == kIdle ? 15000 : 8000);   // nâng nhanh, hạ chậm
+        if (now - it->second >= wait) {
+            m_autoSince.remove(d->serial);
+            d->restart(want);
+        }
+    }
+}
+
+void MainWindow::updateStats()
+{
+    const qint64 now = nowMs();
+    long long dec = 0, shown = 0;
+    int visible = 0, gpu = 0;
+    for (Device *d : m_devices) {
+        dec += d->nDecoded;
+        shown += d->nShown;
+        if (d->dispW > 0)
+            ++visible;
+        if (d->gpu && d->wanted())
+            ++gpu;
+    }
+    const double dt = std::max<qint64>(1, now - m_statsT) / 1000.0;
+    const int lag = std::max(0, int((dt - 2.0) * 1000));
+    const double rDec = (dec - m_statsDec) / dt, rShown = (shown - m_statsShown) / dt;
+    m_statsT = now;
+    m_statsDec = dec;
+    m_statsShown = shown;
+    const int drop = rDec < 1 ? 0 : std::max(0, 100 - int(rShown * 100 / rDec));
+    m_stats->setText(QString("📊 %1 máy (%2 đang hiện) · nhận %3 hình/s · hiện %4 hình/s (bỏ %5%) · UI trễ %6ms%7%8")
+                         .arg(m_devices.size()).arg(visible).arg(int(rDec)).arg(int(rShown)).arg(drop).arg(lag)
+                         .arg(lag > 300 ? " ⚠" : "").arg(gpu ? QString(" · GPU %1").arg(gpu) : QString()));
+}
+
+void MainWindow::onInputDropped(Device *d, const QString &reason)
+{
+    const qint64 now = nowMs();
+    if (now - m_dropWarned.value(d->serial, 0) > 3000) {
+        m_dropWarned[d->serial] = now;
+        log(QString("⚠ %1 KHÔNG nhận thao tác: %2").arg(label(d), reason));
+    }
+    if (m_tiles.contains(d->serial))
+        m_tiles[d->serial]->flashWarn();
+}
+
+// ---------------------------------------------------------------- phát lệnh (đồng bộ)
+QList<Device *> MainWindow::targets(Device *source) const
+{
+    if (m_sync->isChecked()) {
+        QList<Device *> ts;
+        for (Tile *t : m_tiles)
+            if (t->check->isChecked())
+                ts << t->device;
+        if (source && !ts.contains(source))
+            return {source};                       // máy ngoài nhóm: chỉ điều khiển riêng máy đó
+        return ts;
+    }
+    if (source)
+        return {source};
+    return {};
+}
+
+void MainWindow::dispatchTouch(Device *src, int action, double nx, double ny)
+{
+    for (Device *d : targets(src))
+        d->touch(action, nx, ny);
+}
+
+void MainWindow::dispatchKey(Device *src, int keycode, int meta)
+{
+    for (Device *d : targets(src))
+        d->key(keycode, meta);
+}
+
+void MainWindow::dispatchText(Device *src, const QString &text)
+{
+    bool ascii = std::all_of(text.begin(), text.end(), [](QChar c) { return c.unicode() < 128; });
+    for (Device *d : targets(src)) {
+        if (ascii)
+            d->text(text);
+        else
+            d->setClipboard(text, true);           // tiếng Việt / ký tự đặc biệt: dán qua clipboard
+    }
+}
+
+void MainWindow::pasteToPhone()
+{
+    const QString text = QApplication::clipboard()->text();
+    if (text.isEmpty()) {
+        log("Clipboard PC đang trống");
+        return;
+    }
+    const auto ts = targets(m_active);
+    if (ts.isEmpty()) {
+        log("Hãy click chọn 1 máy trước");
+        return;
+    }
+    for (Device *d : ts)
+        d->setClipboard(text, true);
+    log(QString("Đã dán %1 ký tự vào %2 máy").arg(text.size()).arg(ts.size()));
+}
+
+void MainWindow::copyFromPhone(int key)
+{
+    if (!m_active) {
+        log("Hãy click chọn 1 máy trước");
+        return;
+    }
+    m_active->getClipboard(key);
+}
+
+bool MainWindow::handleKey(QKeyEvent *e, Device *dev)
+{
+    if (!dev)
+        dev = m_active;
+    if (!dev)
+        return false;
+    const bool ctrl = e->modifiers() & Qt::ControlModifier;
+    const int k = e->key();
+    if (ctrl && k == Qt::Key_V)
+        pasteToPhone();
+    else if (ctrl && k == Qt::Key_C)
+        copyFromPhone(COPY_KEY_COPY);
+    else if (ctrl && k == Qt::Key_X)
+        copyFromPhone(COPY_KEY_CUT);
+    else if (ctrl && k == Qt::Key_A)
+        dispatchKey(dev, KEY_A, 0x1000 | 0x2000);
+    else {
+        static const QHash<int, int> special = {
+            {Qt::Key_Return, KEY_ENTER}, {Qt::Key_Enter, KEY_ENTER}, {Qt::Key_Backspace, KEY_DEL},
+            {Qt::Key_Delete, KEY_FDEL}, {Qt::Key_Left, KEY_LEFT}, {Qt::Key_Right, KEY_RIGHT},
+            {Qt::Key_Up, KEY_UP}, {Qt::Key_Down, KEY_DOWN}, {Qt::Key_Tab, KEY_TAB}, {Qt::Key_Escape, KEY_BACK}};
+        if (special.contains(k))
+            dispatchKey(dev, special.value(k));
+        else if (!e->text().isEmpty() && e->text().at(0).isPrint())
+            dispatchText(dev, e->text());
+        else
+            return false;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------- nhóm
+QString MainWindow::currentGroup() const
+{
+    const int i = m_groupCombo->currentIndex();
+    return i > 0 ? m_groupCombo->itemData(i).toString() : QString();
+}
+
+QString MainWindow::groupOf(const QString &serial) const
+{
+    for (const auto &g : m_groups)
+        if (g.second.contains(serial))
+            return g.first;
+    return {};
+}
+
+QString MainWindow::groupColor(const QString &name) const
+{
+    for (int i = 0; i < m_groups.size(); ++i)
+        if (m_groups[i].first == name)
+            return kGroupColors[i % kGroupColors.size()];
+    return "#999";
+}
+
+void MainWindow::reloadGroupCombo(const QString &select)
+{
+    m_groupCombo->blockSignals(true);
+    m_groupCombo->clear();
+    m_groupCombo->addItem("— Không chọn nhóm —", QString());
+    for (int i = 0; i < m_groups.size(); ++i) {
+        const auto &g = m_groups[i];
+        const QString lbl = i < 9 ? QString("%1. %2 (%3 máy)").arg(i + 1).arg(g.first).arg(g.second.size())
+                                  : QString("%1 (%2 máy)").arg(g.first).arg(g.second.size());
+        QPixmap pm(12, 12);
+        pm.fill(QColor(groupColor(g.first)));
+        m_groupCombo->addItem(QIcon(pm), lbl, g.first);
+    }
+    const int idx = select.isEmpty() ? 0 : m_groupCombo->findData(select);
+    m_groupCombo->setCurrentIndex(std::max(idx, 0));
+    m_groupCombo->blockSignals(false);
+    for (auto it = m_tiles.begin(); it != m_tiles.end(); ++it) {
+        const QString g = groupOf(it.key());
+        it.value()->setGroup(g, groupColor(g));
+    }
+    groupSelected();
+}
+
+void MainWindow::groupSelected()
+{
+    const QString g = currentGroup();
+    if (!g.isEmpty()) {
+        QStringList members;
+        for (const auto &grp : m_groups)
+            if (grp.first == g)
+                members = grp.second;
+        int online = 0;
+        for (auto it = m_tiles.begin(); it != m_tiles.end(); ++it) {
+            const bool in = members.contains(it.key());
+            it.value()->check->setChecked(in);
+            online += in;
+        }
+        m_sync->setChecked(true);
+        log(QString("Điều khiển nhóm '%1': %2/%3 máy đang kết nối").arg(g).arg(online).arg(members.size()));
+        QStringList sorted = members;
+        sorted.sort();
+        for (const QString &s : sorted)
+            if (m_devices.contains(s)) {
+                setActive(m_devices[s]);
+                break;
+            }
+    } else {
+        checkAll(true);
+        m_sync->setChecked(false);
+    }
+    relayout();
+}
+
+QStringList MainWindow::checkedSerials() const
+{
+    QStringList out;
+    for (auto it = m_tiles.begin(); it != m_tiles.end(); ++it)
+        if (it.value()->check->isChecked())
+            out << it.key();
+    out.sort();
+    return out;
+}
+
+void MainWindow::createGroup()
+{
+    const QStringList members = checkedSerials();
+    if (members.isEmpty()) {
+        log("Hãy tick các máy muốn cho vào nhóm trước");
+        return;
+    }
+    bool ok = false;
+    const QString name = QInputDialog::getText(this, "Tạo nhóm", QString("Tên nhóm cho %1 máy đang tick:").arg(members.size()),
+                                               QLineEdit::Normal, QString("Nhóm %1").arg(m_groups.size() + 1), &ok).trimmed();
+    if (!ok || name.isEmpty())
+        return;
+    for (const auto &g : m_groups)
+        if (g.first == name && QMessageBox::question(this, "Trùng tên", QString("Nhóm '%1' đã có. Ghi đè?").arg(name)) != QMessageBox::Yes)
+            return;
+    for (int i = m_groups.size() - 1; i >= 0; --i) {          // mỗi máy chỉ thuộc 1 nhóm
+        QStringList &m = m_groups[i].second;
+        for (const QString &s : members)
+            m.removeAll(s);
+        if (m.isEmpty() && m_groups[i].first != name)
+            m_groups.removeAt(i);
+    }
+    bool replaced = false;
+    for (auto &g : m_groups)
+        if (g.first == name) {
+            g.second = members;
+            replaced = true;
+        }
+    if (!replaced)
+        m_groups.append({name, members});
+    Groups::save(m_groups);
+    reloadGroupCombo(name);
+    log(QString("Đã tạo nhóm '%1' gồm %2 máy").arg(name).arg(members.size()));
+}
+
+void MainWindow::updateGroup()
+{
+    const QString g = currentGroup();
+    if (g.isEmpty()) {
+        log("Chọn 1 nhóm trước rồi tick lại các máy");
+        return;
+    }
+    const QStringList members = checkedSerials();
+    if (members.isEmpty()) {
+        log("Không có máy nào được tick");
+        return;
+    }
+    for (int i = m_groups.size() - 1; i >= 0; --i) {
+        if (m_groups[i].first == g)
+            continue;
+        for (const QString &s : members)
+            m_groups[i].second.removeAll(s);
+        if (m_groups[i].second.isEmpty())
+            m_groups.removeAt(i);
+    }
+    for (auto &grp : m_groups)
+        if (grp.first == g) {
+            QStringList keep = members;
+            for (const QString &s : grp.second)
+                if (!m_tiles.contains(s) && !keep.contains(s))
+                    keep << s;                      // giữ máy đang offline
+            keep.sort();
+            grp.second = keep;
+        }
+    Groups::save(m_groups);
+    reloadGroupCombo(g);
+    log(QString("Nhóm '%1' đã cập nhật").arg(g));
+}
+
+void MainWindow::deleteGroup()
+{
+    const QString g = currentGroup();
+    if (g.isEmpty()) {
+        log("Chọn nhóm cần xoá ở ô Nhóm");
+        return;
+    }
+    if (QMessageBox::question(this, "Xoá nhóm", QString("Xoá nhóm '%1'?").arg(g)) != QMessageBox::Yes)
+        return;
+    for (int i = 0; i < m_groups.size(); ++i)
+        if (m_groups[i].first == g) {
+            m_groups.removeAt(i);
+            break;
+        }
+    Groups::save(m_groups);
+    reloadGroupCombo();
+    log(QString("Đã xoá nhóm '%1'").arg(g));
+}
+
+// ---------------------------------------------------------------- đóng
+void MainWindow::closeEvent(QCloseEvent *e)
+{
+    QSettings st("PhoneWall", "PhoneWall");
+    if (m_focus->isVisible()) {
+        QVariantList v;
+        for (int s : m_splitter->sizes())
+            v << s;
+        st.setValue("splitter", v);
+    }
+    m_quit = true;
+    if (m_hotplugThread.joinable())
+        m_hotplugThread.join();
+    std::vector<std::thread> stoppers;              // dừng các máy song song (đóng nhanh)
+    for (Device *d : m_devices)
+        stoppers.emplace_back([d] { d->stop(); });
+    for (auto &t : stoppers)
+        t.join();
+    QMainWindow::closeEvent(e);
+}

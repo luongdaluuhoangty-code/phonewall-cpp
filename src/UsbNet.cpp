@@ -167,19 +167,19 @@ void UsbNet::setPerRelay(int n)
 int UsbNet::slot(const QString &serial)
 {
     QMutexLocker l(&m_mtx);
-    QJsonObject slots = m_state.value("slots").toObject();
-    if (!slots.contains(serial)) {
+    QJsonObject slotMap = m_state.value("slots").toObject();
+    if (!slotMap.contains(serial)) {
         QSet<int> used;
-        for (const QJsonValue &v : slots)
+        for (const QJsonValue &v : slotMap)
             used.insert(v.toInt());
         int i = 0;
         while (used.contains(i))
             ++i;
-        slots[serial] = i;
-        m_state["slots"] = slots;
+        slotMap[serial] = i;
+        m_state["slots"] = slotMap;
         save();
     }
-    return slots.value(serial).toInt();
+    return slotMap.value(serial).toInt();
 }
 
 bool UsbNet::wanted(const QString &serial)
@@ -223,9 +223,9 @@ void UsbNet::writeRelayCfg()
 {
     QMutexLocker l(&m_mtx);
     QJsonObject ports;
-    const QJsonObject slots = m_state.value("slots").toObject();
+    const QJsonObject slotMap = m_state.value("slots").toObject();
     const QJsonObject proxies = m_state.value("proxies").toObject();
-    for (auto it = slots.begin(); it != slots.end(); ++it) {
+    for (auto it = slotMap.begin(); it != slotMap.end(); ++it) {
         auto p = Tools::parseProxy(proxies.value(it.key()).toString());
         const QString key = QString::number(kBasePort + it.value().toInt());
         if (p)
@@ -469,10 +469,10 @@ QJsonObject UsbNet::portStatus(const QString &serial)
     int sl;
     {
         QMutexLocker l(&m_mtx);
-        const QJsonObject slots = m_state.value("slots").toObject();
-        if (!slots.contains(serial))
+        const QJsonObject slotMap = m_state.value("slots").toObject();
+        if (!slotMap.contains(serial))
             return {};
-        sl = slots.value(serial).toInt();
+        sl = slotMap.value(serial).toInt();
     }
     const QJsonObject st = readStatus(shardOfSlot(sl));
     if (st.isEmpty() || nowS() - st.value("time").toDouble() > 4)

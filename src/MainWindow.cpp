@@ -1,5 +1,7 @@
 #include "MainWindow.h"
 #include "Adb.h"
+#include "Dialogs.h"
+#include "UsbNet.h"
 
 #include <QAction>
 #include <QApplication>
@@ -8,6 +10,11 @@
 #include <QCoreApplication>
 #include <QDateTime>
 #include <QDockWidget>
+#include <QDragEnterEvent>
+#include <QDropEvent>
+#include <QFileDialog>
+#include <QMimeData>
+#include <QToolButton>
 #include <QFileInfo>
 #include <QGridLayout>
 #include <QHBoxLayout>
@@ -18,6 +25,9 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPushButton>
+#include <QRegularExpression>
+#include <QDir>
+#include <QUrl>
 #include <QSettings>
 #include <QShortcut>
 #include <QStatusBar>
@@ -27,6 +37,8 @@
 #include <QWheelEvent>
 
 #include <algorithm>
+#include <memory>
+#include <mutex>
 #include <cmath>
 #include <functional>
 #include <vector>
@@ -78,6 +90,23 @@ Quality autoTier(int longSide, int nDevices)
 }
 
 qint64 nowMs() { return QDateTime::currentMSecsSinceEpoch(); }
+
+QStringList localPaths(const QMimeData *m)
+{
+    QStringList out;
+    for (const QUrl &u : m->urls())
+        if (u.isLocalFile() && !u.toLocalFile().isEmpty())
+            out << u.toLocalFile();
+    return out;
+}
+
+const QList<QPair<QString, QString>> kPushDirs = {
+    {"Download  (/sdcard/Download)", "/sdcard/Download/"},
+    {"Ảnh / Video - hiện trong Thư viện  (/sdcard/DCIM/Camera)", "/sdcard/DCIM/Camera/"},
+    {"Pictures  (/sdcard/Pictures)", "/sdcard/Pictures/"},
+    {"Documents  (/sdcard/Documents)", "/sdcard/Documents/"},
+    {"Music  (/sdcard/Music)", "/sdcard/Music/"},
+};
 
 // Bộ lọc sự kiện dùng lambda (khỏi phải tạo lớp con cho QLabel)
 class LambdaFilter : public QObject
@@ -236,6 +265,8 @@ Tile::Tile(Device *d, MainWindow *w) : device(d), m_wall(w)
     num->setStyleSheet("font-size:11px; font-weight:bold; border:none");
     groupLbl = new QLabel;
     groupLbl->hide();
+    m_netLbl = new QLabel;
+    m_netLbl->hide();
     title = new QLabel(d->serial);
     title->setStyleSheet("font-size:11px; border:none");
     title->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
@@ -256,7 +287,9 @@ Tile::Tile(Device *d, MainWindow *w) : device(d), m_wall(w)
     head->addWidget(check);
     head->addWidget(num);
     head->addWidget(groupLbl);
+    head->addWidget(m_netLbl);
     head->addWidget(title, 1);
+    setAcceptDrops(true);
 
     view = new ScreenView(d, w, QSize(40, 40));
     connect(view, &ScreenView::resized, this, &Tile::fit);
@@ -277,6 +310,48 @@ void Tile::fit()
 {
     const int b = 2;
     setFixedSize(view->minimumWidth() + 2 * (kPad + b), view->minimumHeight() + kHeaderH + 2 + 2 * (kPad + b));
+}
+
+void Tile::setNet(const QString &code, const QString &text)
+{
+    const QString key = code + "|" + text;
+    if (key == m_netState)
+        return;                                    // không đổi → không vẽ lại
+    m_netState = key;
+    if (code == "none") {
+        m_netLbl->hide();
+        return;
+    }
+    static const QHash<QString, QString> colors = {{"ok", "#2e7d32"}, {"wait", "#f9a825"}, {"busy", "#1e88e5"},
+                                                   {"lost", "#e53935"}, {"error", "#e53935"}, {"relay_off", "#e53935"}};
+    m_netLbl->setText(" 🌐 ");
+    m_netLbl->setToolTip("Mạng USB: " + text);
+    m_netLbl->setStyleSheet(QString("background:%1; color:white; border-radius:3px; font-size:10px; border:none")
+                                .arg(colors.value(code, "#999")));
+    m_netLbl->show();
+}
+
+void Tile::dragEnterEvent(QDragEnterEvent *e)
+{
+    if (e->mimeData()->hasUrls()) {
+        e->acceptProposedAction();
+        setStyleSheet("#tile{border:3px dashed #1a73e8; border-radius:4px}");
+    }
+}
+
+void Tile::dragLeaveEvent(QDragLeaveEvent *)
+{
+    setActive(m_wall->active() == device);
+}
+
+void Tile::dropEvent(QDropEvent *e)
+{
+    setActive(m_wall->active() == device);
+    const QStringList paths = localPaths(e->mimeData());
+    if (!paths.isEmpty()) {
+        e->acceptProposedAction();
+        m_wall->handleDrop(device, paths);
+    }
 }
 
 void Tile::setIndex(int i) { num->setText(QString("#%1").arg(i)); }
@@ -329,6 +404,7 @@ FocusPanel::FocusPanel(MainWindow *w) : m_wall(w)
     setObjectName("focus");
     setStyleSheet("#focus{border:2px solid #1a73e8; border-radius:4px; background:#fff}");
     setMinimumWidth(200);
+    setAcceptDrops(true);
     auto *lay = new QVBoxLayout(this);
     lay->setContentsMargins(4, 4, 4, 4);
     lay->setSpacing(4);
@@ -362,6 +438,21 @@ FocusPanel::FocusPanel(MainWindow *w) : m_wall(w)
         bar->addWidget(b);
     }
     lay->addLayout(bar);
+}
+
+void FocusPanel::dragEnterEvent(QDragEnterEvent *e)
+{
+    if (e->mimeData()->hasUrls() && m_dev)
+        e->acceptProposedAction();
+}
+
+void FocusPanel::dropEvent(QDropEvent *e)
+{
+    const QStringList paths = localPaths(e->mimeData());
+    if (!paths.isEmpty() && m_dev) {
+        e->acceptProposedAction();
+        m_wall->handleDrop(m_dev, paths);
+    }
 }
 
 void FocusPanel::setDevice(Device *d, const QImage &first)
@@ -400,9 +491,10 @@ void FocusPanel::refreshTitle()
 // =====================================================================================
 // BigWindow (cửa sổ riêng)
 // =====================================================================================
-BigWindow::BigWindow(Device *d, MainWindow *w) : device(d)
+BigWindow::BigWindow(Device *d, MainWindow *w) : device(d), m_wall(w)
 {
     setAttribute(Qt::WA_DeleteOnClose);
+    setAcceptDrops(true);
     resize(450, 900);
     auto *lay = new QVBoxLayout(this);
     view = new ScreenView(d, w, QSize(300, 600));
@@ -419,6 +511,21 @@ BigWindow::BigWindow(Device *d, MainWindow *w) : device(d)
     refreshTitle();
 }
 
+void BigWindow::dragEnterEvent(QDragEnterEvent *e)
+{
+    if (e->mimeData()->hasUrls())
+        e->acceptProposedAction();
+}
+
+void BigWindow::dropEvent(QDropEvent *e)
+{
+    const QStringList paths = localPaths(e->mimeData());
+    if (!paths.isEmpty()) {
+        e->acceptProposedAction();
+        m_wall->handleDrop(device, paths);
+    }
+}
+
 void BigWindow::refreshTitle()
 {
     const QString nick = Names::get(device->serial);
@@ -433,7 +540,10 @@ MainWindow::MainWindow()
 {
     setWindowTitle("PhoneWall (C++)");
     resize(1400, 850);
+    setAcceptDrops(true);
+    m_netAuto = QSettings("PhoneWall", "PhoneWall").value("net_auto_reconnect", "true").toString() == "true";
     buildUi();
+    m_net = new UsbNet([this](const QString &m) { logAsync(m); });
     m_groups = Groups::load();
     reloadGroupCombo();
 
@@ -473,6 +583,11 @@ MainWindow::MainWindow()
         }
     });
     QTimer::singleShot(200, this, &MainWindow::refresh);
+
+    auto *netTimer = new QTimer(this);                // huy hiệu 🌐 trên từng ô máy
+    connect(netTimer, &QTimer::timeout, this, &MainWindow::updateNetBadges);
+    netTimer->start(2000);
+    m_netThread = std::thread([this] { netStartup(); });
 }
 
 MainWindow::~MainWindow()
@@ -480,6 +595,8 @@ MainWindow::~MainWindow()
     m_quit = true;
     if (m_hotplugThread.joinable())
         m_hotplugThread.join();
+    if (m_netThread.joinable())
+        m_netThread.join();
 }
 
 void MainWindow::buildUi()
@@ -506,6 +623,48 @@ void MainWindow::buildUi()
     tb->addSeparator();
     tb->addAction("📋 Copy", this, [this] { copyFromPhone(COPY_KEY_COPY); });
     tb->addAction("📥 Dán", this, &MainWindow::pasteToPhone);
+    tb->addSeparator();
+
+    auto *apkBtn = new QToolButton;
+    apkBtn->setText("📦 Cài APK / File");
+    apkBtn->setPopupMode(QToolButton::InstantPopup);
+    apkBtn->setToolTip("Cài APK, gửi file vào máy (hoặc kéo thả file vào ô máy)");
+    auto *amenu = new QMenu(apkBtn);
+    amenu->addAction("📦 Cài APK... (.apk .xapk .apks)", this, [this] {
+        const QStringList files = QFileDialog::getOpenFileNames(this, "Chọn file APK", "",
+                                                                "Ứng dụng Android (*.apk *.xapk *.apks *.apkm);;Tất cả (*.*)");
+        if (!files.isEmpty())
+            installApks(m_active, files);
+    });
+    amenu->addAction("📄 Gửi file vào máy...", this, [this] {
+        const QStringList files = QFileDialog::getOpenFileNames(this, "Chọn file gửi vào máy");
+        if (!files.isEmpty())
+            pushPaths(m_active, files);
+    });
+    amenu->addAction("📁 Gửi cả thư mục vào máy...", this, [this] {
+        const QString d = QFileDialog::getExistingDirectory(this, "Chọn thư mục gửi vào máy");
+        if (!d.isEmpty())
+            pushPaths(m_active, {d});
+    });
+    amenu->addSeparator();
+    amenu->addAction("🗑 Gỡ app...", this, &MainWindow::uninstallDialog);
+    amenu->addSeparator();
+    amenu->addAction("🧦 Điền proxy vào SocksDroid (app đã mở sẵn)...", this, &MainWindow::proxyDialog);
+    apkBtn->setMenu(amenu);
+    tb->addWidget(apkBtn);
+    tb->addAction("🌐 Mạng USB", this, &MainWindow::openNetWindow)
+        ->setToolTip("Cấp mạng cho điện thoại qua cáp USB, mỗi máy 1 proxy (thay NetLink)");
+    auto *diagBtn = new QToolButton;
+    diagBtn->setText("🩺 Kiểm tra");
+    diagBtn->setPopupMode(QToolButton::InstantPopup);
+    auto *dmenu = new QMenu(diagBtn);
+    dmenu->addAction("🩺 Kiểm tra các máy đang tick", this, &MainWindow::checkDevices);
+    dmenu->addAction("☀ Bật màn hình + mở khóa vuốt (máy đang tick)", this, &MainWindow::wakeDevices);
+    dmenu->addAction("🔄 Kết nối lại máy lỗi (máy đang tick)", this, &MainWindow::reconnectBad);
+    dmenu->addSeparator();
+    dmenu->addAction("🔁 Khởi động lại máy đang tick...", this, [this] { rebootDevices(tickedDevices()); });
+    diagBtn->setMenu(dmenu);
+    tb->addWidget(diagBtn);
 
     // ---- hàng 2: nhóm + hiển thị ----
     addToolBarBreak();
@@ -1186,10 +1345,506 @@ void MainWindow::closeEvent(QCloseEvent *e)
     m_quit = true;
     if (m_hotplugThread.joinable())
         m_hotplugThread.join();
+    if (m_netThread.joinable())
+        m_netThread.join();
+    if (m_netWindow)
+        m_netWindow->close();
     std::vector<std::thread> stoppers;              // dừng các máy song song (đóng nhanh)
     for (Device *d : m_devices)
         stoppers.emplace_back([d] { d->stop(); });
     for (auto &t : stoppers)
         t.join();
     QMainWindow::closeEvent(e);
+}
+
+// =====================================================================================
+// Công cụ: cài APK, gửi file, kiểm tra, khởi động lại, SocksDroid, Mạng USB
+// =====================================================================================
+void MainWindow::logAsync(const QString &msg)
+{
+    QPointer<MainWindow> self(this);
+    QMetaObject::invokeMethod(qApp, [self, msg] { if (self) self->log(msg); }, Qt::QueuedConnection);
+}
+
+QStringList MainWindow::serials() const
+{
+    QStringList k = m_tiles.keys();
+    k.sort();
+    return k;
+}
+
+bool MainWindow::isTicked(const QString &serial) const
+{
+    return m_tiles.contains(serial) && m_tiles.value(serial)->check->isChecked();
+}
+
+void MainWindow::setNetAuto(bool on)
+{
+    m_netAuto = on;
+    QSettings("PhoneWall", "PhoneWall").setValue("net_auto_reconnect", on ? "true" : "false");
+}
+
+void MainWindow::runBatch(const QString &title, const QList<Device *> &devs, Job job, int parallel, DoneFn onDone,
+                          double delaySec)
+{
+    if (devs.isEmpty())
+        return;
+    const int total = devs.size();
+    QHash<Device *, QString> names;                        // tên lấy sẵn ở luồng chính
+    for (Device *d : devs)
+        names[d] = label(d);
+    log(QString("%1: bắt đầu trên %2 máy...").arg(title).arg(total));
+    ++m_batchRunning;
+    QPointer<MainWindow> self(this);
+    std::thread([self, this, title, devs, job, parallel, onDone, delaySec, total, names] {
+        std::mutex mtx;
+        int next = 0, done = 0, okN = 0;
+        QStringList fails;
+        auto worker = [&] {
+            while (true) {
+                Device *d;
+                {
+                    std::lock_guard<std::mutex> l(mtx);
+                    if (next >= total)
+                        return;
+                    d = devs[next++];
+                }
+                Outcome r;
+                try {
+                    r = job(d);
+                } catch (const std::exception &e) {
+                    r = {false, QString::fromStdString(e.what())};
+                }
+                int k;
+                {
+                    std::lock_guard<std::mutex> l(mtx);
+                    k = ++done;
+                    okN += r.first;
+                    if (!r.first)
+                        fails << names.value(d);
+                }
+                const QString line = QString("[%1/%2] %3: %4 %5").arg(k).arg(total).arg(names.value(d), r.first ? "✔" : "✘", r.second);
+                QMetaObject::invokeMethod(qApp, [self, onDone, d, r, line] {
+                    if (!self)
+                        return;
+                    self->log(line);
+                    if (onDone)
+                        onDone(d, r);
+                }, Qt::QueuedConnection);
+            }
+        };
+        const int n = std::max(1, std::min(parallel, total));
+        std::vector<std::thread> ts;
+        for (int i = 0; i < n; ++i) {
+            ts.emplace_back(worker);
+            if (delaySec > 0 && i < n - 1)
+                std::this_thread::sleep_for(std::chrono::milliseconds(int(delaySec * 1000)));
+        }
+        for (auto &t : ts)
+            t.join();
+        QString summary = QString("%1: xong %2/%3 máy").arg(title).arg(okN).arg(total);
+        if (!fails.isEmpty())
+            summary += " — lỗi: " + fails.mid(0, 10).join(", ") + (fails.size() > 10 ? " ..." : "");
+        QMetaObject::invokeMethod(qApp, [self, summary] {
+            if (!self)
+                return;
+            self->log(summary);
+            --self->m_batchRunning;
+        }, Qt::QueuedConnection);
+    }).detach();
+}
+
+QList<Device *> MainWindow::tickedDevices()
+{
+    QList<Device *> out;
+    for (const QString &s : serials())
+        if (isTicked(s))
+            out << m_devices.value(s);
+    if (out.isEmpty())
+        log("Chưa tick máy nào");
+    return out;
+}
+
+QList<Device *> MainWindow::pickTargets(Device *source, const QString &what)
+{
+    if (!source)
+        source = m_active;
+    const QList<Device *> devs = targets(source);
+    if (devs.isEmpty()) {
+        log("Hãy click chọn 1 máy trước (hoặc bật Đồng bộ và tick máy)");
+        return {};
+    }
+    if (devs.size() > 1) {
+        QStringList names;
+        for (int i = 0; i < std::min<int>(8, devs.size()); ++i)
+            names << label(devs[i]);
+        if (QMessageBox::question(this, "Xác nhận", QString("%1\n\nTrên %2 máy: %3%4").arg(what).arg(devs.size())
+                                                        .arg(names.join(", "), devs.size() > 8 ? " ..." : "")) != QMessageBox::Yes)
+            return {};
+    }
+    return devs;
+}
+
+void MainWindow::handleDrop(Device *source, const QStringList &paths)
+{
+    QStringList apks, others;
+    for (const QString &p : paths)
+        (Tools::isApk(p) ? apks : others) << p;
+    if (!apks.isEmpty())
+        installApks(source, apks);
+    if (!others.isEmpty())
+        pushPaths(source, others);
+}
+
+void MainWindow::dragEnterEvent(QDragEnterEvent *e)
+{
+    if (e->mimeData()->hasUrls())
+        e->acceptProposedAction();
+}
+
+void MainWindow::dropEvent(QDropEvent *e)
+{
+    const QStringList paths = localPaths(e->mimeData());
+    if (!paths.isEmpty()) {
+        e->acceptProposedAction();
+        handleDrop(m_active, paths);
+    }
+}
+
+void MainWindow::installApks(Device *source, const QStringList &files)
+{
+    QStringList names;
+    for (const QString &f : files)
+        names << QFileInfo(f).fileName();
+    const QList<Device *> devs = pickTargets(source, "Cài " + names.join(", ") + "?");
+    if (devs.isEmpty())
+        return;
+    runBatch("Cài " + names.join(", "), devs, [files](Device *d) -> Outcome {
+        bool ok = true;
+        QStringList msgs;
+        for (const QString &f : files) {
+            Outcome r = Tools::installPackage(d->serial, f);
+            ok = ok && r.first;
+            msgs << (files.size() > 1 ? QFileInfo(f).fileName() + ": " + r.second : r.second);
+        }
+        return {ok, msgs.join(" | ")};
+    }, 4);
+}
+
+QString MainWindow::askRemoteDir(const QStringList &paths)
+{
+    static const QStringList media = {"jpg", "jpeg", "png", "gif", "webp", "mp4", "mov", "mkv", "3gp", "heic"};
+    bool allMedia = true;
+    for (const QString &p : paths)
+        allMedia = allMedia && media.contains(QFileInfo(p).suffix().toLower());
+    QStringList items;
+    for (const auto &d : kPushDirs)
+        items << d.first;
+    items << "Thư mục khác...";
+    bool ok = false;
+    const QString choice = QInputDialog::getItem(this, "Gửi vào đâu?", "Thư mục trên điện thoại:", items, allMedia ? 1 : 0, false, &ok);
+    if (!ok)
+        return {};
+    for (const auto &d : kPushDirs)
+        if (d.first == choice)
+            return d.second;
+    const QString text = QInputDialog::getText(this, "Thư mục khác", "Đường dẫn trên máy:", QLineEdit::Normal, "/sdcard/", &ok).trimmed();
+    return ok && text.startsWith('/') ? text : QString();
+}
+
+void MainWindow::pushPaths(Device *source, const QStringList &paths)
+{
+    const QString remote = askRemoteDir(paths);
+    if (remote.isEmpty())
+        return;
+    QStringList names;
+    for (const QString &p : paths)
+        names << QFileInfo(QDir::cleanPath(p)).fileName();
+    const QList<Device *> devs = pickTargets(source, QString("Gửi %1 vào %2?").arg(names.join(", "), remote));
+    if (devs.isEmpty())
+        return;
+    runBatch("Gửi " + names.join(", "), devs, [paths, remote](Device *d) -> Outcome {
+        bool ok = true;
+        QStringList msgs;
+        for (const QString &p : paths) {
+            Outcome r = Tools::pushPath(d->serial, p, remote);
+            ok = ok && r.first;
+            msgs << r.second;
+        }
+        return {ok, msgs.join(" | ")};
+    }, 4);
+}
+
+void MainWindow::uninstallDialog()
+{
+    if (!m_active) {
+        log("Hãy click chọn 1 máy trước");
+        return;
+    }
+    const QStringList pkgs = Tools::userPackages(m_active->serial);
+    if (pkgs.isEmpty()) {
+        log("Máy không có app nào do người dùng cài");
+        return;
+    }
+    bool ok = false;
+    const QString pkg = QInputDialog::getItem(this, "Gỡ app", QString("App đã cài trên %1:").arg(label(m_active)), pkgs, 0, true, &ok).trimmed();
+    if (!ok || pkg.isEmpty())
+        return;
+    const QList<Device *> devs = pickTargets(m_active, QString("Gỡ app %1?").arg(pkg));
+    if (devs.isEmpty())
+        return;
+    runBatch("Gỡ " + pkg, devs, [pkg](Device *d) { return Tools::uninstall(d->serial, pkg); }, 4);
+}
+
+void MainWindow::proxyDialog()
+{
+    if (m_tiles.isEmpty()) {
+        log("Chưa có máy nào");
+        return;
+    }
+    ProxyDialog dlg(this);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    const auto plan = dlg.plan();
+    const bool start = dlg.autoStart(), pause = dlg.pauseVideo();
+    QHash<QString, Tools::Proxy> bySerial;
+    QList<Device *> devs;
+    for (const auto &pp : plan)
+        if (Device *d = m_devices.value(pp.first)) {
+            bySerial[pp.first] = pp.second;
+            devs << d;
+        }
+    if (m_sync->isChecked())
+        log("⚠ Đang điền proxy: đừng bấm vào các máy (chế độ Đồng bộ sẽ làm lệch thao tác)");
+    QHash<QString, QString> names;
+    for (Device *d : devs)
+        names[d->serial] = label(d);
+    QPointer<MainWindow> self(this);
+    runBatch("Điền proxy SocksDroid", devs, [self, bySerial, names, start, pause](Device *d) -> Outcome {
+        const Tools::Proxy p = bySerial.value(d->serial);
+        const QString name = names.value(d->serial);
+        const bool wasRunning = d->wanted();
+        if (pause && wasRunning) {
+            emit d->status("⏸ Tạm dừng hình - đang điền proxy...");
+            d->stop();
+        }
+        Outcome r = Tools::fillSocksDroid(d->serial, p, start, [self, name](const QString &m) {
+            if (self)
+                self->logAsync("   " + name + ": " + m);
+        });
+        if (pause && wasRunning)
+            d->start();
+        if (r.first)
+            Tools::saveProxyAssignment(d->serial, name, p);
+        return r;
+    }, dlg.parallel());
+}
+
+void MainWindow::checkDevices()
+{
+    const QList<Device *> devs = tickedDevices();
+    if (devs.isEmpty())
+        return;
+    log(QString("🩺 Đang kiểm tra %1 máy...").arg(devs.size()));
+    QHash<Device *, QString> names;
+    QHash<Device *, bool> ready;
+    for (Device *d : devs) {
+        names[d] = label(d);
+        ready[d] = d->controlReady();
+    }
+    QPointer<MainWindow> self(this);
+    std::thread([self, devs, names, ready] {
+        QHash<Device *, Tools::DiagInfo> infos;
+        std::mutex mtx;
+        int next = 0;
+        auto worker = [&] {
+            while (true) {
+                Device *d;
+                {
+                    std::lock_guard<std::mutex> l(mtx);
+                    if (next >= devs.size())
+                        return;
+                    d = devs[next++];
+                }
+                Tools::DiagInfo inf = Tools::diagnose(d->serial);
+                std::lock_guard<std::mutex> l(mtx);
+                infos[d] = inf;
+            }
+        };
+        std::vector<std::thread> ts;
+        for (int i = 0; i < std::min<int>(8, devs.size()); ++i)
+            ts.emplace_back(worker);
+        for (auto &t : ts)
+            t.join();
+        QStringList problems;
+        int okN = 0;
+        for (Device *d : devs) {
+            const Tools::DiagInfo &inf = infos[d];
+            QStringList issues;
+            if (!ready.value(d))
+                issues << "mất kết nối điều khiển (đang kết nối lại / lỗi)";
+            if (inf.awake == 0)
+                issues << "đang TẮT màn hình";
+            else if (inf.locked)
+                issues << "đang KHÓA màn hình";
+            if (issues.isEmpty())
+                ++okN;
+            else
+                problems << "✘ " + names.value(d) + ": " + issues.join(", ");
+        }
+        QStringList lines{QString("Kiểm tra %1 máy đang tick:").arg(devs.size()), QString("✔ %1 máy sẵn sàng nhận thao tác").arg(okN)};
+        lines += problems;
+        QMap<QString, QStringList> apps, ratios;
+        for (Device *d : devs) {
+            const Tools::DiagInfo &inf = infos[d];
+            apps[inf.app.isEmpty() ? "?" : inf.app] << names.value(d);
+            QRegularExpressionMatch m = QRegularExpression("(\\d+)x(\\d+)").match(inf.size);
+            const QString key = m.hasMatch() ? QString::number(m.captured(2).toDouble() / m.captured(1).toDouble(), 'f', 2) : "?";
+            ratios[key] << QString("%1 (%2)").arg(names.value(d), inf.size.isEmpty() ? "?" : inf.size);
+        }
+        auto biggest = [](const QMap<QString, QStringList> &m) {
+            QString best;
+            for (auto it = m.begin(); it != m.end(); ++it)
+                if (best.isEmpty() || it.value().size() > m.value(best).size())
+                    best = it.key();
+            return best;
+        };
+        if (apps.size() > 1) {
+            const QString main = biggest(apps);
+            lines << "" << QString("⚠ Các máy đang mở MÀN HÌNH KHÁC NHAU (đa số: %1, %2 máy):").arg(main).arg(apps[main].size());
+            for (auto it = apps.begin(); it != apps.end(); ++it)
+                if (it.key() != main)
+                    lines << QString("   • %1: %2").arg(it.key(), it.value().mid(0, 6).join(", ")) + (it.value().size() > 6 ? " ..." : "");
+        }
+        if (ratios.size() > 1) {
+            const QString main = biggest(ratios);
+            lines << "" << "⚠ Có máy KHÁC TỈ LỆ màn hình — chạm theo tỉ lệ nên có thể lệch nút:";
+            for (auto it = ratios.begin(); it != ratios.end(); ++it)
+                if (it.key() != main)
+                    lines << "   • " + it.value().mid(0, 6).join(", ");
+        }
+        QMetaObject::invokeMethod(qApp, [self, lines] {
+            if (!self)
+                return;
+            for (const QString &l : lines)
+                if (!l.trimmed().isEmpty())
+                    self->log(l);
+            QMessageBox::information(self, "Kiểm tra máy", lines.join("\n"));
+        }, Qt::QueuedConnection);
+    }).detach();
+}
+
+void MainWindow::wakeDevices()
+{
+    const QList<Device *> devs = tickedDevices();
+    runBatch("Bật màn hình", devs, [](Device *d) { return Tools::wake(d->serial); }, 8);
+}
+
+void MainWindow::reconnectBad()
+{
+    QList<Device *> devs;
+    for (Device *d : tickedDevices())
+        if (!d->controlReady())
+            devs << d;
+    if (devs.isEmpty()) {
+        log("Không có máy nào bị mất kết nối điều khiển");
+        return;
+    }
+    runBatch("Kết nối lại", devs, [](Device *d) -> Outcome {
+        d->restart(d->quality());
+        for (int i = 0; i < 30; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            if (d->controlReady())
+                return {true, "đã kết nối lại"};
+        }
+        return {false, "chưa kết nối lại được (thử rút/cắm lại cáp)"};
+    }, 4);
+}
+
+void MainWindow::rebootDevices(QList<Device *> devs)
+{
+    devs.removeAll(nullptr);
+    if (devs.isEmpty())
+        return;
+    QStringList names;
+    for (int i = 0; i < std::min<int>(8, devs.size()); ++i)
+        names << label(devs[i]);
+    if (QMessageBox::question(this, "Khởi động lại", QString("Khởi động lại %1 máy?\n%2%3\n\nMáy mất hình khoảng 1 phút rồi tự hiện lại.")
+                                                         .arg(devs.size()).arg(names.join(", "), devs.size() > 8 ? " ..." : ""))
+        != QMessageBox::Yes)
+        return;
+    QHash<QString, QString> nm;
+    for (Device *d : devs)
+        nm[d->serial] = label(d);
+    QPointer<MainWindow> self(this);
+    UsbNet *net = m_net;
+    runBatch("Khởi động lại", devs, [self, nm, net](Device *d) -> Outcome {
+        const QString name = nm.value(d->serial);
+        Outcome r = Tools::reboot(d->serial, [self, name](const QString &m) {
+            if (self)
+                self->logAsync("🔁 " + name + ": " + m);
+        });
+        if (r.first && net && net->wanted(d->serial)) {
+            if (self)
+                self->logAsync("🔁 " + name + ": cấp lại Mạng USB...");
+            Outcome n = net->connect(d->serial, true, false, [](const QString &) {});
+            r.second += " · Mạng USB: " + (n.first ? QString("đã cấp lại") : n.second);
+        }
+        return r;
+    }, 20);
+}
+
+// ---------------------------------------------------------------- Mạng USB
+void MainWindow::openNetWindow()
+{
+    if (!m_netWindow) {
+        m_netWindow = new NetWindow(this);
+        m_netWindow->setAttribute(Qt::WA_DeleteOnClose, false);
+    }
+    m_netWindow->reload();
+    m_netWindow->show();
+    m_netWindow->raise();
+    m_netWindow->activateWindow();
+}
+
+void MainWindow::updateNetBadges()
+{
+    if (!m_net)
+        return;
+    for (auto it = m_tiles.begin(); it != m_tiles.end(); ++it) {
+        const UsbNet::State st = m_net->deviceState(it.key());
+        it.value()->setNet(st.code, st.text);
+    }
+}
+
+void MainWindow::netStartup()
+{
+    // mở PhoneWall: trước đó có máy dùng Mạng USB → bật relay; sau đó canh tự cấp lại máy mất mạng
+    auto sleepQuit = [this](int ms) {
+        for (int i = 0; i < ms / 100 && !m_quit; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    };
+    sleepQuit(3000);
+    if (!m_quit && !m_net->wantedList().isEmpty()) {
+        Outcome r = m_net->ensureRelays();
+        if (!r.first)
+            logAsync("⚠ Không bật được relay Mạng USB: " + r.second);
+    }
+    while (!m_quit) {
+        sleepQuit(5000);
+        if (m_quit || !m_netAuto || m_net->wantedList().isEmpty())
+            continue;
+        const QStringList online = Adb::listDevicesCached(3000);
+        const QSet<QString> on(online.begin(), online.end());
+        for (const QString &s : m_net->needReconnect(on)) {
+            logAsync(QString("🌐 %1: mất mạng USB → tự cấp lại").arg(Names::get(s).isEmpty() ? s : Names::get(s)));
+            UsbNet *net = m_net;
+            QPointer<MainWindow> self(this);
+            std::thread([net, s, self] {
+                Outcome r = net->connect(s, true, false, [](const QString &) {});
+                if (self)
+                    self->logAsync(QString("🌐 %1: %2 %3").arg(Names::get(s).isEmpty() ? s : Names::get(s), r.first ? "✔" : "✘", r.second));
+            }).detach();
+        }
+    }
 }

@@ -1,0 +1,800 @@
+#include "Tools.h"
+#include "Adb.h"
+
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QMutex>
+#include <QProcess>
+#include <QRegularExpression>
+#include <QSaveFile>
+#include <QTemporaryDir>
+#include <QThread>
+#include <QUrl>
+#include <QXmlStreamReader>
+
+#include <cstring>
+#include <stdexcept>
+
+namespace {
+
+void sleepS(double s) { QThread::msleep(static_cast<unsigned long>(s * 1000)); }
+double nowS() { return QDateTime::currentMSecsSinceEpoch() / 1000.0; }
+std::runtime_error fail(const QString &m) { return std::runtime_error(m.toStdString()); }
+
+const QList<QPair<QString, QString>> kInstallErrors = {
+    {"INSTALL_FAILED_UPDATE_INCOMPATIBLE", "app cũ trên máy khác chữ ký → gỡ app cũ rồi cài lại"},
+    {"INSTALL_FAILED_VERSION_DOWNGRADE", "máy đang có bản mới hơn → gỡ app cũ rồi cài lại"},
+    {"INSTALL_FAILED_INSUFFICIENT_STORAGE", "máy hết bộ nhớ"},
+    {"INSTALL_FAILED_USER_RESTRICTED", "máy chặn cài qua USB (Xiaomi/Oppo: bật 'Cài đặt qua USB' trong Tùy chọn nhà phát triển)"},
+    {"INSTALL_FAILED_NO_MATCHING_ABIS", "APK không hợp CPU của máy (tải bản arm64/armeabi phù hợp)"},
+    {"INSTALL_FAILED_OLDER_SDK", "Android của máy quá cũ so với app"},
+    {"INSTALL_FAILED_ALREADY_EXISTS", "app đã có"},
+    {"INSTALL_FAILED_INVALID_APK", "file APK hỏng"},
+    {"INSTALL_PARSE_FAILED", "file APK hỏng / không đọc được"},
+    {"INSTALL_FAILED_VERIFICATION_FAILURE", "máy chặn xác minh (tắt 'Xác minh ứng dụng qua USB')"},
+    {"INSTALL_FAILED_ABORTED", "người dùng / máy huỷ cài (xem màn hình máy có hỏi xác nhận không)"},
+    {"INSTALL_FAILED_MISSING_SPLIT", "thiếu file split APK (dùng .xapk / .apks đầy đủ)"},
+};
+
+QString explainInstall(const QString &out)
+{
+    QRegularExpressionMatch m = QRegularExpression("(INSTALL_[A-Z_]+)").match(out);
+    if (m.hasMatch()) {
+        const QString code = m.captured(1);
+        for (const auto &e : kInstallErrors)
+            if (code.startsWith(e.first))
+                return QString("%1 [%2]").arg(e.second, code);
+        return code;
+    }
+    QStringList lines = out.split('\n', Qt::SkipEmptyParts);
+    return lines.isEmpty() ? QString("lỗi không rõ") : lines.last().trimmed().left(150);
+}
+
+bool isAscii(const QString &s)
+{
+    for (QChar c : s)
+        if (c.unicode() >= 128)
+            return false;
+    return true;
+}
+
+QString asciiPath(const QString &path, const QString &tmpDir, int idx)
+{
+    if (isAscii(path))
+        return path;
+    QString ext = QFileInfo(path).suffix().toLower();
+    QString dst = QString("%1/pw_%2.%3").arg(tmpDir).arg(idx).arg(ext.isEmpty() ? "apk" : ext);
+    QFile::remove(dst);
+    QFile::copy(path, dst);
+    return dst;
+}
+
+QStringList deviceAbis(const QString &serial)
+{
+    QString out = Adb::shell(serial, "getprop ro.product.cpu.abilist");
+    if (out.isEmpty())
+        out = Adb::shell(serial, "getprop ro.product.cpu.abi");
+    QStringList abis;
+    for (const QString &a : out.split(',', Qt::SkipEmptyParts))
+        abis << a.trimmed().replace('-', '_');
+    return abis;
+}
+
+QStringList filterAbiSplits(const QString &serial, const QStringList &apks)
+{
+    const QStringList abis = deviceAbis(serial);
+    static const QStringList all = {"arm64_v8a", "armeabi_v7a", "armeabi", "x86_64", "x86", "mips"};
+    auto abiOf = [](const QString &p) -> QString {
+        const QString name = QFileInfo(p).fileName().toLower();
+        for (const QString &a : all)
+            if (name.endsWith("." + a + ".apk") || name == a + ".apk")
+                return a;
+        return {};
+    };
+    QStringList keep;
+    for (const QString &p : apks) {
+        const QString a = abiOf(p);
+        if (a.isEmpty() || abis.isEmpty() || abis.contains(a))
+            keep << p;
+    }
+    return keep.isEmpty() ? apks : keep;
+}
+
+Outcome installFiles(const QString &serial, QStringList files)
+{
+    QTemporaryDir tmp(QDir::tempPath() + "/pw_apk_XXXXXX");
+    for (int i = 0; i < files.size(); ++i)
+        files[i] = QDir::toNativeSeparators(asciiPath(files[i], tmp.path(), i));
+    const QString verb = files.size() > 1 ? "install-multiple" : "install";
+    QString out;
+    const QList<QStringList> flagSets = {{"-r", "-d", "-g"}, {"-r", "-d"}, {"-r"}};   // máy cũ không hiểu -g / -d
+    for (const QStringList &flags : flagSets) {
+        Adb::Result r = Adb::run(serial, QStringList{verb} + flags + files, 900000);
+        out = r.text();
+        if (out.contains("Success"))
+            return {true, "cài xong"};
+        if (!QRegularExpression("Unknown option|unrecognized|-g|-d").match(out).hasMatch())
+            break;
+    }
+    return {false, explainInstall(out)};
+}
+
+QString humanSize(qint64 n)
+{
+    return n >= 1048576 ? QString("%1 MB").arg(n / 1048576.0, 0, 'f', 1) : QString("%1 KB").arg(std::max<qint64>(1, n / 1024));
+}
+
+} // namespace
+
+namespace Tools {
+
+const QStringList kApkExts = {".apk", ".xapk", ".apks", ".apkm"};
+
+bool isApk(const QString &path)
+{
+    const QString l = path.toLower();
+    for (const QString &e : kApkExts)
+        if (l.endsWith(e))
+            return QFileInfo(path).isFile();
+    return false;
+}
+
+QString shQuote(const QString &s)
+{
+    QString r = s;
+    r.replace("'", "'\"'\"'");
+    return "'" + r + "'";
+}
+
+Outcome installPackage(const QString &serial, const QString &path)
+{
+    if (path.toLower().endsWith(".apk"))
+        return installFiles(serial, {path});
+    // .xapk / .apks / .apkm = file zip chứa nhiều apk (+ OBB): giải nén bằng tar có sẵn trong Windows 10+
+    QTemporaryDir tmp(QDir::tempPath() + "/pw_bundle_XXXXXX");
+    QProcess p;
+    Adb::hideWindow(p);
+    p.start("tar", {"-xf", QDir::toNativeSeparators(path), "-C", QDir::toNativeSeparators(tmp.path())});
+    if (!p.waitForStarted(5000) || !p.waitForFinished(600000) || p.exitCode() != 0)
+        return {false, "không giải nén được gói (file hỏng / mã hoá?) " + QString::fromLocal8Bit(p.readAllStandardError()).trimmed().left(100)};
+    QStringList apks, obbDirs;
+    QDirIterator it(tmp.path(), QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString f = it.next();
+        const QString rel = QDir(tmp.path()).relativeFilePath(f);
+        const QFileInfo fi(f);
+        if (fi.isDir()) {
+            if (rel.toLower().startsWith("android/obb/") && rel.count('/') == 2)
+                obbDirs << f;
+        } else if (f.toLower().endsWith(".apk") && !rel.toLower().contains("android/obb")) {
+            apks << f;
+        }
+    }
+    if (apks.isEmpty())
+        return {false, "trong gói không có file .apk"};
+    apks = filterAbiSplits(serial, apks);
+    Outcome res = installFiles(serial, apks);
+    if (res.first && !obbDirs.isEmpty()) {
+        Adb::shell(serial, "mkdir -p /sdcard/Android/obb");
+        for (const QString &d : obbDirs) {
+            Adb::Result r = Adb::run(serial, {"push", QDir::toNativeSeparators(d), "/sdcard/Android/obb/"}, 3600000);
+            if (r.code != 0)
+                return {false, "đã cài app nhưng chép OBB lỗi: " + r.text().left(120)};
+        }
+        res.second += QString(" + chép %1 thư mục OBB").arg(obbDirs.size());
+    }
+    if (res.first && apks.size() > 1)
+        res.second += QString(" (%1 file apk)").arg(apks.size());
+    return res;
+}
+
+Outcome pushPath(const QString &serial, const QString &local, QString remoteDir)
+{
+    if (!remoteDir.endsWith('/'))
+        remoteDir += '/';
+    Adb::shell(serial, "mkdir -p " + shQuote(remoteDir));
+    Adb::Result r = Adb::run(serial, {"push", QDir::toNativeSeparators(local), remoteDir}, 3600000);
+    const QString out = r.text();
+    if (r.code != 0) {
+        QStringList lines = out.split('\n', Qt::SkipEmptyParts);
+        return {false, lines.isEmpty() ? QString("lỗi push") : lines.last().trimmed().left(150)};
+    }
+    QString name = QFileInfo(QDir::cleanPath(local)).fileName();
+    const QString remote = remoteDir + name;
+    if (QFileInfo(local).isFile()) {                     // báo cho Thư viện thấy ảnh/video mới
+        const QString uri = "file://" + QString::fromUtf8(QUrl::toPercentEncoding(remote, "/"));
+        Adb::shell(serial, "am broadcast -a android.intent.action.MEDIA_SCANNER_SCAN_FILE -d " + shQuote(uri));
+    }
+    QString size;
+    QRegularExpressionMatch m = QRegularExpression("\\((\\d+) bytes").match(out);
+    if (m.hasMatch())
+        size = " (" + humanSize(m.captured(1).toLongLong()) + ")";
+    return {true, "→ " + remote + size};
+}
+
+QStringList userPackages(const QString &serial)
+{
+    QStringList pkgs;
+    for (const QString &l : Adb::shell(serial, "pm list packages -3").split('\n'))
+        if (l.startsWith("package:"))
+            pkgs << l.mid(8).trimmed();
+    pkgs.sort();
+    return pkgs;
+}
+
+Outcome uninstall(const QString &serial, const QString &pkg)
+{
+    const QString out = Adb::run(serial, {"uninstall", pkg}, 120000).text();
+    if (out.contains("Success"))
+        return {true, "đã gỡ"};
+    QString e = explainInstall(out);
+    return {false, e.isEmpty() ? QString("máy không có app này") : e};
+}
+
+DiagInfo diagnose(const QString &serial)
+{
+    const QString out = Adb::shell(serial,
+        "dumpsys power | grep -m1 mWakefulness=; "
+        "dumpsys window | grep -E 'mCurrentFocus=|mDreamingLockscreen=|mShowingLockscreen=|"
+        "isStatusBarKeyguard=|mKeyguardShowing=' ; wm size", 15000);
+    DiagInfo info;
+    QRegularExpressionMatch m = QRegularExpression("mWakefulness=(\\w+)").match(out);
+    if (m.hasMatch())
+        info.awake = m.captured(1).toLower() == "awake" ? 1 : 0;
+    info.locked = QRegularExpression("(mDreamingLockscreen|mShowingLockscreen|isStatusBarKeyguard|mKeyguardShowing)=true")
+                      .match(out).hasMatch();
+    m = QRegularExpression("mCurrentFocus=Window\\{[^}]*?\\s(\\S+?)(?:/(\\S+?))?\\}").match(out);
+    if (m.hasMatch())
+        info.app = m.captured(1);
+    m = QRegularExpression("Override size:\\s*(\\d+x\\d+)").match(out);
+    if (!m.hasMatch())
+        m = QRegularExpression("Physical size:\\s*(\\d+x\\d+)").match(out);
+    if (m.hasMatch())
+        info.size = m.captured(1);
+    return info;
+}
+
+Outcome wake(const QString &serial)
+{
+    Adb::shell(serial, "input keyevent 224; sleep 0.5; wm dismiss-keyguard");
+    sleepS(1);
+    if (diagnose(serial).locked)
+        return {false, "vẫn khóa (máy có mật khẩu/mã PIN → mở tay)"};
+    return {true, "đã bật màn hình"};
+}
+
+bool waitBoot(const QString &serial, int timeoutSec)
+{
+    const double end = nowS() + timeoutSec;
+    while (nowS() < end) {
+        if (Adb::listDevices().contains(serial) && Adb::shell(serial, "getprop sys.boot_completed", 10000).endsWith("1"))
+            return true;
+        sleepS(4);
+    }
+    return false;
+}
+
+Outcome reboot(const QString &serial, const LogFn &step)
+{
+    auto wentDown = [&](int waitSec) {
+        const double end = nowS() + waitSec;
+        while (nowS() < end) {
+            sleepS(1.5);
+            if (!Adb::listDevices().contains(serial))
+                return true;
+            if (!Adb::shell(serial, "getprop sys.boot_completed", 6000).endsWith("1"))
+                return true;
+        }
+        return false;
+    };
+    // máy hãng khác nhau chặn cách khác nhau → thử lần lượt
+    const QList<QPair<QString, QStringList>> tries = {
+        {"adb reboot", {"reboot"}},
+        {"shell reboot", {"shell", "reboot"}},
+        {"svc power reboot", {"shell", "svc power reboot"}},
+        {"am REBOOT", {"shell", "am start -a android.intent.action.REBOOT"}},
+    };
+    QStringList errs;
+    bool down = false;
+    for (const auto &t : tries) {
+        const QString out = Adb::run(serial, t.second, 30000).text();
+        step(t.first + (out.isEmpty() ? QString() : " → " + out.right(80)));
+        if (wentDown(15)) {
+            down = true;
+            break;
+        }
+        errs << t.first + ": " + (out.isEmpty() ? QString("máy không tắt") : out.right(60));
+    }
+    if (!down)
+        return {false, "máy không chịu khởi động lại — " + errs.join(" | ")};
+    step("đang khởi động lại...");
+    sleepS(8);
+    if (!waitBoot(serial, 300))
+        return {false, "sau 5 phút chưa thấy máy lên lại (máy kẹt khởi động / cáp lỏng?)"};
+    sleepS(4);
+    Adb::shell(serial, "input keyevent 224; sleep 1; wm dismiss-keyguard", 15000);
+    QString msg = "đã khởi động xong";
+    if (diagnose(serial).locked)
+        msg += " · ⚠ máy có mật khẩu/PIN: mở khoá tay";
+    return {true, msg};
+}
+
+// ---------------------------------------------------------------- proxy
+static std::optional<Proxy> parseProxyLine(QString line, const QString &defaultType)
+{
+    Proxy p;
+    p.type = defaultType;
+    QRegularExpressionMatch m = QRegularExpression("^(socks5h?|socks4|socks|https?)://",
+                                                   QRegularExpression::CaseInsensitiveOption).match(line);
+    if (m.hasMatch()) {
+        p.type = m.captured(1).toLower().startsWith("socks") ? "socks5" : "http";
+        line = line.mid(m.capturedLength());
+    }
+    QString host, port, user, pw;
+    const QStringList parts = line.split(':');
+    bool digits = parts.size() >= 2 && QRegularExpression("^\\s*\\d+\\s*$").match(parts[1]).hasMatch();
+    if (parts.size() >= 4 && digits) {
+        host = parts[0];
+        port = parts[1];
+        user = parts[2];
+        pw = parts.mid(3).join(':');
+    } else if (parts.size() == 2 && !line.contains('@')) {
+        host = parts[0];
+        port = parts[1];
+    } else if (line.contains('@') &&
+               QRegularExpression("^[^@:\\s]+:\\d+$").match(line.section('@', -1).trimmed()).hasMatch()) {
+        const QString cred = line.section('@', 0, -2), hp = line.section('@', -1).trimmed();
+        user = cred.section(':', 0, 0);
+        pw = cred.section(':', 1);
+        host = hp.section(':', 0, -2);
+        port = hp.section(':', -1);
+    } else {
+        return std::nullopt;
+    }
+    host = host.trimmed();
+    port = port.trimmed();
+    bool ok = false;
+    const int pn = port.toInt(&ok);
+    if (host.isEmpty() || !ok || pn <= 0 || pn >= 65536)
+        return std::nullopt;
+    p.host = host;
+    p.port = pn;
+    p.user = user.trimmed();
+    p.pass = pw.trimmed();
+    p.raw = QString("%1:%2").arg(host).arg(pn) + (p.user.isEmpty() ? QString() : QString(":%1:%2").arg(p.user, p.pass));
+    if (p.type == "socks5")
+        p.raw = "socks5://" + p.raw;
+    return p;
+}
+
+std::optional<Proxy> parseProxy(const QString &text, const QString &defaultType)
+{
+    QString line = text.trimmed();
+    if (line.startsWith(QChar(0xFEFF)))
+        line = line.mid(1).trimmed();
+    if (line.isEmpty() || line.startsWith('#'))
+        return std::nullopt;
+    line.replace(QRegularExpression("\\[([^\\]]+)\\]\\([^)]*\\)"), "\\1");        // [ip:port](https://..) → ip:port
+    auto p = parseProxyLine(line, defaultType);
+    if (!p) {
+        QString alt = line;
+        alt.replace(QRegularExpression("\\s*[|;\\t]\\s*|\\s+"), ":");                // copy từ Excel: cách bằng tab / dấu cách / |
+        if (alt != line)
+            p = parseProxyLine(alt, defaultType);
+    }
+    return p;
+}
+
+QList<Proxy> loadProxyFile(const QString &path, int *bad)
+{
+    QList<Proxy> good;
+    int nBad = 0;
+    QFile f(path);
+    if (f.open(QIODevice::ReadOnly)) {
+        const QStringList lines = QString::fromUtf8(f.readAll()).split('\n');
+        for (QString l : lines) {
+            l = l.trimmed();
+            if (l.startsWith(QChar(0xFEFF)))
+                l = l.mid(1);
+            if (l.isEmpty() || l.startsWith('#'))
+                continue;
+            if (auto p = parseProxy(l))
+                good << *p;
+            else
+                ++nBad;
+        }
+    }
+    if (bad)
+        *bad = nBad;
+    return good;
+}
+
+void saveProxyAssignment(const QString &serial, const QString &name, const Proxy &p)
+{
+    static QMutex m;
+    QMutexLocker l(&m);
+    const QString file = QCoreApplication::applicationDirPath() + "/proxy_assigned.json";
+    QJsonObject data;
+    QFile f(file);
+    if (f.open(QIODevice::ReadOnly))
+        data = QJsonDocument::fromJson(f.readAll()).object();
+    f.close();
+    QJsonObject e;
+    e["name"] = name;
+    e["proxy"] = p.raw;
+    e["time"] = QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss");
+    data[serial] = e;
+    QSaveFile out(file);
+    if (out.open(QIODevice::WriteOnly)) {
+        out.write(QJsonDocument(data).toJson(QJsonDocument::Indented));
+        out.commit();
+    }
+}
+
+// ---------------------------------------------------------------- UiAuto
+UiAuto::UiAuto(const QString &serial, LogFn log) : m_serial(serial), m_log(std::move(log)) {}
+
+QString UiAuto::sh(const QString &cmd, int timeoutMs) { return Adb::shell(m_serial, cmd, timeoutMs); }
+
+QList<UiNode> UiAuto::dump()
+{
+    static const QRegularExpression boundsRe("\\[(-?\\d+),(-?\\d+)\\]\\[(-?\\d+),(-?\\d+)\\]");
+    for (int attempt = 0; attempt < 6; ++attempt) {
+        const QString out = sh("uiautomator dump /sdcard/pw_ui.xml >/dev/null 2>&1; cat /sdcard/pw_ui.xml", 30000);
+        const int a = out.indexOf("<hierarchy"), b = out.lastIndexOf("</hierarchy>");
+        if (a >= 0 && b > a) {
+            QXmlStreamReader xml(out.mid(a, b - a + int(strlen("</hierarchy>"))));
+            QList<UiNode> nodes;
+            while (!xml.atEnd()) {
+                if (xml.readNext() == QXmlStreamReader::StartElement && xml.name() == QLatin1String("node")) {
+                    UiNode n;
+                    for (const QXmlStreamAttribute &at : xml.attributes())
+                        n.a[at.name().toString()] = at.value().toString();
+                    QRegularExpressionMatch m = boundsRe.match(n.a.value("bounds"));
+                    if (!m.hasMatch())
+                        continue;
+                    n.box = QRect(QPoint(m.captured(1).toInt(), m.captured(2).toInt()),
+                                  QPoint(m.captured(3).toInt() - 1, m.captured(4).toInt() - 1));
+                    nodes << n;
+                }
+            }
+            if (!xml.hasError()) {
+                m_nodes = nodes;
+                return nodes;
+            }
+            sleepS(0.6);
+            continue;
+        }
+        sleepS(0.8);
+    }
+    throw fail("không đọc được màn hình (uiautomator lỗi - màn hình tắt/khóa?)");
+}
+
+NodeOpt UiAuto::find(const QString &text, const QString &cls, const QString &rid, const QSet<QString> &texts) const
+{
+    for (const UiNode &n : m_nodes) {
+        if (!text.isEmpty() && n.text() != text)
+            continue;
+        if (!texts.isEmpty() && !texts.contains(n.text().toLower()))
+            continue;
+        if (!cls.isEmpty() && !n.cls().endsWith(cls))
+            continue;
+        if (!rid.isEmpty() && n.rid() != rid)
+            continue;
+        return n;
+    }
+    return std::nullopt;
+}
+
+NodeOpt UiAuto::waitFor(const std::function<NodeOpt()> &fn, double timeoutSec)
+{
+    const double end = nowS() + timeoutSec;
+    while (true) {
+        dump();
+        NodeOpt r = fn();
+        if (r || nowS() > end)
+            return r;
+        sleepS(0.3);
+    }
+}
+
+bool UiAuto::waitUntil(const std::function<bool()> &fn, double timeoutSec)
+{
+    const double end = nowS() + timeoutSec;
+    while (true) {
+        dump();
+        if (fn())
+            return true;
+        if (nowS() > end)
+            return false;
+        sleepS(0.3);
+    }
+}
+
+NodeOpt UiAuto::waitStable(const std::function<NodeOpt()> &fn, double timeoutSec)
+{
+    // đợi phần tử xuất hiện VÀ đứng yên giữa 2 lần đọc (hết hiệu ứng, bàn phím bật xong)
+    const double end = nowS() + timeoutSec;
+    NodeOpt last;
+    while (true) {
+        dump();
+        NodeOpt n = fn();
+        if (n && last && n->box == last->box)
+            return n;
+        if (nowS() > end)
+            return n;
+        last = n;
+        sleepS(0.3);
+    }
+}
+
+void UiAuto::tap(const UiNode &n)
+{
+    const QPoint c = n.center();
+    sh(QString("input tap %1 %2").arg(c.x()).arg(c.y()));
+}
+
+QSize UiAuto::screenSize() const
+{
+    int w = 0, h = 0;
+    for (const UiNode &n : m_nodes) {
+        w = std::max(w, n.box.right() + 1);
+        h = std::max(h, n.box.bottom() + 1);
+    }
+    return QSize(w ? w : 720, h ? h : 1280);
+}
+
+void UiAuto::scroll(bool towardBottom)
+{
+    const QSize s = screenSize();
+    const int x = s.width() / 2;
+    const int a = towardBottom ? int(s.height() * 0.7) : int(s.height() * 0.35);
+    const int b = towardBottom ? int(s.height() * 0.35) : int(s.height() * 0.75);
+    sh(QString("input swipe %1 %2 %1 %3 400").arg(x).arg(a).arg(b));
+    sleepS(0.6);
+}
+
+NodeOpt UiAuto::findRow(const QString &text, int tries)
+{
+    // app đã mở sẵn có thể đang cuộn ở giữa: tìm tại chỗ → cuộn lên đầu → cuộn xuống dần
+    NodeOpt n = waitStable([&] { return find(text); }, 2);
+    if (n)
+        return n;
+    for (int i = 0; i < 3; ++i) {
+        scroll(false);
+        n = waitStable([&] { return find(text); }, 2);
+        if (n)
+            return n;
+    }
+    for (int i = 0; i < tries; ++i) {
+        scroll(true);
+        n = waitStable([&] { return find(text); }, 3);
+        if (n)
+            return n;
+    }
+    throw fail(QString("không thấy mục '%1'").arg(text));
+}
+
+void UiAuto::closeDialog()
+{
+    dump();
+    if (!dialogEdit())
+        return;
+    NodeOpt cancel = find({}, {}, "android:id/button2");
+    if (!cancel)
+        cancel = find({}, {}, {}, {"cancel", "huỷ", "hủy"});
+    if (cancel)
+        tap(*cancel);
+    else
+        sh("input keyevent 4");
+    waitUntil([&] { return !dialogEdit(); }, 6);
+    if (dialogEdit()) {                              // còn bàn phím che → back thêm lần nữa
+        sh("input keyevent 4");
+        waitUntil([&] { return !dialogEdit(); }, 4);
+    }
+}
+
+void UiAuto::clearEdit(UiNode edit, bool secret)
+{
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        const QString cur = edit.text();
+        if (attempt > 0 && cur.isEmpty())
+            return;
+        const int n = !cur.isEmpty() ? cur.size() + 3 : ((secret || attempt == 0) ? 64 : 0);
+        sh("input keyevent 123");                                   // về cuối ô
+        if (attempt < 2 && m_multiOk != 0) {
+            QStringList codes;
+            for (int i = 0; i < n; ++i)
+                codes << "67";
+            sh("input keyevent " + codes.join(' '));                // xoá nhiều ký tự trong 1 lệnh
+        } else {                                                    // máy cũ: xoá từng ký tự
+            for (int i = 0; i < n; ++i)
+                sh("input keyevent 67");
+        }
+        dump();
+        if (NodeOpt e = dialogEdit())
+            edit = *e;
+        if (m_multiOk < 0 && !secret && !cur.isEmpty() && n > 2)
+            m_multiOk = edit.text().size() < cur.size() - 1 ? 1 : 0;
+    }
+}
+
+void UiAuto::setEditPref(const QString &title, const QString &value, bool secret, bool verifySummary, int retries)
+{
+    QString err;
+    for (int attempt = 1; attempt <= retries; ++attempt) {
+        try {
+            closeDialog();
+            log("điền " + title + (attempt > 1 ? QString(" (thử lại lần %1)").arg(attempt) : QString()));
+            tap(*findRow(title));
+            NodeOpt edit = waitStable([&] { return dialogEdit(); }, 10);
+            if (!edit)
+                throw fail(QString("không mở được ô '%1'").arg(title));
+            tap(*edit);
+            if (NodeOpt e2 = waitStable([&] { return dialogEdit(); }, 5))   // đợi bàn phím bật xong
+                edit = e2;
+            clearEdit(*edit, secret);
+            if (!value.isEmpty()) {
+                QString v = value;
+                v.replace(" ", "%s");
+                sh("input text " + shQuote(v));
+            }
+            if (!secret) {
+                waitUntil([&] { NodeOpt e = dialogEdit(); return e && e->text() == value; }, 4);
+                NodeOpt e = dialogEdit();
+                const QString got = e ? e->text() : QString();
+                if (got != value)
+                    throw fail(QString("máy nhận '%1' thay vì '%2'").arg(got, value));
+            } else {
+                dump();
+            }
+            NodeOpt ok = waitStable([&] {
+                NodeOpt b = find({}, {}, "android:id/button1");
+                return b ? b : find({}, {}, {}, {"ok", "đồng ý"});
+            }, 5);
+            if (!ok)
+                throw fail("không thấy nút OK");
+            tap(*ok);
+            if (!waitUntil([&] { return !dialogEdit(); }, 8))
+                throw fail("hộp thoại không đóng");
+            if (verifySummary && !waitUntil([&] { return bool(find(value)); }, 5))
+                throw fail(QString("'%1' chưa lưu được giá trị mới").arg(title));
+            return;
+        } catch (const std::exception &e) {
+            err = QString::fromStdString(e.what());
+            log(title + ": " + err);
+        }
+    }
+    throw fail(title + ": " + err);
+}
+
+NodeOpt UiAuto::rowCheckbox(const QString &title) const
+{
+    NodeOpt row = find(title);
+    if (!row)
+        return std::nullopt;
+    const int cy = row->box.center().y();
+    NodeOpt best;
+    int bestD = 1 << 30;
+    for (const UiNode &n : m_nodes) {
+        if (n.a.value("checkable") != "true" || n.cls().contains("Switch"))
+            continue;
+        const int d = std::abs(n.box.center().y() - cy);
+        if (d < bestD) {
+            bestD = d;
+            best = n;
+        }
+    }
+    if (!best || bestD > 150)
+        return std::nullopt;
+    return best;
+}
+
+void UiAuto::setCheckboxRow(const QString &title, bool want, int retries)
+{
+    for (int i = 0; i < retries; ++i) {
+        findRow(title);
+        NodeOpt box = rowCheckbox(title);
+        if (!box)
+            throw fail(QString("không thấy ô tick '%1'").arg(title));
+        if (box->checked() == want)
+            return;
+        log(QString(want ? "tick " : "bỏ tick ") + title);
+        tap(*box);
+        // đợi máy đổi trạng thái thật (máy lag) rồi mới kiểm tra, tránh bấm 2 lần thành bỏ tick
+        if (waitUntil([&] { NodeOpt b = rowCheckbox(title); return b && b->checked() == want; }, 8))
+            return;
+    }
+    throw fail(QString("không tick được '%1'").arg(title));
+}
+
+// ---------------------------------------------------------------- SocksDroid
+static const char *kSocksPkg = "net.typeblog.socks";
+
+static NodeOpt socksSwitch(const UiAuto &ui)
+{
+    NodeOpt s = ui.find({}, "Switch");
+    return s ? s : ui.find({}, "SwitchCompat");
+}
+
+static bool onSocksScreen(const UiAuto &ui)
+{
+    if (ui.find("Server IP") || ui.find("Server Port") || socksSwitch(ui))
+        return true;
+    for (const UiNode &n : ui.nodes())
+        if (n.a.value("package") == kSocksPkg)
+            return true;
+    return false;
+}
+
+Outcome fillSocksDroid(const QString &serial, const Proxy &p, bool start, const LogFn &log)
+{
+    UiAuto ui(serial, log);
+    try {
+        ui.sh("input keyevent 224");                                   // bật màn hình nếu đang tắt
+        ui.dump();
+        if (!onSocksScreen(ui)) {
+            // SocksDroid đã mở sẵn nhưng đang ở nền → đưa lên (KHÔNG tắt app, giữ nguyên cài đặt)
+            if (!ui.sh(QString("pm list packages %1").arg(kSocksPkg)).contains(kSocksPkg))
+                return {false, "máy chưa cài SocksDroid"};
+            ui.log("đưa SocksDroid lên màn hình");
+            ui.sh(QString("monkey -p %1 -c android.intent.category.LAUNCHER 1").arg(kSocksPkg));
+            if (!ui.waitUntil([&] { return onSocksScreen(ui); }, 20))
+                return {false, "không thấy màn hình SocksDroid (máy đang khóa màn hình?)"};
+        }
+        ui.closeDialog();                                              // hộp thoại còn mở từ trước
+        ui.dump();
+        NodeOpt sw = socksSwitch(ui);
+        if (sw && sw->checked()) {                                     // đang chạy → tắt để sửa
+            ui.log("tắt kết nối cũ");
+            ui.tap(*sw);
+            ui.waitUntil([&] { NodeOpt s = socksSwitch(ui); return s && !s->checked(); }, 8);
+        }
+        ui.setEditPref("Server IP", p.host, false, true);
+        ui.setEditPref("Server Port", QString::number(p.port), false, true);
+        const bool auth = !p.user.isEmpty();
+        ui.setCheckboxRow("Username & Password Authentication", auth);
+        if (auth) {
+            ui.setEditPref("Username", p.user);
+            ui.setEditPref("Password", p.pass, true);
+        }
+        const QString msg = QString("%1:%2").arg(p.host).arg(p.port) + (auth ? QString(" (%1)").arg(p.user) : QString());
+        if (!start)
+            return {true, msg + " - đã điền"};
+        ui.log("bật kết nối");
+        sw.reset();
+        for (int i = 0; i < 5 && !sw; ++i) {
+            ui.dump();
+            sw = socksSwitch(ui);
+            if (!sw)
+                ui.scroll(false);
+        }
+        if (!sw)
+            return {false, msg + " - đã điền nhưng không thấy nút bật"};
+        ui.tap(*sw);
+        auto dialogBtn = [&]() -> NodeOpt {
+            NodeOpt b = ui.find({}, {}, "android:id/button1");
+            return b ? b : ui.find({}, {}, {}, {"ok", "đồng ý", "allow", "cho phép"});
+        };
+        auto isOn = [&] { NodeOpt s = socksSwitch(ui); return s && s->checked(); };
+        ui.waitUntil([&] { return bool(dialogBtn()) || isOn(); }, 10);
+        if (!isOn() && dialogBtn()) {                                  // hộp thoại cho phép VPN (lần đầu)
+            if (NodeOpt ok = ui.waitStable(dialogBtn, 5))
+                ui.tap(*ok);
+            ui.waitUntil(isOn, 10);
+        }
+        if (isOn())
+            return {true, msg + " - đã BẬT"};
+        return {false, msg + " - đã điền nhưng chưa bật được (xem màn hình máy)"};
+    } catch (const std::exception &e) {
+        return {false, QString::fromStdString(e.what())};
+    }
+}
+
+} // namespace Tools

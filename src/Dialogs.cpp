@@ -1,0 +1,765 @@
+#include "Dialogs.h"
+#include "MainWindow.h"
+#include "UsbNet.h"
+
+#include <QDialogButtonBox>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QMenu>
+#include <QMessageBox>
+#include <QPlainTextEdit>
+#include <QPointer>
+#include <QPushButton>
+#include <QSettings>
+#include <QTimer>
+#include <QVBoxLayout>
+
+#include <QApplication>
+
+#include <algorithm>
+#include <atomic>
+#include <tuple>
+#include <memory>
+#include <thread>
+
+namespace {
+QPushButton *colorButton(const QString &text, const QString &color)
+{
+    auto *b = new QPushButton(text);
+    b->setStyleSheet(QString("QPushButton{background:%1; padding:5px 10px; border:1px solid #bbb; border-radius:4px}").arg(color));
+    return b;
+}
+
+const char *kNetHelp = R"(<h3>🌐 Mạng USB — cấp mạng cho điện thoại qua cáp USB</h3>
+<p>Máy <b>không cần SIM / WiFi</b>. PC chia mạng cho từng máy qua cáp USB. Mỗi máy dùng được <b>1 proxy riêng</b>
+(proxy gắn ở PC, máy không cần app proxy).</p>
+<p><b>Cần cạnh PhoneWall.exe:</b> <code>usbnet_relay.py</code> (đi kèm bản Python) và <b>Python</b> đã cài trên PC
+(relay chạy bằng Python, thành tiến trình riêng). App <b>gnirehtet.apk</b> được tự tải lần đầu.</p>
+<p style="background:#fde2e2;padding:4px">⚠ <b>Relay chạy trên PC là đường mạng của máy.</b> Tắt relay / tắt PC / rút cáp = máy MẤT MẠNG.
+Tắt PhoneWall thì máy <b>vẫn có mạng</b>; muốn ngắt hẳn bấm <b>Tắt relay</b>.</p>
+<p style="background:#fde2e2;padding:4px">⛔ <b>Không dùng chung với app VPN / proxy khác trên máy</b> (SocksDroid, v2rayNG...).
+Android chỉ cho 1 VPN chạy.</p>
+<b>Các bước</b><ol>
+<li>Chọn máy (không chọn = tất cả) → <b>Cấp mạng (máy chọn)</b>. Lần đầu tool tự cài app + tự bấm OK hộp thoại VPN.</li>
+<li>Cột <b>Mạng = Đã cấp</b>, cột <b>Kiểm tra = có mạng</b> là xong.</li></ol>
+<b>Proxy (mỗi máy 1 IP)</b><ol>
+<li><b>Nhập proxy</b> → mỗi dòng 1 proxy: <code>ip:port</code>, <code>ip:port:user:pass</code>, <code>user:pass@ip:port</code>,
+<code>socks5://...</code>. Ít proxy hơn máy thì quay vòng. Sửa 1 máy: bấm đúp ô Proxy.</li>
+<li>Đổi proxy khi máy đang có mạng: áp dụng ngay, không cần cấp lại.</li>
+<li><b>Check proxy</b> → xem IP + tốc độ, tự nhận HTTP / SOCKS5. <b>Xoá proxy die</b> để bỏ proxy chết.</li></ol>)";
+} // namespace
+
+// =====================================================================================
+// NetWindow
+// =====================================================================================
+NetWindow::NetWindow(MainWindow *w) : m_wall(w), m_net(w->usbNet())
+{
+    setWindowTitle("🌐 Mạng USB — cấp mạng cho điện thoại qua cáp USB");
+    resize(1320, 680);
+    QSettings st("PhoneWall", "PhoneWall");
+    auto *lay = new QVBoxLayout(this);
+
+    auto *r1 = new QHBoxLayout, *r1b = new QHBoxLayout;
+    m_relayLbl = new QLabel("Relay: ?");
+    m_relayLbl->setStyleSheet("font-weight:bold");
+    r1->addWidget(m_relayLbl);
+    struct B { const char *t; std::function<void()> fn; const char *c; };
+    const QList<B> buttons = {
+        {"Bật relay", [this] {
+             std::thread([this] {
+                 Outcome r = m_net->ensureRelays();
+                 m_wall->logAsync(r.first ? QString("🌐 Relay đã bật") : "⚠ Relay lỗi: " + r.second);
+             }).detach();
+         }, "#d4edda"},
+        {"Tắt relay", [this] {
+             if (QMessageBox::question(this, "Tắt relay", "Tắt relay = TẤT CẢ máy đang dùng Mạng USB sẽ MẤT MẠNG. Tắt?") == QMessageBox::Yes)
+                 std::thread([this] { m_net->stopRelays(); }).detach();
+         }, "#f8d7da"},
+        {"Cấp mạng (máy chọn)", [this] { connectSel(); }, "#d4edda"},
+        {"Ngắt mạng (máy chọn)", [this] { disconnectSel(); }, "#f8d7da"},
+        {"Nhập proxy", [this] { importProxy(); }, "#fff3cd"},
+        {"Check proxy", [this] { checkSel(); }, "#e8f0fe"},
+        {"Xoá proxy die", [this] { removeDead(); }, "#f8d7da"},
+        {"Xoá proxy (máy chọn)", [this] { clearProxySel(); }, "#eeeeee"},
+        {"Kiểm tra mạng (máy chọn)", [this] { testSel(); }, "#e8f0fe"},
+        {"Khởi động lại (máy chọn)", [this] {
+             QList<Device *> devs;
+             for (const QString &s : selected())
+                 if (Device *d = m_wall->device(s))
+                     devs << d;
+             m_wall->rebootDevices(devs);
+         }, "#ffe0b2"},
+        {"Hướng dẫn", [this] { showHelp(); }, "#d6e4ff"},
+    };
+    for (const B &b : buttons) {
+        auto *btn = colorButton(QString::fromUtf8(b.t), b.c);
+        connect(btn, &QPushButton::clicked, this, b.fn);
+        (r1->count() < 8 ? r1 : r1b)->addWidget(btn);
+    }
+    r1->addStretch(1);
+    r1b->addStretch(1);
+    lay->addLayout(r1);
+    lay->addLayout(r1b);
+
+    auto *r2 = new QHBoxLayout;
+    r2->addWidget(new QLabel("Số máy cùng lúc:"));
+    m_parallel = new QSpinBox;
+    m_parallel->setRange(0, 100);
+    m_parallel->setSpecialValueText("Tất cả");
+    m_parallel->setValue(st.value("net_parallel", 5).toInt());
+    r2->addWidget(m_parallel);
+    r2->addWidget(new QLabel(" Delay luồng (giây):"));
+    m_delay = new QDoubleSpinBox;
+    m_delay->setRange(0, 30);
+    m_delay->setSingleStep(0.5);
+    m_delay->setValue(st.value("net_delay", 1.0).toDouble());
+    r2->addWidget(m_delay);
+    r2->addWidget(new QLabel(" Máy/relay:"));
+    m_perRelay = new QSpinBox;
+    m_perRelay->setRange(1, 200);
+    m_perRelay->setValue(m_net->perRelay());
+    m_perRelay->setToolTip("Mỗi relay (1 tiến trình) gánh bao nhiêu máy. 100 máy, 25 máy/relay → 4 relay song song.");
+    r2->addWidget(m_perRelay);
+    m_autoVpn = new QCheckBox("Tự đồng ý VPN");
+    m_autoVpn->setChecked(st.value("net_auto_vpn", "true").toString() == "true");
+    m_autoRe = new QCheckBox("Tự cấp lại khi mất mạng");
+    m_autoRe->setChecked(m_wall->netAuto());
+    m_testAfter = new QCheckBox("Kiểm tra mạng sau khi cấp");
+    m_testAfter->setChecked(st.value("net_test_after", "true").toString() == "true");
+    for (QCheckBox *c : {m_autoVpn, m_autoRe, m_testAfter}) {
+        r2->addWidget(c);
+        connect(c, &QCheckBox::toggled, this, [this] { saveOpts(); });
+    }
+    connect(m_parallel, &QSpinBox::valueChanged, this, [this] { saveOpts(); });
+    connect(m_delay, &QDoubleSpinBox::valueChanged, this, [this] { saveOpts(); });
+    connect(m_perRelay, &QSpinBox::valueChanged, this, [this] { saveOpts(); });
+    r2->addStretch(1);
+    m_countLbl = new QLabel;
+    r2->addWidget(m_countLbl);
+    auto *bt = new QPushButton("Chọn = máy đang tick");
+    connect(bt, &QPushButton::clicked, this, [this] { selectTicked(); });
+    r2->addWidget(bt);
+    auto *br = new QPushButton("Tải lại");
+    connect(br, &QPushButton::clicked, this, [this] { reload(); });
+    r2->addWidget(br);
+    lay->addLayout(r2);
+
+    m_table = new QTableWidget(0, C_COUNT);
+    m_table->setHorizontalHeaderLabels({"STT", "Tên máy", "Serial", "Model", "Mạng", "Kiểm tra / tiến trình", "Proxy",
+                                        "IP proxy (check)", "Lưu lượng", "Thao tác"});
+    m_table->verticalHeader()->setVisible(false);
+    m_table->setSelectionBehavior(QAbstractItemView::SelectRows);
+    m_table->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    m_table->setEditTriggers(QAbstractItemView::DoubleClicked);
+    m_table->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(m_table, &QTableWidget::customContextMenuRequested, this, &NetWindow::ctxMenu);
+    connect(m_table, &QTableWidget::itemChanged, this, &NetWindow::itemChanged);
+    connect(m_table, &QTableWidget::itemSelectionChanged, this, &NetWindow::updateCount);
+    m_table->horizontalHeader()->setSectionResizeMode(C_PROXY, QHeaderView::Stretch);
+    const QList<QPair<int, int>> widths = {{C_STT, 44}, {C_NAME, 120}, {C_SERIAL, 140}, {C_MODEL, 90}, {C_NET, 170},
+                                           {C_TEST, 220}, {C_IP, 170}, {C_TRAFFIC, 170}, {C_ACT, 110}};
+    for (const auto &cw : widths)
+        m_table->setColumnWidth(cw.first, cw.second);
+    lay->addWidget(m_table, 1);
+    auto *tip = new QLabel("Không chọn dòng nào = nút \"(máy chọn)\" làm cho TẤT CẢ máy. Bấm đúp ô Proxy để sửa. "
+                           "Chuột phải 1 dòng: cấp lại, kiểm tra, check proxy, xem màn hình.");
+    tip->setStyleSheet("color:#666");
+    lay->addWidget(tip);
+
+    auto *timer = new QTimer(this);
+    connect(timer, &QTimer::timeout, this, &NetWindow::refreshStatus);
+    timer->start(1500);
+}
+
+void NetWindow::saveOpts()
+{
+    QSettings st("PhoneWall", "PhoneWall");
+    st.setValue("net_parallel", m_parallel->value());
+    st.setValue("net_delay", m_delay->value());
+    st.setValue("net_auto_vpn", m_autoVpn->isChecked() ? "true" : "false");
+    st.setValue("net_test_after", m_testAfter->isChecked() ? "true" : "false");
+    m_wall->setNetAuto(m_autoRe->isChecked());
+    const int n = m_perRelay->value();
+    if (n != m_net->perRelay())
+        std::thread([this, n] { m_net->setPerRelay(n); }).detach();
+}
+
+void NetWindow::setCell(const QString &serial, int col, const QString &text, const QString &color)
+{
+    const int r = m_serials.indexOf(serial);
+    if (r < 0)
+        return;
+    QTableWidgetItem *it = m_table->item(r, col);
+    if (!it) {
+        it = new QTableWidgetItem;
+        m_table->setItem(r, col, it);
+    }
+    m_filling = true;
+    if (it->text() != text) {
+        it->setText(text);
+        it->setToolTip(text);
+    }
+    if (!color.isEmpty())
+        it->setForeground(QColor(color));
+    m_filling = false;
+}
+
+QStringList NetWindow::selected() const
+{
+    QList<int> rows;
+    for (const QModelIndex &i : m_table->selectionModel()->selectedRows())
+        rows << i.row();
+    std::sort(rows.begin(), rows.end());
+    if (rows.isEmpty())
+        return m_serials;
+    QStringList out;
+    for (int r : rows)
+        out << m_serials.value(r);
+    return out;
+}
+
+void NetWindow::updateCount()
+{
+    const int n = m_table->selectionModel()->selectedRows().size();
+    m_countLbl->setText(QString("Tổng: %1 máy   ·   Đã chọn: %2").arg(m_serials.size())
+                            .arg(n ? QString("%1 máy").arg(n) : QString("0 (= tất cả)")));
+}
+
+void NetWindow::selectTicked()
+{
+    m_table->clearSelection();
+    const auto mode = m_table->selectionMode();
+    m_table->setSelectionMode(QAbstractItemView::MultiSelection);
+    for (int r = 0; r < m_serials.size(); ++r)
+        if (m_wall->isTicked(m_serials[r]))
+            m_table->selectRow(r);
+    m_table->setSelectionMode(mode);
+}
+
+void NetWindow::reload()
+{
+    m_serials = m_wall->serials();
+    m_filling = true;
+    m_table->setRowCount(m_serials.size());
+    for (int r = 0; r < m_serials.size(); ++r) {
+        const QString s = m_serials[r];
+        const QHash<int, QString> vals = {{C_STT, QString::number(r + 1)}, {C_NAME, m_wall->label(m_wall->device(s))},
+                                          {C_SERIAL, s}, {C_MODEL, ""}, {C_NET, ""}, {C_TEST, ""},
+                                          {C_PROXY, m_net->proxyRaw(s)}, {C_IP, ""}, {C_TRAFFIC, ""}};
+        for (auto it = vals.begin(); it != vals.end(); ++it) {
+            auto *item = new QTableWidgetItem(it.value());
+            if (it.key() != C_PROXY)
+                item->setFlags(item->flags() & ~Qt::ItemIsEditable);
+            m_table->setItem(r, it.key(), item);
+        }
+        if (m_checks.contains(s)) {
+            m_table->item(r, C_IP)->setText(m_checks[s].second);
+            m_table->item(r, C_IP)->setForeground(QColor(m_checks[s].first ? "#2e7d32" : "#d32f2f"));
+        }
+        auto *box = new QWidget;
+        auto *hl = new QHBoxLayout(box);
+        hl->setContentsMargins(2, 0, 2, 0);
+        auto *bc = new QPushButton("Cấp");
+        bc->setStyleSheet("QPushButton{background:#d4edda; border:1px solid #bbb; border-radius:3px; padding:1px 8px}");
+        connect(bc, &QPushButton::clicked, this, [this, s] { batch("Cấp mạng", {s}, [this](const QString &x) { return connectJob(x); }); });
+        auto *bd = new QPushButton("Ngắt");
+        bd->setStyleSheet("QPushButton{background:#f8d7da; border:1px solid #bbb; border-radius:3px; padding:1px 8px}");
+        connect(bd, &QPushButton::clicked, this, [this, s] { disconnectSel(false, {s}); });
+        hl->addWidget(bc);
+        hl->addWidget(bd);
+        m_table->setCellWidget(r, C_ACT, box);
+    }
+    m_filling = false;
+    updateCount();
+    refreshStatus();
+    // model đọc ở luồng phụ
+    QPointer<NetWindow> self(this);
+    const QStringList serials = m_serials;
+    UsbNet *net = m_net;
+    std::thread([self, serials, net] {
+        for (const QString &s : serials) {
+            const QString m = net->model(s);
+            QMetaObject::invokeMethod(qApp, [self, s, m] { if (self) self->setCell(s, C_MODEL, m); }, Qt::QueuedConnection);
+        }
+    }).detach();
+}
+
+void NetWindow::refreshStatus()
+{
+    if (!isVisible())
+        return;
+    QPointer<NetWindow> self(this);
+    UsbNet *net = m_net;
+    const QStringList serials = m_serials;
+    static std::atomic<bool> running{false};
+    if (running.exchange(true))
+        return;
+    std::thread([self, net, serials] {                           // đọc file trạng thái ở luồng phụ
+        const int n = net->relaysRunning();
+        QList<std::tuple<QString, UsbNet::State, QString>> rows;
+        for (const QString &s : serials)
+            rows.append(std::make_tuple(s, net->deviceState(s), net->traffic(s)));
+        QMetaObject::invokeMethod(qApp, [self, n, rows] {
+            running = false;
+            if (!self)
+                return;
+            self->m_relayLbl->setText(n ? QString("Relay: %1 chạy").arg(n) : QString("Relay: TẮT"));
+            self->m_relayLbl->setStyleSheet(QString("font-weight:bold; color:%1").arg(n ? "#2e7d32" : "#d32f2f"));
+            static const QHash<QString, QString> colors = {{"ok", "#2e7d32"}, {"wait", "#f57f17"}, {"busy", "#1e88e5"},
+                                                           {"lost", "#d32f2f"}, {"error", "#d32f2f"},
+                                                           {"relay_off", "#d32f2f"}, {"none", "#888"}};
+            for (const auto &r : rows) {
+                self->setCell(std::get<0>(r), C_NET, std::get<1>(r).text, colors.value(std::get<1>(r).code));
+                self->setCell(std::get<0>(r), C_TRAFFIC, std::get<2>(r));
+            }
+        }, Qt::QueuedConnection);
+    }).detach();
+}
+
+void NetWindow::itemChanged(QTableWidgetItem *it)
+{
+    if (m_filling || it->column() != C_PROXY)
+        return;
+    const QString s = m_serials.value(it->row());
+    const QString text = it->text().trimmed();
+    auto p = m_net->setProxy(s, text);
+    m_filling = true;
+    if (!text.isEmpty() && !p) {
+        it->setForeground(QColor("#d32f2f"));
+        m_wall->log(QString("%1: proxy sai định dạng: %2").arg(s, text));
+    } else {
+        it->setText(p ? p->raw : QString());
+        it->setForeground(QColor("#000"));
+        m_checks.remove(s);
+        setCell(s, C_IP, "");
+    }
+    m_filling = false;
+}
+
+void NetWindow::batch(const QString &title, const QStringList &serials, std::function<Outcome(const QString &)> fn, int par)
+{
+    if (serials.isEmpty())
+        return;
+    if (!par)
+        par = m_parallel->value() ? m_parallel->value() : int(serials.size());
+    QList<Device *> devs;
+    for (const QString &s : serials)
+        if (Device *d = m_wall->device(s))
+            devs << d;
+    QPointer<NetWindow> self(this);
+    m_wall->runBatch("🌐 " + title, devs, [fn](Device *d) { return fn(d->serial); }, par,
+                     [self](Device *d, Outcome r) {
+                         if (self)
+                             self->setCell(d->serial, C_TEST, (r.first ? "✔ " : "✘ ") + r.second);
+                     }, m_delay->value());
+}
+
+Outcome NetWindow::connectJob(const QString &s)
+{
+    QPointer<NetWindow> self(this);
+    const bool autoVpn = m_autoVpn->isChecked(), test = m_testAfter->isChecked();
+    return m_net->connect(s, autoVpn, test, [self, s](const QString &m) {
+        QMetaObject::invokeMethod(qApp, [self, s, m] { if (self) self->setCell(s, C_TEST, "… " + m); }, Qt::QueuedConnection);
+    });
+}
+
+void NetWindow::connectSel() { batch("Cấp mạng", selected(), [this](const QString &s) { return connectJob(s); }); }
+
+void NetWindow::disconnectSel(bool ask, QStringList sel)
+{
+    if (sel.isEmpty())
+        sel = selected();
+    if (ask && sel.size() > 1 &&
+        QMessageBox::question(this, "Ngắt mạng", QString("Ngắt mạng USB của %1 máy?").arg(sel.size())) != QMessageBox::Yes)
+        return;
+    UsbNet *net = m_net;
+    batch("Ngắt mạng", sel, [net](const QString &s) { return net->disconnect(s); });
+}
+
+void NetWindow::testSel()
+{
+    UsbNet *net = m_net;
+    batch("Kiểm tra mạng", selected(), [net](const QString &s) { return net->testNet(s); });
+}
+
+void NetWindow::importProxy()
+{
+    QDialog dlg(this);
+    dlg.setWindowTitle("Nhập proxy");
+    dlg.resize(560, 420);
+    auto *v = new QVBoxLayout(&dlg);
+    v->addWidget(new QLabel("Mỗi dòng 1 proxy: ip:port  ·  ip:port:user:pass  ·  user:pass@ip:port  ·  socks5://..."));
+    auto *edit = new QPlainTextEdit;
+    edit->setPlaceholderText("Ví dụ (mỗi máy 1 dòng):\n200.229.24.103:19166:hoang123:hoang123\n"
+                             "200.229.24.104:19167:hoang123:hoang123\n\n"
+                             "Cũng nhận: ip:port  ·  user:pass@ip:port  ·  socks5://ip:port:user:pass\n"
+                             "và dòng cách nhau bằng dấu cách / tab / | (copy từ Excel)");
+    v->addWidget(edit, 1);
+    auto *h = new QHBoxLayout;
+    auto *bfile = new QPushButton("Mở file .txt...");
+    h->addWidget(bfile);
+    auto *socks = new QCheckBox("Là proxy SOCKS5");
+    h->addWidget(socks);
+    auto *onlyEmpty = new QCheckBox("Chỉ điền máy chưa có proxy");
+    h->addWidget(onlyEmpty);
+    h->addStretch(1);
+    v->addLayout(h);
+    const int nSel = m_table->selectionModel()->selectedRows().size();
+    v->addWidget(new QLabel(nSel ? QString("Áp cho: %1 máy đang chọn").arg(nSel) : QString("Áp cho: TẤT CẢ %1 máy").arg(m_serials.size())));
+    auto *info = new QLabel;
+    info->setStyleSheet("color:#666");
+    v->addWidget(info);
+    connect(edit, &QPlainTextEdit::textChanged, &dlg, [edit, info] {
+        int good = 0, bad = 0;
+        for (const QString &l : edit->toPlainText().split('\n')) {
+            if (Tools::parseProxy(l))
+                ++good;
+            else if (!l.trimmed().isEmpty())
+                ++bad;
+        }
+        info->setText(QString("%1 proxy hợp lệ").arg(good) + (bad ? QString(", %1 dòng sai (bỏ qua)").arg(bad) : QString()));
+    });
+    connect(bfile, &QPushButton::clicked, &dlg, [&dlg, edit] {
+        const QString path = QFileDialog::getOpenFileName(&dlg, "Chọn file proxy", "", "Text (*.txt);;Tất cả (*.*)");
+        QFile f(path);
+        if (!path.isEmpty() && f.open(QIODevice::ReadOnly))
+            edit->setPlainText(QString::fromUtf8(f.readAll()));
+    });
+    auto *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    bb->button(QDialogButtonBox::Ok)->setText("Điền vào bảng");
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    v->addWidget(bb);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    const QString def = socks->isChecked() ? "socks5" : "http";
+    QList<Tools::Proxy> proxies;
+    for (const QString &l : edit->toPlainText().split('\n'))
+        if (auto p = Tools::parseProxy(l, def))
+            proxies << *p;
+    if (proxies.isEmpty())
+        return;
+    QStringList targets = selected();
+    if (onlyEmpty->isChecked()) {
+        QStringList t2;
+        for (const QString &s : targets)
+            if (m_net->proxyRaw(s).isEmpty())
+                t2 << s;
+        targets = t2;
+    }
+    for (int i = 0; i < targets.size(); ++i) {
+        m_net->setProxy(targets[i], proxies[i % proxies.size()].raw);
+        m_checks.remove(targets[i]);
+    }
+    reload();
+    m_wall->log(QString("🌐 Đã điền %1 proxy cho %2 máy%3. Máy đang có mạng được áp proxy mới ngay.")
+                    .arg(proxies.size()).arg(targets.size()).arg(proxies.size() < targets.size() ? " (quay vòng)" : ""));
+}
+
+Outcome NetWindow::checkJob(const QString &s)
+{
+    auto p = Tools::parseProxy(m_net->proxyRaw(s));
+    if (!p)
+        return {false, "chưa có proxy"};
+    QPointer<NetWindow> self(this);
+    QMetaObject::invokeMethod(qApp, [self, s] { if (self) self->setCell(s, C_IP, "… đang check"); }, Qt::QueuedConnection);
+    QString ip, ptype;
+    int ms = 0;
+    Outcome r = UsbNet::checkProxy(*p, &ip, &ms, &ptype);
+    if (r.first && ptype != p->type) {                       // tự nhận loại proxy đúng (HTTP / SOCKS5)
+        QString raw = p->raw;
+        raw.remove("socks5://");
+        m_net->setProxy(s, ptype == "socks5" ? "socks5://" + raw : raw);
+    }
+    const QString txt = r.first ? QString("✔ %1 · %2ms%3").arg(ip).arg(ms).arg(ptype == "socks5" ? " · SOCKS5" : "")
+                                : "✘ DIE: " + r.second;
+    QMetaObject::invokeMethod(qApp, [self, s, txt, ok = r.first] {
+        if (!self)
+            return;
+        self->m_checks[s] = {ok, txt};
+        self->setCell(s, C_IP, txt, ok ? "#2e7d32" : "#d32f2f");
+    }, Qt::QueuedConnection);
+    return {r.first, "proxy " + txt};
+}
+
+void NetWindow::checkSel()
+{
+    QStringList sel;
+    for (const QString &s : selected())
+        if (!m_net->proxyRaw(s).isEmpty())
+            sel << s;
+    if (sel.isEmpty()) {
+        m_wall->log("Chưa có máy nào có proxy");
+        return;
+    }
+    batch("Check proxy", sel, [this](const QString &s) { return checkJob(s); }, 30);   // check từ PC → nhiều cùng lúc
+}
+
+void NetWindow::removeDead()
+{
+    QStringList dead;
+    for (auto it = m_checks.begin(); it != m_checks.end(); ++it)
+        if (!it.value().first && !m_net->proxyRaw(it.key()).isEmpty())
+            dead << it.key();
+    if (dead.isEmpty()) {
+        m_wall->log("Không có proxy die (bấm Check proxy trước)");
+        return;
+    }
+    for (const QString &s : dead) {
+        m_net->setProxy(s, "");
+        m_checks.remove(s);
+    }
+    reload();
+    m_wall->log(QString("🌐 Đã xoá %1 proxy die (các máy đó đi mạng thẳng của PC)").arg(dead.size()));
+}
+
+void NetWindow::clearProxySel()
+{
+    const QStringList sel = selected();
+    if (sel.size() > 1 && QMessageBox::question(this, "Xoá proxy", QString("Xoá proxy của %1 máy? (máy sẽ đi mạng thẳng của PC)")
+                                                                     .arg(sel.size())) != QMessageBox::Yes)
+        return;
+    for (const QString &s : sel) {
+        m_net->setProxy(s, "");
+        m_checks.remove(s);
+    }
+    reload();
+}
+
+void NetWindow::ctxMenu(const QPoint &pos)
+{
+    const int r = m_table->rowAt(pos.y());
+    if (r < 0)
+        return;
+    const QString s = m_serials.value(r);
+    UsbNet *net = m_net;
+    QMenu m(this);
+    m.addAction("Cấp lại", this, [this, s] { batch("Cấp mạng", {s}, [this](const QString &x) { return connectJob(x); }); });
+    m.addAction("Ngắt", this, [this, s] { disconnectSel(false, {s}); });
+    m.addAction("Kiểm tra mạng", this, [this, s, net] { batch("Kiểm tra mạng", {s}, [net](const QString &x) { return net->testNet(x); }); });
+    m.addAction("🔁 Khởi động lại máy này", this, [this, s] {
+        if (Device *d = m_wall->device(s))
+            m_wall->rebootDevices({d});
+    });
+    m.addSeparator();
+    m.addAction("Check proxy dòng này", this, [this, s] { batch("Check proxy", {s}, [this](const QString &x) { return checkJob(x); }); });
+    m.addAction("Xoá proxy dòng này", this, [this, s] {
+        m_net->setProxy(s, "");
+        m_checks.remove(s);
+        reload();
+    });
+    m.addSeparator();
+    m.addAction("Xem màn hình máy", this, [this, s] {
+        if (Device *d = m_wall->device(s))
+            m_wall->setActive(d);
+        m_wall->raise();
+        m_wall->activateWindow();
+    });
+    m.exec(m_table->viewport()->mapToGlobal(pos));
+}
+
+void NetWindow::showHelp()
+{
+    QMessageBox box(this);
+    box.setWindowTitle("Hướng dẫn — Mạng USB");
+    box.setTextFormat(Qt::RichText);
+    box.setText(QString::fromUtf8(kNetHelp) + "<p>Python đang dùng: <code>" + m_net->pythonInfo().toHtmlEscaped() + "</code></p>");
+    box.exec();
+}
+
+// =====================================================================================
+// ProxyDialog — điền proxy vào SocksDroid (app đã mở sẵn trên máy)
+// =====================================================================================
+ProxyDialog::ProxyDialog(MainWindow *w) : QDialog(w), m_wall(w)
+{
+    setWindowTitle("Điền proxy vào SocksDroid (app đã mở sẵn trên máy)");
+    resize(660, 580);
+    QSettings st("PhoneWall", "PhoneWall");
+    auto *lay = new QVBoxLayout(this);
+    auto *fr = new QHBoxLayout;
+    m_path = new QLineEdit;
+    m_path->setReadOnly(true);
+    m_path->setPlaceholderText("Chọn file .txt, mỗi dòng: ip:port:user:pass");
+    auto *b = new QPushButton("Chọn file...");
+    connect(b, &QPushButton::clicked, this, &ProxyDialog::choose);
+    fr->addWidget(m_path, 1);
+    fr->addWidget(b);
+    lay->addLayout(fr);
+    m_info = new QLabel("Định dạng: ip:port:user:pass  ·  ip:port (không mật khẩu)  ·  user:pass@ip:port");
+    m_info->setStyleSheet("color:#666");
+    lay->addWidget(m_info);
+
+    auto *sr = new QHBoxLayout;
+    sr->addWidget(new QLabel("Bắt đầu từ proxy số:"));
+    m_start = new QSpinBox;
+    m_start->setRange(1, 100000);
+    connect(m_start, &QSpinBox::valueChanged, this, &ProxyDialog::assign);
+    sr->addWidget(m_start);
+    sr->addStretch(1);
+    auto *b1 = new QPushButton("Tick hết");
+    connect(b1, &QPushButton::clicked, this, [this] { checkAll(true); });
+    auto *b2 = new QPushButton("Bỏ tick");
+    connect(b2, &QPushButton::clicked, this, [this] { checkAll(false); });
+    auto *b3 = new QPushButton("= máy đang tick ở màn hình chính");
+    connect(b3, &QPushButton::clicked, this, &ProxyDialog::checkFromWall);
+    sr->addWidget(b1);
+    sr->addWidget(b2);
+    sr->addWidget(b3);
+    lay->addLayout(sr);
+
+    m_table = new QTableWidget(0, 3);
+    m_table->setHorizontalHeaderLabels({"Máy", "Serial", "Proxy sẽ điền"});
+    m_table->horizontalHeader()->setStretchLastSection(true);
+    m_table->verticalHeader()->setVisible(false);
+    m_table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    m_table->setSelectionMode(QAbstractItemView::NoSelection);
+    lay->addWidget(m_table, 1);
+    m_serials = w->serials();
+    m_table->blockSignals(true);
+    for (int i = 0; i < m_serials.size(); ++i) {
+        m_table->insertRow(i);
+        auto *it = new QTableWidgetItem(QString("#%1 %2").arg(i + 1).arg(w->label(w->device(m_serials[i]))));
+        it->setFlags(it->flags() | Qt::ItemIsUserCheckable);
+        it->setCheckState(w->isTicked(m_serials[i]) ? Qt::Checked : Qt::Unchecked);
+        m_table->setItem(i, 0, it);
+        m_table->setItem(i, 1, new QTableWidgetItem(m_serials[i]));
+        m_table->setItem(i, 2, new QTableWidgetItem(""));
+    }
+    m_table->blockSignals(false);
+    m_table->resizeColumnsToContents();
+    connect(m_table, &QTableWidget::itemChanged, this, [this] { assign(); });
+
+    auto *note = new QLabel("ℹ Mở sẵn app SocksDroid trên các máy. Tool không tắt/mở lại app, chỉ đưa app lên màn hình nếu đang ở nền,\n"
+                            "rồi điền Server IP, Port, Username, Password theo file.");
+    note->setStyleSheet("color:#1a73e8");
+    lay->addWidget(note);
+    m_autoStart = new QCheckBox("Bật kết nối (ON) sau khi điền");
+    m_autoStart->setChecked(st.value("proxy_autostart", "true").toString() == "true");
+    lay->addWidget(m_autoStart);
+    m_pause = new QCheckBox("Tạm dừng hình máy đang điền (máy đỡ lag, điền chính xác hơn)");
+    m_pause->setChecked(st.value("proxy_pause", "true").toString() == "true");
+    lay->addWidget(m_pause);
+    auto *pr = new QHBoxLayout;
+    pr->addWidget(new QLabel("Số máy điền cùng lúc:"));
+    m_par = new QSpinBox;
+    m_par->setRange(1, 20);
+    m_par->setValue(st.value("proxy_parallel", 3).toInt());
+    pr->addWidget(m_par);
+    pr->addWidget(new QLabel("  (máy yếu / hay lag: để 1–3)"));
+    pr->addStretch(1);
+    lay->addLayout(pr);
+    auto *btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    btns->button(QDialogButtonBox::Ok)->setText("Điền proxy");
+    connect(btns, &QDialogButtonBox::accepted, this, &ProxyDialog::ok);
+    connect(btns, &QDialogButtonBox::rejected, this, &QDialog::reject);
+    lay->addWidget(btns);
+
+    const QString last = st.value("proxy_file").toString();
+    if (!last.isEmpty() && QFileInfo::exists(last)) {
+        load(last);
+        m_start->setValue(std::max(1, st.value("proxy_next", 1).toInt()));
+    }
+    assign();
+}
+
+void ProxyDialog::choose()
+{
+    const QString path = QFileDialog::getOpenFileName(this, "Chọn file proxy", m_path->text(), "Text (*.txt);;Tất cả (*.*)");
+    if (path.isEmpty())
+        return;
+    load(path);
+    m_start->setValue(1);
+    assign();
+}
+
+void ProxyDialog::load(const QString &path)
+{
+    int bad = 0;
+    m_proxies = Tools::loadProxyFile(path, &bad);
+    m_path->setText(path);
+    m_info->setText(QString("Đọc được %1 proxy").arg(m_proxies.size()) + (bad ? QString(", bỏ qua %1 dòng sai định dạng").arg(bad) : QString()));
+}
+
+void ProxyDialog::checkAll(bool v)
+{
+    for (int i = 0; i < m_table->rowCount(); ++i)
+        m_table->item(i, 0)->setCheckState(v ? Qt::Checked : Qt::Unchecked);
+}
+
+void ProxyDialog::checkFromWall()
+{
+    for (int i = 0; i < m_serials.size(); ++i)
+        m_table->item(i, 0)->setCheckState(m_wall->isTicked(m_serials[i]) ? Qt::Checked : Qt::Unchecked);
+}
+
+QList<QPair<QString, Tools::Proxy>> ProxyDialog::plan() const
+{
+    QList<QPair<QString, Tools::Proxy>> out;
+    int idx = m_start->value() - 1;
+    for (int i = 0; i < m_serials.size(); ++i)
+        if (m_table->item(i, 0)->checkState() == Qt::Checked) {
+            if (idx < m_proxies.size())
+                out.append({m_serials[i], m_proxies[idx]});
+            ++idx;
+        }
+    return out;
+}
+
+int ProxyDialog::missingCount() const
+{
+    int n = 0, idx = m_start->value() - 1;
+    for (int i = 0; i < m_serials.size(); ++i)
+        if (m_table->item(i, 0)->checkState() == Qt::Checked)
+            n += (idx++ >= m_proxies.size());
+    return n;
+}
+
+void ProxyDialog::assign()
+{
+    m_table->blockSignals(true);
+    int idx = m_start->value() - 1;
+    for (int i = 0; i < m_table->rowCount(); ++i) {
+        QTableWidgetItem *cell = m_table->item(i, 2);
+        if (m_table->item(i, 0)->checkState() == Qt::Checked) {
+            if (idx < m_proxies.size()) {
+                cell->setText(QString("%1. %2").arg(idx + 1).arg(m_proxies[idx].raw));
+                cell->setForeground(QColor("#000"));
+            } else {
+                cell->setText(m_proxies.isEmpty() ? "(chưa chọn file)" : "⚠ hết proxy trong file");
+                cell->setForeground(QColor("#d32f2f"));
+            }
+            ++idx;
+        } else {
+            cell->setText("");
+        }
+    }
+    m_table->blockSignals(false);
+}
+
+void ProxyDialog::ok()
+{
+    const auto p = plan();
+    const int missing = missingCount();
+    if (p.isEmpty() && !missing) {
+        QMessageBox::information(this, "Chưa chọn máy", "Hãy tick ít nhất 1 máy.");
+        return;
+    }
+    if (p.isEmpty()) {
+        QMessageBox::information(this, "Thiếu proxy", "Không còn proxy nào trong file cho các máy đã tick.");
+        return;
+    }
+    if (missing && QMessageBox::question(this, "Thiếu proxy",
+                                         QString("%1 máy không còn proxy trong file. Vẫn điền cho %2 máy kia?")
+                                             .arg(missing).arg(p.size())) != QMessageBox::Yes)
+        return;
+    QSettings st("PhoneWall", "PhoneWall");
+    st.setValue("proxy_file", m_path->text());
+    st.setValue("proxy_pause", m_pause->isChecked() ? "true" : "false");
+    st.setValue("proxy_autostart", m_autoStart->isChecked() ? "true" : "false");
+    st.setValue("proxy_parallel", m_par->value());
+    st.setValue("proxy_next", m_start->value() + p.size() + missing);
+    accept();
+}

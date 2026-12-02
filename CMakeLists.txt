@@ -5,7 +5,7 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_AUTOMOC ON)
 
-find_package(Qt6 REQUIRED COMPONENTS Widgets)
+find_package(Qt6 REQUIRED COMPONENTS Widgets Network)
 
 # FFmpeg (bản dựng sẵn: include/ + lib/ + bin/)
 set(FFMPEG_DIR "" CACHE PATH "Thư mục FFmpeg (có include/ và lib/)")
@@ -21,10 +21,13 @@ add_executable(PhoneWall WIN32
     src/VideoDecoder.cpp src/VideoDecoder.h
     src/Store.cpp src/Store.h
     src/MainWindow.cpp src/MainWindow.h
+    src/Tools.cpp src/Tools.h
+    src/UsbNet.cpp src/UsbNet.h
+    src/Dialogs.cpp src/Dialogs.h
     src/Net.h
 )
 target_include_directories(PhoneWall PRIVATE ${FFMPEG_INCLUDE})
-target_link_libraries(PhoneWall PRIVATE Qt6::Widgets ${AVCODEC_LIB} ${AVUTIL_LIB} ${SWSCALE_LIB})
+target_link_libraries(PhoneWall PRIVATE Qt6::Widgets Qt6::Network ${AVCODEC_LIB} ${AVUTIL_LIB} ${SWSCALE_LIB})
 if(WIN32)
     target_link_libraries(PhoneWall PRIVATE ws2_32)
     target_compile_definitions(PhoneWall PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _WINSOCK_DEPRECATED_NO_WARNINGS)

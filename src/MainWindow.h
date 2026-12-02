@@ -2,6 +2,7 @@
 #pragma once
 #include "Device.h"
 #include "Store.h"
+#include "Tools.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -19,10 +20,13 @@
 #include <QWidget>
 
 #include <atomic>
+#include <functional>
 #include <thread>
 
 class MainWindow;
 class QGridLayout;
+class UsbNet;
+class NetWindow;
 
 // Vẽ màn hình 1 máy + nhận chuột/bàn phím
 class ScreenView : public QWidget
@@ -70,10 +74,17 @@ public:
     void setActive(bool on);
     void flashWarn();
     void refreshTitle();
+    void setNet(const QString &code, const QString &text);
     QString statusText;
+protected:
+    void dragEnterEvent(QDragEnterEvent *e) override;
+    void dragLeaveEvent(QDragLeaveEvent *e) override;
+    void dropEvent(QDropEvent *e) override;
 private:
     void fit();
     MainWindow *m_wall;
+    QLabel *m_netLbl;
+    QString m_netState;
 };
 
 class FocusPanel : public QFrame
@@ -85,6 +96,9 @@ public:
     Device *device() const { return m_dev; }
     ScreenView *view() const { return m_view; }
     void refreshTitle();
+protected:
+    void dragEnterEvent(QDragEnterEvent *e) override;
+    void dropEvent(QDropEvent *e) override;
 private:
     MainWindow *m_wall;
     Device *m_dev = nullptr;
@@ -101,6 +115,11 @@ public:
     Device *device;
     ScreenView *view;
     void refreshTitle();
+protected:
+    void dragEnterEvent(QDragEnterEvent *e) override;
+    void dropEvent(QDropEvent *e) override;
+private:
+    MainWindow *m_wall;
 };
 
 class MainWindow : public QMainWindow
@@ -123,6 +142,21 @@ public:
     void log(const QString &msg);
     Device *active() const { return m_active; }
 
+    // dùng chung cho các hộp thoại / công cụ
+    using Job = std::function<Outcome(Device *)>;
+    using DoneFn = std::function<void(Device *, Outcome)>;
+    void runBatch(const QString &title, const QList<Device *> &devs, Job job, int parallel = 4, DoneFn onDone = {},
+                  double delaySec = 0);
+    void logAsync(const QString &msg);              // gọi được từ mọi luồng
+    Device *device(const QString &serial) const { return m_devices.value(serial); }
+    QStringList serials() const;
+    bool isTicked(const QString &serial) const;
+    UsbNet *usbNet() const { return m_net; }
+    bool netAuto() const { return m_netAuto; }
+    void setNetAuto(bool on);
+    void rebootDevices(QList<Device *> devs);
+    void handleDrop(Device *source, const QStringList &paths);
+
 signals:
     void hotplug();
     void logLine(const QString &msg);
@@ -130,6 +164,8 @@ signals:
 protected:
     bool eventFilter(QObject *o, QEvent *e) override;
     void closeEvent(QCloseEvent *e) override;
+    void dragEnterEvent(QDragEnterEvent *e) override;
+    void dropEvent(QDropEvent *e) override;
 
 private slots:
     void refresh();
@@ -156,6 +192,21 @@ private:
     void pasteToPhone();
     void copyFromPhone(int key);
     void refreshNames();
+    // công cụ (đợt 1)
+    QList<Device *> pickTargets(Device *source, const QString &what);
+    QList<Device *> tickedDevices();
+    void installApks(Device *source, const QStringList &files);
+    void pushPaths(Device *source, const QStringList &paths);
+    QString askRemoteDir(const QStringList &paths);
+    void uninstallDialog();
+    void proxyDialog();
+    void checkDevices();
+    void wakeDevices();
+    void reconnectBad();
+    // Mạng USB
+    void openNetWindow();
+    void updateNetBadges();
+    void netStartup();
 
     QHash<QString, Device *> m_devices;
     QHash<QString, Tile *> m_tiles;
@@ -184,4 +235,9 @@ private:
 
     std::atomic<bool> m_quit{false};
     std::thread m_hotplugThread;
+    std::thread m_netThread;
+    UsbNet *m_net = nullptr;
+    QPointer<NetWindow> m_netWindow;
+    std::atomic<bool> m_netAuto{true};
+    std::atomic<int> m_batchRunning{0};
 };

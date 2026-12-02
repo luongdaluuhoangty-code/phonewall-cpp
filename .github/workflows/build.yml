@@ -49,6 +49,7 @@ jobs:
           Copy-Item build/PhoneWall.exe dist/
           windeployqt --release --no-translations --no-opengl-sw dist/PhoneWall.exe
           Copy-Item ffmpeg/bin/*.dll dist/
+          Copy-Item extras/* dist/
           # thư viện C++ của Visual Studio: máy chưa cài VC++ Redistributable vẫn chạy được
           $crt = Get-ChildItem "$env:VCToolsRedistDir\x64" -Directory -Filter "Microsoft.VC*.CRT" | Select-Object -First 1
           if ($crt) { Copy-Item "$($crt.FullName)\*.dll" dist/ }

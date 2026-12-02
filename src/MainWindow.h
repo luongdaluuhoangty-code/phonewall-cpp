@@ -176,6 +176,7 @@ private slots:
 
 private:
     void buildUi();
+    void applyScan(const QStringList &serials);
     Quality startQuality(int nTotal) const;
     int autoCols() const;
     void checkAll(bool v);
@@ -240,4 +241,5 @@ private:
     QPointer<NetWindow> m_netWindow;
     std::atomic<bool> m_netAuto{true};
     std::atomic<int> m_batchRunning{0};
+    std::atomic<bool> m_scanning{false};
 };

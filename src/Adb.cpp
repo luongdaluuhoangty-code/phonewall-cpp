@@ -134,8 +134,8 @@ QStringList listDevices()
     for (int port : kScanPorts) {
         if (port != 5037 && !Net::portOpen(port))
             continue;                                   // không tự bật server mới tranh máy
-        Result r = run(QString(), {"-P", QString::number(port), "devices"}, 6000);
-        if (!QString::fromUtf8(r.out).contains("List of devices")) {
+        Result r = run(QString(), {"-P", QString::number(port), "devices"}, port == 5037 ? 6000 : 2500);
+        if (port == 5037 && !QString::fromUtf8(r.out).contains("List of devices")) {
             logAdbError(QString("adb -P %1 devices lỗi: %2 → thử lại").arg(port).arg(r.text().left(300)));
             r = run(QString(), {"-P", QString::number(port), "devices"}, 15000);   // server đang khởi động lại
         }

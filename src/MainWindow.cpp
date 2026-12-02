@@ -835,7 +835,23 @@ void MainWindow::refresh()
         QMessageBox::warning(this, "Thiếu file", "Không thấy file scrcpy-server cạnh PhoneWall.exe:\n" + server);
         return;
     }
-    const QStringList serials = Adb::listDevices();
+    if (m_scanning.exchange(true))
+        return;                                         // đang quét rồi
+    statusBar()->showMessage("Đang quét máy...");
+    QPointer<MainWindow> self(this);
+    std::thread([self] {                                // gọi adb ở luồng phụ → giao diện không bị đứng
+        const QStringList serials = Adb::listDevices();
+        QMetaObject::invokeMethod(qApp, [self, serials] {
+            if (!self)
+                return;
+            self->m_scanning = false;
+            self->applyScan(serials);
+        }, Qt::QueuedConnection);
+    }).detach();
+}
+
+void MainWindow::applyScan(const QStringList &serials)
+{
     QSet<QString> all(serials.begin(), serials.end());
     for (auto it = m_devices.begin(); it != m_devices.end(); ++it)
         all.insert(it.key());

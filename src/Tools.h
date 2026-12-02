@@ -37,6 +37,12 @@ Outcome wake(const QString &serial);
 Outcome reboot(const QString &serial, const LogFn &step);
 bool waitBoot(const QString &serial, int timeoutSec);
 
+// Màn hình: đọc / đồng bộ độ phân giải + mật độ điểm ảnh (dpi) + cỡ chữ
+struct Display { int w = 0, h = 0, dpi = 0; double font = 1.0; };
+Display readDisplay(const QString &serial);
+Outcome setDisplay(const QString &serial, const Display &d, bool setFont);
+Outcome resetDisplay(const QString &serial);
+
 // Shell: bọc chuỗi trong nháy đơn an toàn
 QString shQuote(const QString &s);
 

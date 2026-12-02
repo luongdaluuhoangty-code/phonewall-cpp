@@ -260,6 +260,49 @@ DiagInfo diagnose(const QString &serial)
     return info;
 }
 
+Display readDisplay(const QString &serial)
+{
+    const QString out = Adb::shell(serial, "wm size; wm density; settings get system font_scale", 15000);
+    Display d;
+    QRegularExpressionMatch m = QRegularExpression("Override size:\\s*(\\d+)x(\\d+)").match(out);
+    if (!m.hasMatch())
+        m = QRegularExpression("Physical size:\\s*(\\d+)x(\\d+)").match(out);
+    if (m.hasMatch()) {
+        d.w = m.captured(1).toInt();
+        d.h = m.captured(2).toInt();
+    }
+    m = QRegularExpression("Override density:\\s*(\\d+)").match(out);
+    if (!m.hasMatch())
+        m = QRegularExpression("Physical density:\\s*(\\d+)").match(out);
+    if (m.hasMatch())
+        d.dpi = m.captured(1).toInt();
+    m = QRegularExpression("(?m)^\\s*(\\d+(?:\\.\\d+)?)\\s*$").match(out);
+    if (m.hasMatch())
+        d.font = m.captured(1).toDouble();
+    return d;
+}
+
+Outcome setDisplay(const QString &serial, const Display &d, bool setFont)
+{
+    QString cmd = QString("wm size %1x%2; wm density %3").arg(d.w).arg(d.h).arg(d.dpi);
+    if (setFont)
+        cmd += QString("; settings put system font_scale %1").arg(d.font, 0, 'f', 2);
+    Adb::shell(serial, cmd, 20000);
+    QThread::msleep(800);
+    const Display now = readDisplay(serial);
+    if (now.w != d.w || now.h != d.h || now.dpi != d.dpi)
+        return {false, QString("máy vẫn báo %1x%2 · %3dpi (máy chặn đổi?)").arg(now.w).arg(now.h).arg(now.dpi)};
+    return {true, QString("%1x%2 · %3dpi").arg(d.w).arg(d.h).arg(d.dpi) + (setFont ? QString(" · chữ %1").arg(d.font) : QString())};
+}
+
+Outcome resetDisplay(const QString &serial)
+{
+    Adb::shell(serial, "wm size reset; wm density reset", 20000);
+    QThread::msleep(800);
+    const Display now = readDisplay(serial);
+    return {true, QString("về mặc định: %1x%2 · %3dpi").arg(now.w).arg(now.h).arg(now.dpi)};
+}
+
 Outcome wake(const QString &serial)
 {
     Adb::shell(serial, "input keyevent 224; sleep 0.5; wm dismiss-keyguard");

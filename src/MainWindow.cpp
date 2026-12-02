@@ -9,6 +9,7 @@
 #include <QCloseEvent>
 #include <QCoreApplication>
 #include <QDateTime>
+#include <QDialogButtonBox>
 #include <QDockWidget>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -669,6 +670,7 @@ void MainWindow::buildUi()
     dmenu->addAction("🩺 Kiểm tra các máy đang tick", this, &MainWindow::checkDevices);
     dmenu->addAction("☀ Bật màn hình + mở khóa vuốt (máy đang tick)", this, &MainWindow::wakeDevices);
     dmenu->addAction("🔄 Kết nối lại máy lỗi (máy đang tick)", this, &MainWindow::reconnectBad);
+    dmenu->addAction("📐 Đồng bộ độ phân giải (click không lệch)...", this, &MainWindow::syncDisplayDialog);
     dmenu->addSeparator();
     dmenu->addAction("🔁 Khởi động lại máy đang tick...", this, [this] { rebootDevices(tickedDevices()); });
     diagBtn->setMenu(dmenu);
@@ -1893,4 +1895,88 @@ void MainWindow::netStartup()
             }).detach();
         }
     }
+}
+
+// ---------------------------------------------------------------- đồng bộ độ phân giải
+void MainWindow::syncDisplayDialog()
+{
+    const QList<Device *> devs = tickedDevices();
+    if (devs.isEmpty())
+        return;
+    Device *ref = (m_active && devs.contains(m_active)) ? m_active : devs.first();
+    QApplication::setOverrideCursor(Qt::WaitCursor);
+    const Tools::Display cur = Tools::readDisplay(ref->serial);
+    QApplication::restoreOverrideCursor();
+
+    QDialog dlg(this);
+    dlg.setWindowTitle("Đồng bộ độ phân giải");
+    auto *v = new QVBoxLayout(&dlg);
+    auto *info = new QLabel(QString("Đặt <b>%1 máy đang tick</b> cùng độ phân giải + mật độ điểm ảnh (dpi)<br>"
+                                    "→ giao diện mọi máy giống hệt nhau, chạm đồng bộ không lệch nút.<br>"
+                                    "Máy mẫu <b>%2</b> đang là: <b>%3x%4 · %5dpi</b>")
+                                .arg(devs.size()).arg(label(ref).toHtmlEscaped()).arg(cur.w).arg(cur.h).arg(cur.dpi));
+    v->addWidget(info);
+    auto *preset = new QComboBox;
+    struct P { QString name; int w, h, dpi; };
+    const QList<P> presets = {
+        {QString("Giống máy mẫu (%1x%2 · %3dpi)").arg(cur.w).arg(cur.h).arg(cur.dpi), cur.w, cur.h, cur.dpi},
+        {"FHD+ 1080x2220 · 420dpi (mặc định S9+ / Note 8)", 1080, 2220, 420},
+        {"HD+ 720x1480 · 280dpi (nhẹ máy, hình truyền nhanh)", 720, 1480, 280},
+        {"WQHD+ 1440x2960 · 560dpi (nét nhất)", 1440, 2960, 560},
+    };
+    for (const P &p : presets)
+        preset->addItem(p.name);
+    v->addWidget(preset);
+    auto *row = new QHBoxLayout;
+    auto *sw = new QSpinBox, *sh = new QSpinBox, *sd = new QSpinBox;
+    sw->setRange(240, 4000);
+    sh->setRange(240, 6000);
+    sd->setRange(100, 1000);
+    row->addWidget(new QLabel("Rộng"));
+    row->addWidget(sw);
+    row->addWidget(new QLabel("Cao"));
+    row->addWidget(sh);
+    row->addWidget(new QLabel("dpi"));
+    row->addWidget(sd);
+    v->addLayout(row);
+    auto apply = [&](int i) {
+        sw->setValue(presets[i].w);
+        sh->setValue(presets[i].h);
+        sd->setValue(presets[i].dpi);
+    };
+    apply(0);
+    connect(preset, &QComboBox::currentIndexChanged, &dlg, apply);
+    auto *font = new QCheckBox("Đặt cỡ chữ hệ thống = 1.0 (cỡ chữ khác nhau cũng làm lệch nút)");
+    font->setChecked(true);
+    v->addWidget(font);
+    auto *note = new QLabel("ℹ Màn hình S9+ và Note 8 cùng tỉ lệ 18.5:9 nên đặt chung được. "
+                            "Vẫn cần xếp icon trang chủ giống nhau và tắt 'Thu phóng màn hình' khác nhau.");
+    note->setWordWrap(true);
+    note->setStyleSheet("color:#666");
+    v->addWidget(note);
+    auto *bb = new QDialogButtonBox;
+    auto *bApply = bb->addButton("Áp dụng", QDialogButtonBox::AcceptRole);
+    auto *bReset = bb->addButton("Trả về mặc định của máy", QDialogButtonBox::ResetRole);
+    bb->addButton("Huỷ", QDialogButtonBox::RejectRole);
+    int choice = 0;
+    connect(bApply, &QPushButton::clicked, &dlg, [&] { choice = 1; dlg.accept(); });
+    connect(bReset, &QPushButton::clicked, &dlg, [&] { choice = 2; dlg.accept(); });
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    v->addWidget(bb);
+    if (dlg.exec() != QDialog::Accepted || !choice)
+        return;
+
+    Tools::Display want;
+    want.w = sw->value();
+    want.h = sh->value();
+    want.dpi = sd->value();
+    want.font = 1.0;
+    const bool setFont = font->isChecked();
+    const bool reset = choice == 2;
+    runBatch(reset ? "Trả độ phân giải mặc định" : QString("Đặt %1x%2 · %3dpi").arg(want.w).arg(want.h).arg(want.dpi), devs,
+             [want, setFont, reset](Device *d) -> Outcome {
+                 Outcome r = reset ? Tools::resetDisplay(d->serial) : Tools::setDisplay(d->serial, want, setFont);
+                 d->restart(d->quality());          // mở lại phiên hình theo kích thước mới
+                 return r;
+             }, 10);
 }

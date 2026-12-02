@@ -132,7 +132,7 @@ QStringList listDevices()
 {
     QStringList out;
     for (int port : kScanPorts) {
-        if (port != 5037 && !Net::portOpen(port))
+        if (port != 5037 && !Net::isAdbServer(port))
             continue;                                   // không tự bật server mới tranh máy
         Result r = run(QString(), {"-P", QString::number(port), "devices"}, port == 5037 ? 6000 : 2500);
         if (port == 5037 && !QString::fromUtf8(r.out).contains("List of devices")) {

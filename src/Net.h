@@ -1,5 +1,6 @@
 // Net.h — socket TCP tối giản (Windows/Linux), dùng cho kết nối video/điều khiển tới scrcpy-server.
 #pragma once
+#include <cstring>
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -117,6 +118,23 @@ inline bool portOpen(int port)
         return false;
     closeSock(s);
     return true;
+}
+
+// Cổng có đúng là adb server không? (Windows có dịch vụ CDPSvc chiếm cổng 5040 → không phải adb)
+inline bool isAdbServer(int port)
+{
+    sock_t s = connectLocal(port);
+    if (s == SOCK_INVALID)
+        return false;
+    setRecvTimeout(s, 800);
+    const char req[] = "000chost:version";
+    bool ok = false;
+    if (sendAll(s, req, 16)) {
+        char buf[4];
+        ok = recvAll(s, buf, 4) && memcmp(buf, "OKAY", 4) == 0;
+    }
+    closeSock(s);
+    return ok;
 }
 
 } // namespace Net

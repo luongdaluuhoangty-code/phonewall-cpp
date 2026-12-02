@@ -47,6 +47,7 @@ jobs:
         run: |
           New-Item -ItemType Directory dist | Out-Null
           Copy-Item build/PhoneWall.exe dist/
+          Copy-Item build/PhoneWall.pdb dist/ -ErrorAction SilentlyContinue
           windeployqt --release --no-translations --no-opengl-sw dist/PhoneWall.exe
           Copy-Item ffmpeg/bin/*.dll dist/
           Copy-Item extras/* dist/

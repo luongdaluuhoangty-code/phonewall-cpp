@@ -38,6 +38,7 @@ public:
     ~Device() override;
 
     const QString serial;
+    static void setGpuAllowed(bool on);          // bật giải mã bằng card đồ hoạ (mặc định tắt)
     QString model() const;
 
     void start();
@@ -70,6 +71,7 @@ signals:
 
 private:
     void mainLoop();
+    void mainLoopInner();
     void launch();
     void videoLoop();
     void ctrlReadLoop(sock_t s);

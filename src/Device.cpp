@@ -24,7 +24,7 @@ const quint64 kFlagConfig = 1ULL << 62;
 enum { MSG_KEY = 0, MSG_TEXT = 1, MSG_TOUCH = 2, MSG_GET_CLIPBOARD = 8, MSG_SET_CLIPBOARD = 9 };
 enum { DEV_MSG_CLIPBOARD = 0, DEV_MSG_ACK_CLIPBOARD = 1, DEV_MSG_UHID = 2 };
 
-std::atomic<bool> g_gpuAllowed{true};       // GPU lỗi 1 lần → tắt cho mọi máy
+std::atomic<bool> g_gpuAllowed{false};      // giải mã bằng card đồ hoạ: mặc định TẮT (driver lỗi có thể làm tắt app)
 
 // Tối đa 3 máy mở phiên cùng lúc (10 máy cắm lại không làm nghẽn USB/adb)
 std::mutex g_launchMtx;
@@ -65,6 +65,8 @@ void put64(std::string &s, qint64 v) { put32(s, (v >> 32) & 0xFFFFFFFF); put32(s
 std::runtime_error err(const QString &m) { return std::runtime_error(m.toStdString()); }
 
 } // namespace
+
+void Device::setGpuAllowed(bool on) { g_gpuAllowed = on; }
 
 Device::Device(const QString &serial_, int localPort, const Quality &q, QObject *parent)
     : QObject(parent), serial(serial_), m_localPort(localPort), m_quality(q)
@@ -137,6 +139,15 @@ void Device::closeSockets()
 
 // ---------------------------------------------------------------- vòng đời
 void Device::mainLoop()
+{
+    try {
+        mainLoopInner();
+    } catch (...) {                                     // không để lỗi lạ làm tắt cả chương trình
+        emit status(QStringLiteral("Lỗi lạ - bấm Kết nối lại"));
+    }
+}
+
+void Device::mainLoopInner()
 {
     while (m_wanted) {
         try {

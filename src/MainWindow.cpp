@@ -564,6 +564,7 @@ MainWindow::MainWindow()
 
     // tự nhận máy mới cắm (không cần bấm Quét máy)
     m_hotplugThread = std::thread([this] {
+      try {
         for (int i = 0; i < 50 && !m_quit; ++i)
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         while (!m_quit) {
@@ -581,13 +582,20 @@ MainWindow::MainWindow()
             for (int i = 0; i < 30 && !m_quit; ++i)
                 std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
+      } catch (...) {
+      }
     });
     QTimer::singleShot(200, this, &MainWindow::refresh);
 
     auto *netTimer = new QTimer(this);                // huy hiệu 🌐 trên từng ô máy
     connect(netTimer, &QTimer::timeout, this, &MainWindow::updateNetBadges);
     netTimer->start(2000);
-    m_netThread = std::thread([this] { netStartup(); });
+    m_netThread = std::thread([this] {
+        try {
+            netStartup();
+        } catch (...) {
+        }
+    });
 }
 
 MainWindow::~MainWindow()
@@ -709,6 +717,15 @@ void MainWindow::buildUi()
         log("Độ nét: Tự động");
     });
     gb->addWidget(m_quality);
+    auto *gpu = new QCheckBox("GPU");
+    gpu->setToolTip("Giải mã hình bằng card đồ hoạ cho máy hiện to (1080p).\nMặc định TẮT: một số driver card bị lỗi làm tắt PhoneWall.");
+    gpu->setChecked(st.value("gpu_decode", "false").toString() == "true");
+    Device::setGpuAllowed(gpu->isChecked());
+    connect(gpu, &QCheckBox::toggled, this, [](bool on) {
+        QSettings("PhoneWall", "PhoneWall").setValue("gpu_decode", on ? "true" : "false");
+        Device::setGpuAllowed(on);
+    });
+    gb->addWidget(gpu);
     gb->addWidget(new QLabel(" Cỡ: "));
     m_size = new QSlider(Qt::Horizontal);
     m_size->setRange(80, 900);

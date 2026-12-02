@@ -24,14 +24,16 @@ add_executable(PhoneWall WIN32
     src/Tools.cpp src/Tools.h
     src/UsbNet.cpp src/UsbNet.h
     src/Dialogs.cpp src/Dialogs.h
+    src/CrashHandler.cpp src/CrashHandler.h
     src/Net.h
 )
 target_include_directories(PhoneWall PRIVATE ${FFMPEG_INCLUDE})
 target_link_libraries(PhoneWall PRIVATE Qt6::Widgets Qt6::Network ${AVCODEC_LIB} ${AVUTIL_LIB} ${SWSCALE_LIB})
 if(WIN32)
-    target_link_libraries(PhoneWall PRIVATE ws2_32)
+    target_link_libraries(PhoneWall PRIVATE ws2_32 dbghelp)
     target_compile_definitions(PhoneWall PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN _WINSOCK_DEPRECATED_NO_WARNINGS)
 endif()
 if(MSVC)
-    target_compile_options(PhoneWall PRIVATE /utf-8 /W3)
+    target_compile_options(PhoneWall PRIVATE /utf-8 /W3 /Zi)
+    target_link_options(PhoneWall PRIVATE /DEBUG /OPT:REF /OPT:ICF)   # có PhoneWall.pdb → crash_log ghi được tên hàm + dòng
 endif()

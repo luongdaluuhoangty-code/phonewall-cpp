@@ -2105,6 +2105,7 @@ void MainWindow::compareScreens()
             t->setHorizontalHeaderLabels(cols);
             t->verticalHeader()->setVisible(false);
             t->setEditTriggers(QAbstractItemView::NoEditTriggers);
+            t->setSelectionMode(QAbstractItemView::NoSelection);   // tô xanh khi chọn sẽ che mất ô đỏ
             int bad = 0;
             for (int c = 1; c < cols.size(); ++c) {
                 QHash<QString, int> count;

@@ -732,6 +732,34 @@ void MainWindow::buildUi()
     });
     wifiBtn->setMenu(wmenu);
     tb->addWidget(wifiBtn);
+    auto *pwrBtn = new QToolButton;
+    pwrBtn->setText("🌙 Tiết kiệm pin");
+    pwrBtn->setToolTip("Tắt màn hình điện thoại mà vẫn xem / điều khiển trên PC");
+    pwrBtn->setPopupMode(QToolButton::InstantPopup);
+    auto *pmenu = new QMenu(pwrBtn);
+    pmenu->addAction("🌙 Tắt màn hình máy đang tick (vẫn xem được trên PC)", this, [this] { setScreensOff(tickedDevices(), true); });
+    pmenu->addAction("☀ Bật lại màn hình máy đang tick", this, [this] { setScreensOff(tickedDevices(), false); });
+    pmenu->addSeparator();
+    m_autoScreenOff = pmenu->addAction("Tự tắt màn hình mọi máy (cả máy mới cắm)");
+    m_autoScreenOff->setCheckable(true);
+    m_autoScreenOff->setChecked(st.value("autoScreenOff", false).toBool());
+    connect(m_autoScreenOff, &QAction::toggled, this, [this](bool on) {
+        QSettings("PhoneWall", "PhoneWall").setValue("autoScreenOff", on);
+        QList<Device *> all;
+        for (Device *d : m_devices)
+            all << d;
+        setScreensOff(all, on);
+    });
+    pmenu->addSeparator();
+    pmenu->addAction("🔅 Giảm độ sáng thấp nhất + tắt tự xoay (máy đang tick)", this, [this] {
+        runBatch("🔅 Giảm độ sáng", tickedDevices(), [](Device *d) {
+            Adb::shell(d->serial, "settings put system screen_brightness_mode 0; settings put system screen_brightness 1; "
+                                  "settings put system accelerometer_rotation 0", 10000);
+            return Outcome{true, "độ sáng thấp nhất"};
+        }, 8);
+    });
+    pwrBtn->setMenu(pmenu);
+    tb->addWidget(pwrBtn);
     auto *diagBtn = new QToolButton;
     diagBtn->setText("🩺 Kiểm tra");
     diagBtn->setPopupMode(QToolButton::InstantPopup);
@@ -966,6 +994,8 @@ void MainWindow::applyScan(const QStringList &rawSerials)
         if (m_removing.contains(s))
             continue;                                   // ô cũ đang đóng → lần quét sau
         auto *d = new Device(s, m_nextPort++, forSerial(s, startQuality(all.size())), this);
+        if (m_autoScreenOff && m_autoScreenOff->isChecked())
+            d->screenOff = true;                        // tắt màn ngay khi phiên mở xong
         connect(d, &Device::clipboard, this, [this, d](const QString &text) {
             QApplication::clipboard()->setText(text);
             log(QString("Copy từ %1: %2").arg(label(d), text.left(40)));
@@ -2538,4 +2568,15 @@ void MainWindow::wifiLoop()
         }
         sleepQuit(5000);
     }
+}
+
+// ---------------------------------------------------------------- tiết kiệm pin
+void MainWindow::setScreensOff(const QList<Device *> &devs, bool off)
+{
+    if (devs.isEmpty())
+        return;
+    for (Device *d : devs)
+        d->setScreenOff(off);
+    log(QString(off ? "🌙 Tắt màn hình %1 máy (vẫn xem trên PC; bấm nút nguồn trên máy hoặc ☀ để bật lại)"
+                    : "☀ Bật lại màn hình %1 máy").arg(devs.size()));
 }

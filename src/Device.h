@@ -57,6 +57,9 @@ public:
     void text(const QString &s);
     void setClipboard(const QString &s, bool paste);
     void getClipboard(int copyKey);
+    // tắt màn hình điện thoại nhưng vẫn xem / điều khiển trên PC (đỡ tốn pin, đỡ nóng)
+    void setScreenOff(bool off);
+    std::atomic<bool> screenOff{false};
 
     // giao diện báo cỡ cần vẽ (0 = đang ẩn → không chuyển đổi hình)
     std::atomic<int> dispW{320}, dispH{640};
@@ -102,6 +105,7 @@ private:
     std::atomic<bool> m_flushed{false};
     bool queueInput(const PendingInput &p);
     void flushPending();
+    void sendDisplayPower();
     std::atomic<bool> m_quit{false};
     sock_t m_video = SOCK_INVALID;
     sock_t m_ctrl = SOCK_INVALID;

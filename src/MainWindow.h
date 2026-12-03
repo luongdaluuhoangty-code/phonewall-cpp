@@ -1,5 +1,6 @@
 // MainWindow.h — giao diện PhoneWall: lưới máy, khung máy to, nhóm, đồng bộ, đo hiệu năng.
 #pragma once
+class QAction;
 #include <QSet>
 #include "Device.h"
 #include "Store.h"
@@ -233,6 +234,8 @@ private:
     } m_gest;
     int m_gestSeq = 0;
     QCheckBox *m_smart = nullptr;
+    QAction *m_autoScreenOff = nullptr;
+    void setScreensOff(const QList<Device *> &devs, bool off);
 
     QHash<QString, Device *> m_devices;
     QHash<QString, Tile *> m_tiles;

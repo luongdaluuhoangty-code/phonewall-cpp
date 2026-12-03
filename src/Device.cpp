@@ -22,7 +22,7 @@ const char *kServerVersion = "5.0.1";
 const char *kDeviceServerPath = "/data/local/tmp/scrcpy-server.jar";
 const quint64 kFlagSession = 1ULL << 63;
 const quint64 kFlagConfig = 1ULL << 62;
-enum { MSG_KEY = 0, MSG_TEXT = 1, MSG_TOUCH = 2, MSG_GET_CLIPBOARD = 8, MSG_SET_CLIPBOARD = 9 };
+enum { MSG_KEY = 0, MSG_TEXT = 1, MSG_TOUCH = 2, MSG_GET_CLIPBOARD = 8, MSG_SET_CLIPBOARD = 9, MSG_SET_DISPLAY_POWER = 10 };
 enum { DEV_MSG_CLIPBOARD = 0, DEV_MSG_ACK_CLIPBOARD = 1, DEV_MSG_UHID = 2 };
 
 std::atomic<bool> g_gpuAllowed{false};      // giải mã bằng card đồ hoạ: mặc định TẮT (driver lỗi có thể làm tắt app)
@@ -236,7 +236,7 @@ sock_t Device::connectServer(bool first, QProcess *proc)
         if (!m_wanted || m_restarting)
             throw err("đã dừng");
         if (proc->waitForFinished(0))
-            throw err(QStringLiteral("scrcpy-server dừng (xem logs\\scrcpy_%1.log)").arg(serial));
+            throw err(QStringLiteral("scrcpy-server dừng (xem logs\\scrcpy_%1.log)").arg(QString(serial).replace(':', '_')));
         sock_t s = Net::connectLocal(m_localPort);
         if (s == SOCK_INVALID) {
             sleepMs(200);
@@ -284,7 +284,7 @@ void Device::launch()
     QProcess proc;
     Adb::hideWindow(proc);
     QDir().mkpath(dir + "/logs");
-    proc.setStandardOutputFile(dir + QString("/logs/scrcpy_%1.log").arg(serial));
+    proc.setStandardOutputFile(dir + QString("/logs/scrcpy_%1.log").arg(QString(serial).replace(':', '_')));   // IP:5555 → Windows cấm dấu :
     proc.setProcessChannelMode(QProcess::MergedChannels);
     QStringList args = Adb::base(serial);
     args << "shell" << QString("CLASSPATH=%1").arg(kDeviceServerPath) << "app_process" << "/"
@@ -356,6 +356,8 @@ void Device::videoLoop()
             vidW = int(be32(hdr + 4));
             vidH = int(be32(hdr + 8));
             setPhase(QStringLiteral("đang chạy"));
+            if (screenOff)                              // phiên mới (đổi nét / nối lại) bật màn lại → tắt lần nữa
+                sendDisplayPower();
             if (!m_flushed) {
                 m_flushed = true;
                 std::thread([this] { flushPending(); }).detach();   // gửi bù thao tác lúc đang mở phiên
@@ -598,6 +600,21 @@ void Device::setClipboard(const QString &s, bool paste)
     put8(m, paste ? 1 : 0);
     put32(m, b.size());
     m.append(b.constData(), size_t(b.size()));
+    send(std::move(m));
+}
+
+void Device::setScreenOff(bool off)
+{
+    screenOff = off;
+    if (controlReady())
+        sendDisplayPower();
+}
+
+void Device::sendDisplayPower()
+{
+    std::string m;
+    put8(m, MSG_SET_DISPLAY_POWER);
+    put8(m, screenOff ? 0 : 1);
     send(std::move(m));
 }
 

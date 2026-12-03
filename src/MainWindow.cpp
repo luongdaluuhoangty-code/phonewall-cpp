@@ -4,6 +4,9 @@
 #include "UsbNet.h"
 #include "Wifi.h"
 #include "SmartClick.h"
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSaveFile>
 
 #include <QAction>
 #include <QApplication>
@@ -1130,6 +1133,7 @@ void MainWindow::relayout()
             members = grp.second;
     QStringList keys = m_tiles.keys();
     keys.sort();
+    writeOrderFile(keys);
     int pos = 0;
     for (int i = 0; i < keys.size(); ++i) {
         Tile *t = m_tiles[keys[i]];
@@ -2700,4 +2704,27 @@ void MainWindow::closeAllDialog()
     const QString keepApps = keep->text().trimmed();
     st.setValue("keep_apps", keepApps);
     runBatch("🧹 Đóng hết app", devs, [keepApps](Device *d) { return Tools::closeAllApps(d->serial, keepApps); }, 10);
+}
+
+// ---------------------------------------------------------------- số thứ tự dùng chung với toolclick
+void MainWindow::writeOrderFile(const QStringList &keys)
+{
+    // toolclick đọc file này để đánh số máy y như ô #số trên PhoneWall
+    QJsonObject order;
+    for (int i = 0; i < keys.size(); ++i) {
+        order[keys[i]] = i + 1;
+        const QString usb = Wifi::usbOf(keys[i]);          // máy WiFi: serial cáp USB cũng mang cùng số
+        if (!usb.isEmpty() && !order.contains(usb))
+            order[usb] = i + 1;
+    }
+    const QByteArray sig = QJsonDocument(order).toJson(QJsonDocument::Compact);
+    if (sig == m_lastOrder)
+        return;
+    m_lastOrder = sig;
+    QJsonObject root{{"order", order}, {"updated", double(QDateTime::currentMSecsSinceEpoch()) / 1000.0}};
+    QSaveFile f(QFileInfo(Names::file()).absolutePath() + "/device_order.json");
+    if (f.open(QIODevice::WriteOnly)) {
+        f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+        f.commit();
+    }
 }

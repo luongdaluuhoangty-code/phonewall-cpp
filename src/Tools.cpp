@@ -7,6 +7,8 @@
 #include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
+#include <QStorageInfo>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QMutex>
@@ -19,6 +21,7 @@
 #include <QXmlStreamReader>
 
 #include <cstring>
+#include <memory>
 #include <stdexcept>
 
 namespace {
@@ -64,16 +67,64 @@ bool isAscii(const QString &s)
     return true;
 }
 
-QString asciiPath(const QString &path, const QString &tmpDir, int idx)
+// khoá theo file: chép / giải nén 1 LẦN rồi dùng chung cho mọi máy (file 1GB × 30 máy không chép 30 lần)
+QString fileKey(const QString &path)
+{
+    const QFileInfo fi(path);
+    return fi.absoluteFilePath() + "|" + QString::number(fi.size()) + "|" + QString::number(fi.lastModified().toMSecsSinceEpoch());
+}
+
+QString asciiPath(const QString &path, const QString &, int)
 {
     if (isAscii(path))
         return path;
-    QString ext = QFileInfo(path).suffix().toLower();
-    QString dst = QString("%1/pw_%2.%3").arg(tmpDir).arg(idx).arg(ext.isEmpty() ? "apk" : ext);
+    static QMutex m;
+    static QHash<QString, QString> cache;
+    static QTemporaryDir dir(QDir::tempPath() + "/pw_ascii_XXXXXX");
+    QMutexLocker l(&m);                                  // máy khác đợi máy đầu chép xong
+    const QString key = fileKey(path);
+    if (cache.contains(key) && QFileInfo::exists(cache[key]))
+        return cache[key];
+    const QString ext = QFileInfo(path).suffix().toLower();
+    const QString dst = QString("%1/pw_%2.%3").arg(dir.path()).arg(cache.size()).arg(ext.isEmpty() ? "apk" : ext);
     QFile::remove(dst);
-    QFile::copy(path, dst);
+    if (!QFile::copy(path, dst))
+        return path;
+    cache[key] = dst;
     return dst;
 }
+
+qint64 sizeOf(const QString &path)
+{
+    const QFileInfo fi(path);
+    if (fi.isFile())
+        return fi.size();
+    qint64 n = 0;
+    QDirIterator it(path, QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        it.next();
+        n += it.fileInfo().size();
+    }
+    return n;
+}
+
+// dung lượng trống của máy (byte), -1 nếu không đọc được
+qint64 phoneFree(const QString &serial, const QString &mount)
+{
+    const QStringList lines = Adb::shell(serial, "df -k " + mount, 10000).split('\n', Qt::SkipEmptyParts);
+    for (int i = lines.size() - 1; i >= 1; --i) {
+        const QStringList c = lines[i].simplified().split(' ');
+        if (c.size() >= 4) {
+            bool ok = false;
+            const qint64 kb = c[3].toLongLong(&ok);   // cột Available
+            if (ok)
+                return kb * 1024;
+        }
+    }
+    return -1;
+}
+
+QString gb(qint64 n) { return QString("%1 GB").arg(n / 1073741824.0, 0, 'f', 2); }
 
 QStringList deviceAbis(const QString &serial)
 {
@@ -112,11 +163,23 @@ Outcome installFiles(const QString &serial, QStringList files)
     for (int i = 0; i < files.size(); ++i)
         files[i] = QDir::toNativeSeparators(asciiPath(files[i], tmp.path(), i));
     const QString verb = files.size() > 1 ? "install-multiple" : "install";
+    qint64 total = 0;
+    for (const QString &f : files)
+        total += sizeOf(f);
+    // Android cần chỗ ~2 lần file (bản tạm + bản cài) + dư 300MB
+    const qint64 need = total * 2 + 300LL * 1048576, freeB = phoneFree(serial, "/data");
+    if (freeB >= 0 && freeB < need)
+        return {false, QString("máy thiếu dung lượng: file %1, cần trống ~%2, máy còn %3 → xoá bớt app/ảnh/video")
+                           .arg(gb(total), gb(need), gb(freeB))};
+    // file càng to chờ càng lâu: 15 phút + 1 giây mỗi MB (cáp/hub chậm vẫn đủ)
+    const int timeoutMs = int(std::min<qint64>(900000 + total / 1048576 * 1000, 3 * 3600 * 1000));
     QString out;
     const QList<QStringList> flagSets = {{"-r", "-d", "-g"}, {"-r", "-d"}, {"-r"}};   // máy cũ không hiểu -g / -d
     for (const QStringList &flags : flagSets) {
-        Adb::Result r = Adb::run(serial, QStringList{verb} + flags + files, 900000);
+        Adb::Result r = Adb::run(serial, QStringList{verb} + flags + files, timeoutMs);
         out = r.text();
+        if (r.err == "hết thời gian chờ")
+            return {false, QString("hết thời gian chờ (%1 phút) khi cài file %2 → cáp/hub USB chậm; cài ít máy một lúc").arg(timeoutMs / 60000).arg(gb(total))};
         if (out.contains("Success"))
             return {true, "cài xong"};
         if (!QRegularExpression("Unknown option|unrecognized|-g|-d").match(out).hasMatch())
@@ -157,12 +220,31 @@ Outcome installPackage(const QString &serial, const QString &path)
     if (path.toLower().endsWith(".apk"))
         return installFiles(serial, {path});
     // .xapk / .apks / .apkm = file zip chứa nhiều apk (+ OBB): giải nén bằng tar có sẵn trong Windows 10+
-    QTemporaryDir tmp(QDir::tempPath() + "/pw_bundle_XXXXXX");
-    QProcess p;
-    Adb::hideWindow(p);
-    p.start("tar", {"-xf", QDir::toNativeSeparators(path), "-C", QDir::toNativeSeparators(tmp.path())});
-    if (!p.waitForStarted(5000) || !p.waitForFinished(600000) || p.exitCode() != 0)
-        return {false, "không giải nén được gói (file hỏng / mã hoá?) " + QString::fromLocal8Bit(p.readAllStandardError()).trimmed().left(100)};
+    // giải nén 1 LẦN, mọi máy dùng chung (gói 1GB không giải nén lại cho từng máy)
+    static QMutex bundleMtx;
+    static QHash<QString, std::shared_ptr<QTemporaryDir>> bundles;
+    std::shared_ptr<QTemporaryDir> tmpPtr;
+    {
+        QMutexLocker l(&bundleMtx);
+        const QString key = fileKey(path);
+        tmpPtr = bundles.value(key);
+        if (!tmpPtr || !QFileInfo::exists(tmpPtr->path())) {
+            for (auto it = bundles.begin(); it != bundles.end();)        // gói cũ → xoá cho đỡ đầy ổ C
+                it = it.value().use_count() == 1 ? bundles.erase(it) : std::next(it);
+            const qint64 pcFree = QStorageInfo(QDir::tempPath()).bytesAvailable();
+            const qint64 pkg = QFileInfo(path).size();
+            if (pcFree > 0 && pcFree < pkg * 2 + 500LL * 1048576)
+                return {false, QString("ổ đĩa PC (thư mục Temp) thiếu chỗ giải nén: gói %1, ổ còn %2").arg(gb(pkg), gb(pcFree))};
+            tmpPtr = std::make_shared<QTemporaryDir>(QDir::tempPath() + "/pw_bundle_XXXXXX");
+            QProcess p;
+            Adb::hideWindow(p);
+            p.start("tar", {"-xf", QDir::toNativeSeparators(path), "-C", QDir::toNativeSeparators(tmpPtr->path())});
+            if (!p.waitForStarted(5000) || !p.waitForFinished(1800000) || p.exitCode() != 0)
+                return {false, "không giải nén được gói (file hỏng / mã hoá?) " + QString::fromLocal8Bit(p.readAllStandardError()).trimmed().left(100)};
+            bundles[key] = tmpPtr;
+        }
+    }
+    QTemporaryDir &tmp = *tmpPtr;
     QStringList apks, obbDirs;
     QDirIterator it(tmp.path(), QDir::Files | QDir::Dirs | QDir::NoDotAndDotDot, QDirIterator::Subdirectories);
     while (it.hasNext()) {
@@ -179,6 +261,17 @@ Outcome installPackage(const QString &serial, const QString &path)
     if (apks.isEmpty())
         return {false, "trong gói không có file .apk"};
     apks = filterAbiSplits(serial, apks);
+    qint64 obbSize = 0;
+    for (const QString &d : obbDirs)
+        obbSize += sizeOf(d);
+    if (obbSize > 0) {
+        qint64 apkSize = 0;
+        for (const QString &a : apks)
+            apkSize += sizeOf(a);
+        const qint64 need = apkSize * 2 + obbSize + 400LL * 1048576, freeB = phoneFree(serial, "/data");
+        if (freeB >= 0 && freeB < need)
+            return {false, QString("máy thiếu dung lượng: app + dữ liệu OBB cần trống ~%1, máy còn %2 → xoá bớt").arg(gb(need), gb(freeB))};
+    }
     Outcome res = installFiles(serial, apks);
     if (res.first && !obbDirs.isEmpty()) {
         Adb::shell(serial, "mkdir -p /sdcard/Android/obb");

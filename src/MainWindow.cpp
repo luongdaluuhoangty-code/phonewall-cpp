@@ -1891,6 +1891,13 @@ void MainWindow::installApksOn(const QList<Device *> &devs, const QStringList &f
     QStringList names;
     for (const QString &f : files)
         names << QFileInfo(f).fileName();
+    qint64 total = 0;
+    for (const QString &f : files)
+        total += QFileInfo(f).size();
+    // file to (> 300MB): cài 2 máy một lúc cho cáp/hub USB không nghẽn (4 máy × 1GB dễ quá giờ)
+    const int parallel = total > 300LL * 1048576 ? 2 : 4;
+    if (parallel < 4)
+        log(QString("File lớn %1 MB → cài lần lượt 2 máy một lúc, mỗi máy có thể mất vài phút").arg(total / 1048576));
     runBatch("Cài " + names.join(", "), devs, [files](Device *d) -> Outcome {
         bool ok = true;
         QStringList msgs;
@@ -1900,7 +1907,7 @@ void MainWindow::installApksOn(const QList<Device *> &devs, const QStringList &f
             msgs << (files.size() > 1 ? QFileInfo(f).fileName() + ": " + r.second : r.second);
         }
         return {ok, msgs.join(" | ")};
-    }, 4);
+    }, parallel);
 }
 
 QString MainWindow::askRemoteDir(const QStringList &paths)

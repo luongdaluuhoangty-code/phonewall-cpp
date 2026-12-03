@@ -295,6 +295,59 @@ Outcome setDisplay(const QString &serial, const Display &d, bool setFont)
     return {true, QString("%1x%2 · %3dpi").arg(d.w).arg(d.h).arg(d.dpi) + (setFont ? QString(" · chữ %1").arg(d.font) : QString())};
 }
 
+Outcome setNavButtons(const QString &serial)
+{
+    Adb::shell(serial, "settings put global navigation_bar_gesture_while_hidden 0; "
+                       "settings put global navigationbar_hide_bar_enabled 0; "
+                       "cmd overlay enable-exclusive --category com.android.internal.systemui.navbar.threebutton 2>/dev/null",
+               20000);
+    return {true, "thanh điều hướng 3 nút"};
+}
+
+QList<QPair<QString, QString>> screenProfile(const QString &serial)
+{
+    const QString out = Adb::shell(serial,
+        "echo \"A=$(getprop ro.build.version.release)\"; echo \"U=$(getprop ro.build.version.oneui)\"; "
+        "wm size; wm density; echo \"F=$(settings get system font_scale)\"; "
+        "echo \"G=$(settings get global navigation_bar_gesture_while_hidden)\"; "
+        "echo \"N=$(settings get secure navigation_mode)\"; "
+        "echo \"R=$(settings get system user_rotation)\"; "
+        "dumpsys window | grep -m1 mCurrentFocus", 20000);
+    auto val = [&](const QString &key) {
+        QRegularExpressionMatch m = QRegularExpression("(?m)^" + key + "=(.*)$").match(out);
+        QString v = m.hasMatch() ? m.captured(1).trimmed() : QString();
+        return v == "null" ? QString() : v;
+    };
+    const Display d = readDisplay(serial);
+    QString oneui = val("U");
+    if (oneui.size() >= 5 && oneui.toInt() > 0) {                    // 20500 → 2.5
+        const int n = oneui.toInt();
+        oneui = QString("%1.%2").arg(n / 10000).arg((n / 100) % 100);
+    }
+    const bool gesture = val("G") == "1" || val("N") == "2";
+    QString app, ver;
+    QRegularExpressionMatch m = QRegularExpression("mCurrentFocus=Window\\{[^}]*?\\s(\\S+?)(?:/(\\S+?))?\\}").match(out);
+    if (m.hasMatch()) {
+        app = m.captured(1);
+        if (app.contains('.')) {
+            QRegularExpressionMatch v = QRegularExpression("versionName=(\\S+)")
+                                            .match(Adb::shell(serial, "dumpsys package " + shQuote(app) + " | grep -m1 versionName", 15000));
+            if (v.hasMatch())
+                ver = v.captured(1);
+        }
+    }
+    return {
+        {"Android", val("A")},
+        {"One UI", oneui},
+        {"Độ phân giải", d.w ? QString("%1x%2").arg(d.w).arg(d.h) : QString()},
+        {"dpi", d.dpi ? QString::number(d.dpi) : QString()},
+        {"Cỡ chữ", QString::number(d.font, 'g', 3)},
+        {"Điều hướng", gesture ? QString("cử chỉ vuốt") : QString("3 nút")},
+        {"App đang mở", app},
+        {"Bản app", ver},
+    };
+}
+
 Outcome resetDisplay(const QString &serial)
 {
     Adb::shell(serial, "wm size reset; wm density reset", 20000);

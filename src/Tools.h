@@ -42,6 +42,9 @@ struct Display { int w = 0, h = 0, dpi = 0; double font = 1.0; };
 Display readDisplay(const QString &serial);
 Outcome setDisplay(const QString &serial, const Display &d, bool setFont);
 Outcome resetDisplay(const QString &serial);
+Outcome setNavButtons(const QString &serial);          // thanh điều hướng 3 nút (tắt cử chỉ vuốt)
+// Các cài đặt làm giao diện khác nhau giữa máy (để so sánh): (tên, giá trị) theo thứ tự cố định
+QList<QPair<QString, QString>> screenProfile(const QString &serial);
 
 // App: danh sách app mở được (có biểu tượng) + mở app từ màn hình chính của app
 QStringList launchableApps(const QString &serial);

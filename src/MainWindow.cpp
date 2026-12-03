@@ -11,6 +11,8 @@
 #include <QDateTime>
 #include <QDialogButtonBox>
 #include <QListWidget>
+#include <QTableWidget>
+#include <QHeaderView>
 #include <QDockWidget>
 #include <QDragEnterEvent>
 #include <QDropEvent>
@@ -674,6 +676,7 @@ void MainWindow::buildUi()
     dmenu->addAction("☀ Bật màn hình + mở khóa vuốt (máy đang tick)", this, &MainWindow::wakeDevices);
     dmenu->addAction("🔄 Kết nối lại máy lỗi (máy đang tick)", this, &MainWindow::reconnectBad);
     dmenu->addAction("📐 Đồng bộ độ phân giải (click không lệch)...", this, &MainWindow::syncDisplayDialog);
+    dmenu->addAction("🔎 So sánh màn hình các máy (tìm vì sao click lệch)...", this, &MainWindow::compareScreens);
     dmenu->addSeparator();
     dmenu->addAction("🔁 Khởi động lại máy đang tick...", this, [this] { rebootDevices(tickedDevices()); });
     diagBtn->setMenu(dmenu);
@@ -1955,6 +1958,9 @@ void MainWindow::syncDisplayDialog()
     auto *font = new QCheckBox("Đặt cỡ chữ hệ thống = 1.0 (cỡ chữ khác nhau cũng làm lệch nút)");
     font->setChecked(true);
     v->addWidget(font);
+    auto *nav = new QCheckBox("Đặt thanh điều hướng = 3 nút (máy dùng cử chỉ vuốt bị lệch phần dưới màn hình)");
+    nav->setChecked(true);
+    v->addWidget(nav);
     auto *note = new QLabel("ℹ Màn hình S9+ và Note 8 cùng tỉ lệ 18.5:9 nên đặt chung được. "
                             "Vẫn cần xếp icon trang chủ giống nhau và tắt 'Thu phóng màn hình' khác nhau.");
     note->setWordWrap(true);
@@ -1978,9 +1984,12 @@ void MainWindow::syncDisplayDialog()
     want.dpi = sd->value();
     want.font = 1.0;
     const bool setFont = font->isChecked();
+    const bool setNav = nav->isChecked();
     const bool reset = choice == 2;
     runBatch(reset ? "Trả độ phân giải mặc định" : QString("Đặt %1x%2 · %3dpi").arg(want.w).arg(want.h).arg(want.dpi), devs,
-             [want, setFont, reset](Device *d) -> Outcome {
+             [want, setFont, setNav, reset](Device *d) -> Outcome {
+                 if (!reset && setNav)
+                     Tools::setNavButtons(d->serial);
                  Outcome r = reset ? Tools::resetDisplay(d->serial) : Tools::setDisplay(d->serial, want, setFont);
                  d->restart(d->quality());          // mở lại phiên hình theo kích thước mới
                  return r;
@@ -2040,4 +2049,88 @@ void MainWindow::launchAppDialog()
     if (devs.isEmpty())
         devs = {src};
     runBatch("Mở " + pkg, devs, [pkg, fr](Device *d) { return Tools::launchApp(d->serial, pkg, fr); }, 10);
+}
+
+// ---------------------------------------------------------------- so sánh màn hình
+void MainWindow::compareScreens()
+{
+    const QList<Device *> devs = tickedDevices();
+    if (devs.isEmpty())
+        return;
+    log(QString("🔎 Đang đọc cài đặt màn hình %1 máy...").arg(devs.size()));
+    QHash<Device *, QString> names;
+    for (Device *d : devs)
+        names[d] = label(d);
+    QPointer<MainWindow> self(this);
+    std::thread([self, devs, names] {
+        QHash<Device *, QList<QPair<QString, QString>>> prof;
+        std::mutex mtx;
+        int next = 0;
+        auto worker = [&] {
+            while (true) {
+                Device *d;
+                {
+                    std::lock_guard<std::mutex> l(mtx);
+                    if (next >= devs.size())
+                        return;
+                    d = devs[next++];
+                }
+                auto p = Tools::screenProfile(d->serial);
+                std::lock_guard<std::mutex> l(mtx);
+                prof[d] = p;
+            }
+        };
+        std::vector<std::thread> ts;
+        for (int i = 0; i < std::min<int>(8, devs.size()); ++i)
+            ts.emplace_back(worker);
+        for (auto &t : ts)
+            t.join();
+        QMetaObject::invokeMethod(qApp, [self, devs, names, prof] {
+            if (!self)
+                return;
+            QStringList cols{"Máy"};
+            for (const auto &kv : prof.value(devs.first()))
+                cols << kv.first;
+            auto *dlg = new QDialog(self);
+            dlg->setAttribute(Qt::WA_DeleteOnClose);
+            dlg->setWindowTitle("So sánh màn hình các máy");
+            dlg->resize(1100, 520);
+            auto *v = new QVBoxLayout(dlg);
+            auto *tip = new QLabel("Ô <b style='color:#d32f2f'>đỏ</b> = khác số đông → nguyên nhân click đồng bộ bị lệch. "
+                                   "Độ phân giải / dpi / cỡ chữ / điều hướng: sửa bằng 📐 Đồng bộ độ phân giải. "
+                                   "App đang mở / bản app khác: mở cùng app (📲 Mở app), cài cùng 1 file APK.");
+            tip->setWordWrap(true);
+            v->addWidget(tip);
+            auto *t = new QTableWidget(devs.size(), cols.size());
+            t->setHorizontalHeaderLabels(cols);
+            t->verticalHeader()->setVisible(false);
+            t->setEditTriggers(QAbstractItemView::NoEditTriggers);
+            int bad = 0;
+            for (int c = 1; c < cols.size(); ++c) {
+                QHash<QString, int> count;
+                for (Device *d : devs)
+                    count[prof.value(d).value(c - 1).second]++;
+                QString major;
+                for (auto it = count.begin(); it != count.end(); ++it)
+                    if (major.isNull() || it.value() > count.value(major))
+                        major = it.key();
+                for (int r = 0; r < devs.size(); ++r) {
+                    const QString val = prof.value(devs[r]).value(c - 1).second;
+                    auto *it = new QTableWidgetItem(val.isEmpty() ? QString("?") : val);
+                    if (val != major && count.size() > 1) {
+                        it->setBackground(QColor("#fde2e2"));
+                        it->setForeground(QColor("#d32f2f"));
+                        ++bad;
+                    }
+                    t->setItem(r, c, it);
+                }
+            }
+            for (int r = 0; r < devs.size(); ++r)
+                t->setItem(r, 0, new QTableWidgetItem(names.value(devs[r])));
+            t->resizeColumnsToContents();
+            v->addWidget(t, 1);
+            self->log(bad ? QString("🔎 Có %1 ô khác số đông (xem bảng)").arg(bad) : QString("🔎 Các máy giống nhau"));
+            dlg->show();
+        }, Qt::QueuedConnection);
+    }).detach();
 }

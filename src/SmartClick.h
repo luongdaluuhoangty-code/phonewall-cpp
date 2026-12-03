@@ -13,6 +13,8 @@
 
 namespace Smart {
 
+using Tools::UiNode;
+
 struct Screen {
     bool ok = false;
     QString err;

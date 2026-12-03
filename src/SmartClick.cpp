@@ -5,6 +5,8 @@
 #include <QThread>
 #include <QXmlStreamReader>
 
+using Tools::UiNode;
+
 namespace {
 
 struct Info {

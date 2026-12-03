@@ -636,8 +636,8 @@ ProxyDialog::ProxyDialog(MainWindow *w) : QDialog(w), m_wall(w)
                             "rồi điền Server IP, Port, Username, Password theo file.");
     note->setStyleSheet("color:#1a73e8");
     lay->addWidget(note);
-    m_autoStart = new QCheckBox("Bật kết nối (ON) sau khi điền");
-    m_autoStart->setChecked(st.value("proxy_autostart", "true").toString() == "true");
+    m_autoStart = new QCheckBox("Bật kết nối (ON) sau khi điền  — mặc định TẮT: điền xong để bạn kiểm tra rồi tự bật");
+    m_autoStart->setChecked(st.value("proxy_autostart_v2", "false").toString() == "true");
     lay->addWidget(m_autoStart);
     m_pause = new QCheckBox("Tạm dừng hình máy đang điền (máy đỡ lag, điền chính xác hơn)");
     m_pause->setChecked(st.value("proxy_pause", "true").toString() == "true");
@@ -758,7 +758,7 @@ void ProxyDialog::ok()
     QSettings st("PhoneWall", "PhoneWall");
     st.setValue("proxy_file", m_path->text());
     st.setValue("proxy_pause", m_pause->isChecked() ? "true" : "false");
-    st.setValue("proxy_autostart", m_autoStart->isChecked() ? "true" : "false");
+    st.setValue("proxy_autostart_v2", m_autoStart->isChecked() ? "true" : "false");
     st.setValue("proxy_parallel", m_par->value());
     st.setValue("proxy_next", m_start->value() + p.size() + missing);
     accept();

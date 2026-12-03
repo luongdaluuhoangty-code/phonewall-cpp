@@ -52,7 +52,9 @@ Outcome launchApp(const QString &serial, const QString &pkg, bool fresh);
 // đóng hết app (force-stop app tự cài + app đang có trong Gần đây), trừ màn hình chính / bàn phím / app mạng
 extern const char *kDefaultKeepApps;
 Outcome closeAllApps(const QString &serial, const QString &keepApps);
-Outcome lockPortrait(const QString &serial);        // khoá dọc + kiểm tra lại, báo rõ nếu vẫn ngang (vì sao)
+Outcome lockPortrait(const QString &serial);
+void forcePortrait(const QString &serial);          // ép dọc kể cả app tự xoay theo cảm biến (Android 10+)
+Outcome unlockRotation(const QString &serial);      // bỏ ép dọc (game / app cần xoay ngang)        // khoá dọc + kiểm tra lại, báo rõ nếu vẫn ngang (vì sao)
 
 // Shell: bọc chuỗi trong nháy đơn an toàn
 QString shQuote(const QString &s);
@@ -98,6 +100,8 @@ public:
     NodeOpt findRow(const QString &text, int tries = 5);   // cuộn tìm (cả lên đầu lẫn xuống dưới)
     NodeOpt dialogEdit() const { return find({}, "EditText"); }
     void closeDialog();
+    bool keyboardShown();
+    void hideKeyboard();                                     // ẩn bàn phím (KHÔNG đóng hộp thoại)
     void setEditPref(const QString &title, const QString &value, bool secret = false, bool verifySummary = false,
                      int retries = 3);
     void setCheckboxRow(const QString &title, bool want, int retries = 3);

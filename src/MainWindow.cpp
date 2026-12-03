@@ -787,6 +787,9 @@ void MainWindow::buildUi()
     pmenu->addAction("📱 Khoá màn hình DỌC (máy đang tick)", this, [this] {
         runBatch("📱 Khoá dọc", tickedDevices(), [](Device *d) { return Tools::lockPortrait(d->serial); }, 10);
     });
+    pmenu->addAction("🔄 Bỏ ép dọc (cho game / app cần xoay ngang) (máy đang tick)", this, [this] {
+        runBatch("🔄 Bỏ ép dọc", tickedDevices(), [](Device *d) { return Tools::unlockRotation(d->serial); }, 10);
+    });
     pwrBtn->setMenu(pmenu);
     tb->addWidget(pwrBtn);
     auto *diagBtn = new QToolButton;

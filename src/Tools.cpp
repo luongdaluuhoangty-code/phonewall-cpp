@@ -509,8 +509,23 @@ Outcome closeAllApps(const QString &serial, const QString &keepApps)
     return {true, QString("đã đóng %1 app").arg(m.captured(1))};
 }
 
+void forcePortrait(const QString &serial)
+{
+    // user_rotation chỉ khoá app "nghe lời"; app tự xoay theo cảm biến (như SocksDroid) vẫn quay ngang.
+    // Android 10+: fixed-to-user-rotation buộc MỌI app theo hướng dọc. Android 9 không có lệnh này (bỏ qua).
+    Adb::shell(serial, "settings put system accelerometer_rotation 0; settings put system user_rotation 0; "
+                       "wm fixed-to-user-rotation enabled >/dev/null 2>&1", 10000);
+}
+
+Outcome unlockRotation(const QString &serial)
+{
+    Adb::shell(serial, "wm fixed-to-user-rotation default >/dev/null 2>&1", 10000);
+    return {true, "đã bỏ ép dọc (app được tự xoay như bình thường)"};
+}
+
 Outcome lockPortrait(const QString &serial)
 {
+    forcePortrait(serial);
     auto probe = [&] {
         return Adb::shell(serial,
             "echo \"ROT=$(dumpsys input | grep -m1 -oE 'SurfaceOrientation: [0-9]' | grep -oE '[0-9]$')\"; wm size; "
@@ -541,8 +556,10 @@ Outcome lockPortrait(const QString &serial)
     if (rot == "0" || rot.isEmpty())
         return {true, notes.isEmpty() ? QString("đã khoá dọc") : "đã khoá dọc · " + notes.join(" · ")};
     // app tự ép ngang: 0 = ngang, 6 = ngang theo cảm biến, 8 = ngang ngược, 11 = ngang theo người dùng
-    if (appWants == "0" || appWants == "6" || appWants == "8" || appWants == "11")
-        return {false, "app đang mở TỰ ÉP màn hình ngang (không khoá dọc được khi app này đang mở)"};
+    // 0 ngang, 6 ngang theo cảm biến, 8 ngang ngược, 11 ngang theo người dùng, 4/10 xoay theo cảm biến
+    if (appWants == "0" || appWants == "6" || appWants == "8" || appWants == "11" || appWants == "4" || appWants == "10")
+        return {false, "app đang mở tự xoay theo cảm biến / ép ngang. Android 9 không ép dọc được app này → "
+                       "dựng điện thoại đứng (dọc) trên giá"};
     return {false, QString("vẫn ngang (hướng %1, app yêu cầu %2) → gửi dòng này cho Claude").arg(rot, appWants.isEmpty() ? "?" : appWants)};
 }
 
@@ -867,6 +884,21 @@ NodeOpt UiAuto::findRow(const QString &text, int tries)
     throw fail(QString("không thấy mục '%1'").arg(text));
 }
 
+bool UiAuto::keyboardShown()
+{
+    return sh("dumpsys input_method | grep -m1 -o 'mInputShown=[a-z]*'", 8000).contains("true");
+}
+
+void UiAuto::hideKeyboard()
+{
+    // máy nằm ngang: bàn phím chiếm cả màn hình, che nút OK của hộp thoại → bấm OK trúng bàn phím
+    if (!keyboardShown())
+        return;
+    sh("input keyevent 4");                                       // BACK khi bàn phím mở = chỉ ẩn bàn phím
+    waitUntil([&] { return !keyboardShown(); }, 3);
+    dump();
+}
+
 void UiAuto::closeDialog()
 {
     dump();
@@ -931,6 +963,9 @@ void UiAuto::setEditPref(const QString &title, const QString &value, bool secret
                 v.replace(" ", "%s");
                 sh("input text " + shQuote(v));
             }
+            hideKeyboard();
+            if (!dialogEdit())
+                throw fail("hộp thoại bị đóng khi ẩn bàn phím");
             if (!secret) {
                 waitUntil([&] { NodeOpt e = dialogEdit(); return e && e->text() == value; }, 4);
                 NodeOpt e = dialogEdit();
@@ -1024,6 +1059,8 @@ Outcome fillSocksDroid(const QString &serial, const Proxy &p, bool start, const 
     UiAuto ui(serial, log);
     try {
         ui.sh("input keyevent 224");                                   // bật màn hình nếu đang tắt
+        forcePortrait(serial);                                         // máy nằm ngang → bàn phím che hộp thoại
+        sleepS(0.8);
         ui.dump();
         if (!onSocksScreen(ui)) {
             // SocksDroid đã mở sẵn nhưng đang ở nền → đưa lên (KHÔNG tắt app, giữ nguyên cài đặt)

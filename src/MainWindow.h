@@ -1,5 +1,6 @@
 // MainWindow.h — giao diện PhoneWall: lưới máy, khung máy to, nhóm, đồng bộ, đo hiệu năng.
 #pragma once
+#include <QSet>
 #include "Device.h"
 #include "Store.h"
 #include "Tools.h"
@@ -211,6 +212,13 @@ private:
     void openNetWindow();
     void updateNetBadges();
     void netStartup();
+    // WiFi (adb tcpip)
+    void wifiEnable();
+    void wifiAddByIp();
+    void wifiDisable();
+    void wifiLoop();
+    void removeDevice(const QString &serial);
+    QString gkey(const QString &serial) const;      // serial dùng cho nhóm (máy WiFi → serial USB)
 
     QHash<QString, Device *> m_devices;
     QHash<QString, Tile *> m_tiles;
@@ -240,6 +248,8 @@ private:
     std::atomic<bool> m_quit{false};
     std::thread m_hotplugThread;
     std::thread m_netThread;
+    std::thread m_wifiThread;
+    QSet<QString> m_removing;
     UsbNet *m_net = nullptr;
     QPointer<NetWindow> m_netWindow;
     std::atomic<bool> m_netAuto{true};

@@ -64,6 +64,33 @@ QString get(const QString &serial)
     return n;
 }
 
+QString key(const QString &serial)
+{
+    QMutexLocker l(&g_mtx);
+    return keyOf(loadNames(), serial);
+}
+
+void setAlias(const QString &serial, const QString &key)
+{
+    if (serial.isEmpty() || key.isEmpty() || serial == key)
+        return;
+    QMutexLocker l(&g_mtx);
+    g_data = QJsonObject();
+    QJsonObject d = loadNames();
+    QJsonObject al = d.value("aliases").toObject();
+    if (al.value(serial).toString() == key)
+        return;
+    al[serial] = key;
+    d["aliases"] = al;
+    d["updated"] = double(QDateTime::currentMSecsSinceEpoch()) / 1000.0;
+    QSaveFile f(file());
+    if (f.open(QIODevice::WriteOnly)) {
+        f.write(QJsonDocument(d).toJson(QJsonDocument::Indented));
+        f.commit();
+    }
+    g_data = QJsonObject();
+}
+
 void set(const QString &serial, const QString &name)
 {
     QMutexLocker l(&g_mtx);

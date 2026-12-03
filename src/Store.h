@@ -9,6 +9,8 @@
 namespace Names {
 QString file();                                        // %USERPROFILE%/toolclick_shared/device_names.json
 QString get(const QString &serial);
+QString key(const QString &serial);                    // khoá tên của máy (serial phần cứng nếu đã biết)
+void setAlias(const QString &serial, const QString &key);  // serial khác (vd IP:5555) dùng chung tên với key
 void set(const QString &serial, const QString &name);  // rỗng = xoá tên
 QString findDuplicate(const QString &name, const QString &exceptSerial);
 bool changedSinceLastCheck();                          // tool khác vừa đổi tên?

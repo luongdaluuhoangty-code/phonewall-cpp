@@ -236,6 +236,7 @@ private:
     QCheckBox *m_smart = nullptr;
     QAction *m_autoScreenOff = nullptr;
     void setScreensOff(const QList<Device *> &devs, bool off);
+    void closeAllDialog();
 
     QHash<QString, Device *> m_devices;
     QHash<QString, Tile *> m_tiles;

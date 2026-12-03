@@ -387,6 +387,32 @@ Outcome launchApp(const QString &serial, const QString &pkg, bool fresh)
     return {true, "đã mở " + pkg};
 }
 
+const char *kDefaultKeepApps = "net.typeblog.socks com.genymobile.gnirehtet";
+
+Outcome closeAllApps(const QString &serial, const QString &keepApps)
+{
+    // luôn giữ: màn hình chính, thanh hệ thống, bàn phím, điện thoại, + app mạng (đóng là máy mất mạng)
+    QStringList keep = {"android", "com.android.systemui", "com.sec.android.app.launcher", "com.android.phone",
+                        "com.samsung.android.honeyboard", "com.sec.android.inputmethod",
+                        "com.google.android.inputmethod.latin", "com.android.shell"};
+    static const QRegularExpression ok("^[A-Za-z0-9_.]+$");
+    for (const QString &p : keepApps.split(QRegularExpression("[\\s,;]+"), Qt::SkipEmptyParts))
+        if (ok.match(p).hasMatch())
+            keep << p;
+    const QString script =
+        "KEEP=' " + keep.join(' ') + " '; "
+        "KEEP=\"$KEEP$(settings get secure default_input_method | cut -d/ -f1) \"; "
+        "input keyevent 3; n=0; "
+        "for p in $( (dumpsys activity recents | grep -o 'A=[^ }]*' | sed 's/^A=//; s/^[0-9]*://; s/:.*//'; "
+        "pm list packages -3 | sed 's/^package://') | sort -u ); do "
+        "case \"$KEEP\" in *\" $p \"*) ;; *) am force-stop \"$p\" && n=$((n+1));; esac; done; echo CLOSED=$n";
+    const QString out = Adb::shell(serial, script, 60000);
+    QRegularExpressionMatch m = QRegularExpression("CLOSED=(\\d+)").match(out);
+    if (!m.hasMatch())
+        return {false, "lỗi: " + out.right(100)};
+    return {true, QString("đã đóng %1 app").arg(m.captured(1))};
+}
+
 Outcome wake(const QString &serial)
 {
     Adb::shell(serial, "input keyevent 224; sleep 0.5; wm dismiss-keyguard");

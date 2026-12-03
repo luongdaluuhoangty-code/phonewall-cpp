@@ -49,6 +49,9 @@ QList<QPair<QString, QString>> screenProfile(const QString &serial);
 // App: danh sách app mở được (có biểu tượng) + mở app từ màn hình chính của app
 QStringList launchableApps(const QString &serial);
 Outcome launchApp(const QString &serial, const QString &pkg, bool fresh);
+// đóng hết app (force-stop app tự cài + app đang có trong Gần đây), trừ màn hình chính / bàn phím / app mạng
+extern const char *kDefaultKeepApps;
+Outcome closeAllApps(const QString &serial, const QString &keepApps);
 
 // Shell: bọc chuỗi trong nháy đơn an toàn
 QString shQuote(const QString &s);

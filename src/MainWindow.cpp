@@ -705,6 +705,8 @@ void MainWindow::buildUi()
     amenu->addAction("🧦 Điền proxy vào SocksDroid (app đã mở sẵn)...", this, &MainWindow::proxyDialog);
     apkBtn->setMenu(amenu);
     tb->addWidget(apkBtn);
+    tb->addAction("🧹 Đóng hết app", this, &MainWindow::closeAllDialog)
+        ->setToolTip("Đóng tất cả app đang chạy trên các máy đang tick (trừ app mạng / bàn phím / màn hình chính)");
     tb->addAction("📲 Mở app", this, &MainWindow::launchAppDialog)
         ->setToolTip("Mở cùng 1 app trên mọi máy đang đồng bộ (không phụ thuộc icon nằm đâu) → các máy cùng 1 màn hình");
     tb->addAction("🌐 Mạng USB", this, &MainWindow::openNetWindow)
@@ -2293,6 +2295,17 @@ void MainWindow::launchAppDialog()
     auto *fresh = new QCheckBox("Mở lại từ đầu (tắt app rồi mở) → mọi máy cùng màn hình đầu của app");
     fresh->setChecked(st.value("app_fresh", "true").toString() == "true");
     v->addWidget(fresh);
+    auto *closeOthers = new QCheckBox("Đóng hết app khác trước (máy nhẹ, đỡ tốn pin)");
+    closeOthers->setChecked(st.value("app_close_others", "false").toString() == "true");
+    v->addWidget(closeOthers);
+    int nTicked = 0;
+    for (Tile *t : m_tiles)
+        nTicked += t->check->isChecked();
+    auto *allTicked = new QCheckBox(QString("Mở trên TẤT CẢ máy đang tick (%1 máy)").arg(nTicked));
+    allTicked->setChecked(nTicked > 1 && st.value("app_all_ticked", "true").toString() == "true");
+    allTicked->setEnabled(nTicked > 0);
+    allTicked->setToolTip("Bỏ tick: chỉ mở trên máy đang chọn (hoặc các máy Đồng bộ)");
+    v->addWidget(allTicked);
     auto *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
     bb->button(QDialogButtonBox::Ok)->setText("Mở trên các máy");
     connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
@@ -2303,12 +2316,24 @@ void MainWindow::launchAppDialog()
         return;
     const QString pkg = list->currentItem()->text();
     const bool fr = fresh->isChecked();
+    const bool co = closeOthers->isChecked();
     st.setValue("last_app", pkg);
     st.setValue("app_fresh", fr ? "true" : "false");
-    QList<Device *> devs = targets(src);
+    st.setValue("app_close_others", co ? "true" : "false");
+    st.setValue("app_all_ticked", allTicked->isChecked() ? "true" : "false");
+    QList<Device *> devs;
+    if (allTicked->isChecked() && allTicked->isEnabled())
+        devs = tickedDevices();
+    else
+        devs = targets(src);
     if (devs.isEmpty())
         devs = {src};
-    runBatch("Mở " + pkg, devs, [pkg, fr](Device *d) { return Tools::launchApp(d->serial, pkg, fr); }, 10);
+    const QString keepApps = st.value("keep_apps", Tools::kDefaultKeepApps).toString() + " " + pkg;
+    runBatch("Mở " + pkg, devs, [pkg, fr, co, keepApps](Device *d) {
+        if (co)
+            Tools::closeAllApps(d->serial, keepApps);
+        return Tools::launchApp(d->serial, pkg, fr);
+    }, 10);
 }
 
 // ---------------------------------------------------------------- so sánh màn hình
@@ -2579,4 +2604,32 @@ void MainWindow::setScreensOff(const QList<Device *> &devs, bool off)
         d->setScreenOff(off);
     log(QString(off ? "🌙 Tắt màn hình %1 máy (vẫn xem trên PC; bấm nút nguồn trên máy hoặc ☀ để bật lại)"
                     : "☀ Bật lại màn hình %1 máy").arg(devs.size()));
+}
+
+// ---------------------------------------------------------------- đóng hết app
+void MainWindow::closeAllDialog()
+{
+    const QList<Device *> devs = tickedDevices();
+    if (devs.isEmpty())
+        return;
+    QSettings st("PhoneWall", "PhoneWall");
+    QDialog dlg(this);
+    dlg.setWindowTitle("Đóng hết app");
+    auto *v = new QVBoxLayout(&dlg);
+    v->addWidget(new QLabel(QString("Đóng tất cả app đang chạy trên <b>%1 máy</b> đang tick, về màn hình chính.<br>"
+                                    "Luôn giữ: màn hình chính, bàn phím, thanh hệ thống, Mạng USB.").arg(devs.size())));
+    v->addWidget(new QLabel("Không đóng thêm các app này (tên gói, cách nhau dấu cách) — app proxy/VPN nên để ở đây:"));
+    auto *keep = new QLineEdit(st.value("keep_apps", Tools::kDefaultKeepApps).toString());
+    v->addWidget(keep);
+    auto *bb = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    bb->button(QDialogButtonBox::Ok)->setText("🧹 Đóng hết");
+    connect(bb, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
+    connect(bb, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
+    v->addWidget(bb);
+    dlg.resize(520, 160);
+    if (dlg.exec() != QDialog::Accepted)
+        return;
+    const QString keepApps = keep->text().trimmed();
+    st.setValue("keep_apps", keepApps);
+    runBatch("🧹 Đóng hết app", devs, [keepApps](Device *d) { return Tools::closeAllApps(d->serial, keepApps); }, 10);
 }

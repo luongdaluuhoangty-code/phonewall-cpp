@@ -24,6 +24,7 @@ add_executable(PhoneWall WIN32
     src/Tools.cpp src/Tools.h
     src/UsbNet.cpp src/UsbNet.h
     src/Wifi.cpp src/Wifi.h
+    src/SmartClick.cpp src/SmartClick.h
     src/Dialogs.cpp src/Dialogs.h
     src/CrashHandler.cpp src/CrashHandler.h
     src/Net.h

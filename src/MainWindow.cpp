@@ -3,6 +3,7 @@
 #include "Dialogs.h"
 #include "UsbNet.h"
 #include "Wifi.h"
+#include "SmartClick.h"
 
 #include <QAction>
 #include <QApplication>
@@ -653,6 +654,16 @@ void MainWindow::buildUi()
     m_sync = new QCheckBox("Đồng bộ");
     m_sync->setToolTip("Thao tác trên 1 máy được phát cho mọi máy được tick");
     tb->addWidget(m_sync);
+    m_smart = new QCheckBox("🎯 Click theo nút");
+    m_smart->setToolTip("Khi Đồng bộ: bấm 1 nút trên máy chính → tìm đúng nút đó trên từng máy rồi bấm vào giữa nút\n"
+                        "(khác bản app / khác Android / khác vị trí cuộn vẫn trúng). Chậm hơn ~1 giây mỗi cú bấm.\n"
+                        "Vuốt, giữ lâu, bàn phím, chỗ không phải nút → vẫn theo toạ độ như cũ.");
+    m_smart->setChecked(st.value("smartClick", false).toBool());
+    connect(m_smart, &QCheckBox::toggled, this, [this](bool on) {
+        QSettings("PhoneWall", "PhoneWall").setValue("smartClick", on);
+        log(on ? "🎯 Click theo nút: BẬT (chỉ có tác dụng khi Đồng bộ nhiều máy)" : "🎯 Click theo nút: TẮT");
+    });
+    tb->addWidget(m_smart);
     tb->addAction("Chọn hết", this, [this] { checkAll(true); });
     tb->addAction("Bỏ chọn", this, [this] { checkAll(false); });
     tb->addSeparator();
@@ -1221,8 +1232,128 @@ QList<Device *> MainWindow::targets(Device *source) const
 
 void MainWindow::dispatchTouch(Device *src, int action, double nx, double ny)
 {
-    for (Device *d : targets(src))
-        d->touch(action, nx, ny);
+    const QList<Device *> ts = targets(src);
+    if (!m_smart || !m_smart->isChecked() || ts.size() < 2) {
+        for (Device *d : ts)
+            d->touch(action, nx, ny);
+        return;
+    }
+    // Click theo nút: giữ thao tác lại tới khi biết là chạm (→ tìm nút) hay vuốt / giữ lâu (→ toạ độ như cũ)
+    if (action == ACTION_DOWN) {
+        if (m_gest.active && !m_gest.decided)
+            flushGesture();
+        m_gest = Gesture();
+        m_gest.active = true;
+        m_gest.id = ++m_gestSeq;
+        m_gest.src = src;
+        m_gest.devs = ts;
+        m_gest.buf << TouchEv{action, nx, ny};
+        m_gest.x0 = nx;
+        m_gest.y0 = ny;
+        const int id = m_gest.id;
+        QTimer::singleShot(450, this, [this, id] {      // giữ lâu → không phải chạm
+            if (m_gest.active && m_gest.id == id && !m_gest.decided)
+                flushGesture();
+        });
+        return;
+    }
+    if (!m_gest.active || m_gest.src != src) {
+        for (Device *d : ts)
+            d->touch(action, nx, ny);
+        return;
+    }
+    if (m_gest.decided) {                               // đang vuốt: phát thẳng theo toạ độ
+        for (Device *d : m_gest.devs)
+            d->touch(action, nx, ny);
+        if (action == ACTION_UP)
+            m_gest.active = false;
+        return;
+    }
+    m_gest.buf << TouchEv{action, nx, ny};
+    if (action == ACTION_MOVE) {
+        if (std::hypot(nx - m_gest.x0, ny - m_gest.y0) > 0.03)
+            flushGesture();
+        return;
+    }
+    if (action == ACTION_UP) {
+        m_gest.active = false;
+        smartTap(src, m_gest.devs, m_gest.x0, m_gest.y0);
+    }
+}
+
+void MainWindow::flushGesture()
+{
+    m_gest.decided = true;
+    for (const TouchEv &e : m_gest.buf)
+        for (Device *d : m_gest.devs)
+            d->touch(e.action, e.nx, e.ny);
+    m_gest.buf.clear();
+}
+
+void MainWindow::smartTap(Device *src, const QList<Device *> &devs, double nx, double ny)
+{
+    struct Job { QPointer<Device> d; QString serial, name; };
+    QList<Job> jobs;
+    for (Device *d : devs)
+        jobs << Job{d, d->serial, label(d)};
+    QPointer<Device> srcP(src);
+    const QString srcSerial = src->serial;
+    QPointer<MainWindow> self(this);
+    auto tapOn = [self](QPointer<Device> d, double x, double y) {
+        QMetaObject::invokeMethod(qApp, [self, d, x, y] {
+            if (!self || !d)
+                return;
+            d->touch(ACTION_DOWN, x, y);
+            d->touch(ACTION_UP, x, y);
+        }, Qt::QueuedConnection);
+    };
+    std::thread([self, jobs, srcP, srcSerial, nx, ny, tapOn] {
+        // đọc màn hình mọi máy CÙNG LÚC (trước khi bấm) → máy chính bấm xong mới đổi màn hình
+        QHash<QString, Smart::Screen> screens;
+        std::mutex mtx;
+        std::vector<std::thread> ts;
+        for (const Job &j : jobs) {
+            const QString serial = j.serial;
+            ts.emplace_back([&screens, &mtx, serial] {
+                Smart::Screen sc = Smart::read(serial);
+                std::lock_guard<std::mutex> l(mtx);
+                screens[serial] = sc;
+            });
+        }
+        for (auto &t : ts)
+            t.join();
+        const Smart::Target target = Smart::describe(screens.value(srcSerial), nx, ny);
+        tapOn(srcP, nx, ny);                            // máy chính: đúng chỗ đã bấm
+        if (!target.found) {
+            for (const Job &j : jobs)
+                if (j.serial != srcSerial)
+                    tapOn(j.d, nx, ny);
+            if (self)
+                self->logAsync("🎯 " + target.why + " → click theo toạ độ");
+            return;
+        }
+        int byNode = 0;
+        QStringList miss;
+        for (const Job &j : jobs) {
+            if (j.serial == srcSerial)
+                continue;
+            const auto pos = Smart::locate(screens.value(j.serial), target);
+            if (pos) {
+                tapOn(j.d, pos->x(), pos->y());
+                ++byNode;
+            } else {
+                tapOn(j.d, nx, ny);                     // không thấy nút → theo toạ độ
+                miss << j.name;
+            }
+        }
+        if (self) {
+            QString msg = QString("🎯 \"%1\": %2 máy bấm theo nút").arg(target.label()).arg(byNode);
+            if (!miss.isEmpty())
+                msg += QString(", %1 máy không thấy nút → theo toạ độ: %2%3").arg(miss.size())
+                           .arg(miss.mid(0, 8).join(", "), miss.size() > 8 ? " ..." : "");
+            self->logAsync(msg);
+        }
+    }).detach();
 }
 
 void MainWindow::dispatchKey(Device *src, int keycode, int meta)
@@ -2239,6 +2370,8 @@ void MainWindow::removeDevice(const QString &s)
     if (!d || m_removing.contains(s))
         return;
     m_removing.insert(s);
+    if (m_gest.active && (m_gest.src == d || m_gest.devs.contains(d)))
+        m_gest = Gesture();
     if (m_active == d)
         m_active = nullptr;
     if (m_focus->device() == d)

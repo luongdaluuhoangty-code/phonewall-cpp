@@ -219,6 +219,20 @@ private:
     void wifiLoop();
     void removeDevice(const QString &serial);
     QString gkey(const QString &serial) const;      // serial dùng cho nhóm (máy WiFi → serial USB)
+    // Click theo nút
+    void flushGesture();
+    void smartTap(Device *src, const QList<Device *> &devs, double nx, double ny);
+    struct TouchEv { int action; double nx, ny; };
+    struct Gesture {
+        bool active = false, decided = false;
+        int id = 0;
+        Device *src = nullptr;
+        QList<Device *> devs;
+        QList<TouchEv> buf;
+        double x0 = 0, y0 = 0;
+    } m_gest;
+    int m_gestSeq = 0;
+    QCheckBox *m_smart = nullptr;
 
     QHash<QString, Device *> m_devices;
     QHash<QString, Tile *> m_tiles;

@@ -311,7 +311,7 @@ QList<QPair<QString, QString>> screenProfile(const QString &serial)
         "wm size; wm density; echo \"F=$(settings get system font_scale)\"; "
         "echo \"G=$(settings get global navigation_bar_gesture_while_hidden)\"; "
         "echo \"N=$(settings get secure navigation_mode)\"; "
-        "echo \"R=$(settings get system user_rotation)\"; "
+        "echo \"R=$(settings get system user_rotation)\"; echo \"X=$(settings get system accelerometer_rotation)\"; "
         "dumpsys window | grep -m1 mCurrentFocus", 20000);
     auto val = [&](const QString &key) {
         QRegularExpressionMatch m = QRegularExpression("(?m)^" + key + "=(.*)$").match(out);
@@ -343,6 +343,8 @@ QList<QPair<QString, QString>> screenProfile(const QString &serial)
         {"dpi", d.dpi ? QString::number(d.dpi) : QString()},
         {"Cỡ chữ", QString::number(d.font, 'g', 3)},
         {"Điều hướng", gesture ? QString("cử chỉ vuốt") : QString("3 nút")},
+        {"Xoay", val("X") == "1" ? QString("tự xoay") : (val("R").isEmpty() || val("R") == "0") ? QString("khoá dọc")
+                                                                                                 : QString("khoá NGANG")},
         {"App đang mở", app},
         {"Bản app", ver},
     };
@@ -377,7 +379,8 @@ QStringList launchableApps(const QString &serial)
 
 Outcome launchApp(const QString &serial, const QString &pkg, bool fresh)
 {
-    QString cmd = "input keyevent 224; ";
+    // máy đã tắt tự xoay → Android khoá theo hướng đã lưu (có thể là NGANG) → ép về dọc trước khi mở app
+    QString cmd = "input keyevent 224; [ \"$(settings get system accelerometer_rotation)\" = 0 ] && settings put system user_rotation 0; ";
     if (fresh)
         cmd += "am force-stop " + shQuote(pkg) + "; sleep 0.3; ";      // mở lại từ đầu → mọi máy cùng màn hình
     cmd += "monkey -p " + shQuote(pkg) + " -c android.intent.category.LAUNCHER 1";

@@ -753,12 +753,18 @@ void MainWindow::buildUi()
         setScreensOff(all, on);
     });
     pmenu->addSeparator();
-    pmenu->addAction("🔅 Giảm độ sáng thấp nhất + tắt tự xoay (máy đang tick)", this, [this] {
+    pmenu->addAction("🔅 Giảm độ sáng thấp nhất + khoá màn hình dọc (máy đang tick)", this, [this] {
         runBatch("🔅 Giảm độ sáng", tickedDevices(), [](Device *d) {
             Adb::shell(d->serial, "settings put system screen_brightness_mode 0; settings put system screen_brightness 1; "
-                                  "settings put system accelerometer_rotation 0", 10000);
-            return Outcome{true, "độ sáng thấp nhất"};
+                                  "settings put system accelerometer_rotation 0; settings put system user_rotation 0", 10000);
+            return Outcome{true, "độ sáng thấp nhất, khoá dọc"};
         }, 8);
+    });
+    pmenu->addAction("📱 Khoá màn hình DỌC (máy đang tick)", this, [this] {
+        runBatch("📱 Khoá dọc", tickedDevices(), [](Device *d) {
+            Adb::shell(d->serial, "settings put system accelerometer_rotation 0; settings put system user_rotation 0", 10000);
+            return Outcome{true, "đã khoá dọc"};
+        }, 10);
     });
     pwrBtn->setMenu(pmenu);
     tb->addWidget(pwrBtn);

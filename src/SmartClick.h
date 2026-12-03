@@ -36,5 +36,6 @@ struct Target {
 Screen read(const QString &serial);                          // ~1-2 giây
 Target describe(const Screen &s, double nx, double ny);      // nút ở chỗ bấm trên máy chính
 std::optional<QPointF> locate(const Screen &s, const Target &t);   // giữa nút trên máy khác (toạ độ 0..1)
+void saveDebug(const QString &serial, const QString &name, const Screen &s, const Target &t);  // logs/smartclick.txt
 
 } // namespace Smart

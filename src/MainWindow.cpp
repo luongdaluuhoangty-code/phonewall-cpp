@@ -1337,13 +1337,16 @@ void MainWindow::smartTap(Device *src, const QList<Device *> &devs, double nx, d
         for (const Job &j : jobs) {
             if (j.serial == srcSerial)
                 continue;
-            const auto pos = Smart::locate(screens.value(j.serial), target);
+            const Smart::Screen sc = screens.value(j.serial);
+            const auto pos = Smart::locate(sc, target);
             if (pos) {
                 tapOn(j.d, pos->x(), pos->y());
                 ++byNode;
             } else {
                 tapOn(j.d, nx, ny);                     // không thấy nút → theo toạ độ
-                miss << j.name;
+                miss << j.name + (sc.ok ? QString() : QString(" (%1)").arg(sc.err));
+                if (sc.ok && self)                      // ghi màn hình máy lệch để dò nguyên nhân
+                    Smart::saveDebug(j.serial, j.name, sc, target);
             }
         }
         if (self) {

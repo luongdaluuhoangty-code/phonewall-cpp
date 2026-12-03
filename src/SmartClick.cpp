@@ -1,6 +1,11 @@
 #include "SmartClick.h"
 #include "Adb.h"
 
+#include <QCoreApplication>
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QMutex>
 #include <QRegularExpression>
 #include <QThread>
 #include <QXmlStreamReader>
@@ -178,30 +183,42 @@ std::optional<QPointF> locate(const Screen &s, const Target &t)
 {
     if (!s.ok || !t.found || s.size.isEmpty())
         return std::nullopt;
+    // "tên" của nút: chữ / mô tả / chữ bên trong (bản app hoặc Android khác nhau hay đổi mã nút
+    // và hay dời chữ từ nút sang phần tử con → so theo tên là chính, mã nút chỉ để cộng thêm)
+    auto nameOf = [](const Info &n) {
+        return !n.text.isEmpty() ? n.text : !n.desc.isEmpty() ? n.desc : n.inner.section('|', 0, 0);
+    };
+    const Info want{t.rid, t.text, t.desc, t.cls, t.inner};
+    const QString wantName = nameOf(want);
     QList<int> top;
     double topScore = 0;
     for (int i = 0; i < s.nodes.size(); ++i) {
         const Info n = infoOf(s.nodes, i);
         double sc = 0;
         bool ident = false;
-        auto cmp = [&](const QString &want, const QString &have, double plus, double minus) {
-            if (want.isEmpty())
-                return;
-            if (have == want) {
-                sc += plus;
+        if (!wantName.isEmpty()) {
+            const QString have = nameOf(n);
+            if (have == wantName || n.text == wantName || n.desc == wantName) {
+                sc += 4;
                 ident = true;
+                if (n.inner == t.inner)
+                    sc += 0.5;
             } else if (!have.isEmpty()) {
-                sc -= minus;
+                sc -= 3;                                // cùng mã nhưng khác chữ (vd dòng khác trong danh sách)
             }
-        };
-        cmp(t.rid, n.rid, 4, 2);
-        cmp(t.text, n.text, 3, 3);
-        cmp(t.desc, n.desc, 3, 3);
-        cmp(t.inner, n.inner, 2, 1);
+        }
+        if (!t.rid.isEmpty()) {
+            if (n.rid == t.rid) {
+                sc += wantName.isEmpty() ? 4 : 2;
+                ident = ident || wantName.isEmpty();
+            } else if (!n.rid.isEmpty()) {
+                sc -= 0.5;
+            }
+        }
         if (n.cls == t.cls)
             sc += 1;
         if (actionable(s.nodes[i]))
-            sc += 0.5;
+            sc += 1;                                    // ưu tiên chính cái nút hơn chữ nằm trong nút
         if (!ident || sc < 3)
             continue;
         if (sc > topScore + 1e-9) {
@@ -231,6 +248,30 @@ std::optional<QPointF> locate(const Screen &s, const Target &t)
     }
     const QPoint c = s.nodes[pick].box.center();
     return QPointF(double(c.x()) / s.size.width(), double(c.y()) / s.size.height());
+}
+
+void saveDebug(const QString &serial, const QString &name, const Screen &s, const Target &t)
+{
+    static QMutex m;
+    QMutexLocker l(&m);
+    const QString dir = QCoreApplication::applicationDirPath() + "/logs";
+    QDir().mkpath(dir);
+    QFile f(dir + "/smartclick.txt");
+    if (f.size() > 3 * 1024 * 1024)
+        f.remove();
+    if (!f.open(QIODevice::Append | QIODevice::Text))
+        return;
+    QString out = QString("\n===== %1  %2 (%3) không thấy nút\n").arg(QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss"), name, serial);
+    out += QString("CẦN TÌM: rid=%1 | text=%2 | desc=%3 | inner=%4 | class=%5\n").arg(t.rid, t.text, t.desc, t.inner, t.cls);
+    out += QString("MÀN HÌNH MÁY NÀY (%1x%2, %3 phần tử):\n").arg(s.size.width()).arg(s.size.height()).arg(s.nodes.size());
+    for (int i = 0; i < s.nodes.size(); ++i) {
+        const Info n = infoOf(s.nodes, i);
+        if (n.rid.isEmpty() && n.text.isEmpty() && n.desc.isEmpty())
+            continue;
+        out += QString("  %1%2 | rid=%3 | text=%4 | desc=%5\n").arg(actionable(s.nodes[i]) ? "[bấm] " : "")
+                   .arg(n.cls.section('.', -1), n.rid, n.text, n.desc);
+    }
+    f.write(out.toUtf8());
 }
 
 } // namespace Smart

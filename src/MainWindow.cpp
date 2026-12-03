@@ -1795,9 +1795,26 @@ QList<Device *> MainWindow::pickTargets(Device *source, const QString &what)
 {
     if (!source)
         source = m_active;
-    const QList<Device *> devs = targets(source);
+    QList<Device *> ticked;                              // máy đang tick (không cần bật Đồng bộ)
+    for (const QString &s : serials())
+        if (isTicked(s))
+            ticked << m_devices.value(s);
+    QList<Device *> devs = targets(source);
+    if (!m_sync->isChecked() && ticked.size() > 1) {
+        QMessageBox box(QMessageBox::Question, "Chọn máy", what, QMessageBox::NoButton, this);
+        QPushButton *all = box.addButton(QString("Tất cả %1 máy đang tick").arg(ticked.size()), QMessageBox::AcceptRole);
+        QPushButton *one = source ? box.addButton("Chỉ máy " + label(source), QMessageBox::AcceptRole) : nullptr;
+        box.addButton("Huỷ", QMessageBox::RejectRole);
+        box.setDefaultButton(all);
+        box.exec();
+        if (box.clickedButton() == all)
+            return ticked;
+        if (one && box.clickedButton() == one)
+            return {source};
+        return {};
+    }
     if (devs.isEmpty()) {
-        log("Hãy click chọn 1 máy trước (hoặc bật Đồng bộ và tick máy)");
+        log("Hãy click chọn 1 máy trước (hoặc tick các máy)");
         return {};
     }
     if (devs.size() > 1) {

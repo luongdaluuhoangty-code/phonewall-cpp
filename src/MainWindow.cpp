@@ -1722,6 +1722,7 @@ void MainWindow::runBatch(const QString &title, const QList<Device *> &devs, Job
         std::mutex mtx;
         int next = 0, done = 0, okN = 0;
         QStringList fails;
+        QMap<QString, QStringList> failBy;                 // gom máy lỗi theo lý do
         auto worker = [&] {
             while (true) {
                 Device *d;
@@ -1742,8 +1743,10 @@ void MainWindow::runBatch(const QString &title, const QList<Device *> &devs, Job
                     std::lock_guard<std::mutex> l(mtx);
                     k = ++done;
                     okN += r.first;
-                    if (!r.first)
+                    if (!r.first) {
                         fails << names.value(d);
+                        failBy[r.second.left(70)] << names.value(d);
+                    }
                 }
                 const QString line = QString("[%1/%2] %3: %4 %5").arg(k).arg(total).arg(names.value(d), r.first ? "✔" : "✘", r.second);
                 QMetaObject::invokeMethod(qApp, [self, onDone, d, r, line] {
@@ -1765,8 +1768,9 @@ void MainWindow::runBatch(const QString &title, const QList<Device *> &devs, Job
         for (auto &t : ts)
             t.join();
         QString summary = QString("%1: xong %2/%3 máy").arg(title).arg(okN).arg(total);
-        if (!fails.isEmpty())
-            summary += " — lỗi: " + fails.mid(0, 10).join(", ") + (fails.size() > 10 ? " ..." : "");
+        for (auto it = failBy.begin(); it != failBy.end(); ++it)
+            summary += QString("\n   ✘ %1 (%2 máy): %3%4").arg(it.key()).arg(it.value().size())
+                           .arg(it.value().mid(0, 12).join(", "), it.value().size() > 12 ? " ..." : "");
         QMetaObject::invokeMethod(qApp, [self, summary] {
             if (!self)
                 return;

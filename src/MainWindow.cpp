@@ -683,6 +683,27 @@ void MainWindow::buildUi()
     apkBtn->setPopupMode(QToolButton::InstantPopup);
     apkBtn->setToolTip("Cài APK, gửi file vào máy (hoặc kéo thả file vào ô máy)");
     auto *amenu = new QMenu(apkBtn);
+    amenu->addAction("✅ Cài APK cho TẤT CẢ máy đang tick...", this, [this] {
+        const QList<Device *> devs = tickedDevices();
+        if (devs.isEmpty())
+            return;
+        const QStringList files = QFileDialog::getOpenFileNames(this, QString("Chọn file APK cài cho %1 máy đang tick").arg(devs.size()),
+                                                                "", "Ứng dụng Android (*.apk *.xapk *.apks *.apkm);;Tất cả (*.*)");
+        if (!files.isEmpty())
+            installApksOn(devs, files);
+    });
+    amenu->addAction("✅ Gửi file cho TẤT CẢ máy đang tick...", this, [this] {
+        const QList<Device *> devs = tickedDevices();
+        if (devs.isEmpty())
+            return;
+        const QStringList files = QFileDialog::getOpenFileNames(this, QString("Chọn file gửi cho %1 máy đang tick").arg(devs.size()));
+        if (files.isEmpty())
+            return;
+        const QString remote = askRemoteDir(files);
+        if (!remote.isEmpty())
+            pushPathsOn(devs, files, remote);
+    });
+    amenu->addSeparator();
     amenu->addAction("📦 Cài APK... (.apk .xapk .apks)", this, [this] {
         const QStringList files = QFileDialog::getOpenFileNames(this, "Chọn file APK", "",
                                                                 "Ứng dụng Android (*.apk *.xapk *.apks *.apkm);;Tất cả (*.*)");
@@ -1862,6 +1883,14 @@ void MainWindow::installApks(Device *source, const QStringList &files)
     const QList<Device *> devs = pickTargets(source, "Cài " + names.join(", ") + "?");
     if (devs.isEmpty())
         return;
+    installApksOn(devs, files);
+}
+
+void MainWindow::installApksOn(const QList<Device *> &devs, const QStringList &files)
+{
+    QStringList names;
+    for (const QString &f : files)
+        names << QFileInfo(f).fileName();
     runBatch("Cài " + names.join(", "), devs, [files](Device *d) -> Outcome {
         bool ok = true;
         QStringList msgs;
@@ -1906,6 +1935,14 @@ void MainWindow::pushPaths(Device *source, const QStringList &paths)
     const QList<Device *> devs = pickTargets(source, QString("Gửi %1 vào %2?").arg(names.join(", "), remote));
     if (devs.isEmpty())
         return;
+    pushPathsOn(devs, paths, remote);
+}
+
+void MainWindow::pushPathsOn(const QList<Device *> &devs, const QStringList &paths, const QString &remote)
+{
+    QStringList names;
+    for (const QString &p : paths)
+        names << QFileInfo(QDir::cleanPath(p)).fileName();
     runBatch("Gửi " + names.join(", "), devs, [paths, remote](Device *d) -> Outcome {
         bool ok = true;
         QStringList msgs;

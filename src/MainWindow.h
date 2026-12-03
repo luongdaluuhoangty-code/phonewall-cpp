@@ -237,6 +237,8 @@ private:
     QAction *m_autoScreenOff = nullptr;
     void setScreensOff(const QList<Device *> &devs, bool off);
     void closeAllDialog();
+    void installApksOn(const QList<Device *> &devs, const QStringList &files);
+    void pushPathsOn(const QList<Device *> &devs, const QStringList &paths, const QString &remote);
 
     QHash<QString, Device *> m_devices;
     QHash<QString, Tile *> m_tiles;

@@ -1,4 +1,5 @@
 #include "Device.h"
+#include "Wifi.h"
 #include "Adb.h"
 #include "VideoDecoder.h"
 
@@ -200,9 +201,15 @@ void Device::mainLoopInner()
             if (waited % 4 == 3 && Adb::run(serial, {"get-state"}, 8000).text().endsWith("device"))
                 break;
             if (!shown) {
-                emit status(QStringLiteral("Máy đã rút - chờ cắm lại..."));
-                setPhase(QStringLiteral("adb không thấy máy"));
-                emit logLine(QStringLiteral("adb không thấy máy - chờ cắm lại (bấm Quét máy để thử nối lại ngay)"));
+                if (Wifi::isWifiSerial(serial)) {
+                    emit status(QStringLiteral("📶 Mất WiFi - đang tự nối lại..."));
+                    setPhase(QStringLiteral("mất WiFi"));
+                    emit logLine(QStringLiteral("mất kết nối WiFi - PhoneWall tự nối lại (máy khởi động lại thì cắm USB 1 lần)"));
+                } else {
+                    emit status(QStringLiteral("Máy đã rút - chờ cắm lại..."));
+                    setPhase(QStringLiteral("adb không thấy máy"));
+                    emit logLine(QStringLiteral("adb không thấy máy - chờ cắm lại (bấm Quét máy để thử nối lại ngay)"));
+                }
                 shown = true;
             }
             sleepMs(1000);

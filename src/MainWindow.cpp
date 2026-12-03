@@ -2,6 +2,7 @@
 #include "Adb.h"
 #include "Dialogs.h"
 #include "UsbNet.h"
+#include "Wifi.h"
 
 #include <QAction>
 #include <QApplication>
@@ -90,6 +91,22 @@ Quality autoTier(int longSide, int nDevices)
     }
     return q;
 }
+
+// máy qua WiFi: băng thông chung 1 router → giới hạn nét / bitrate để đỡ giật
+static Quality wifiCap(Quality q)
+{
+    if (q.maxSize == 0 || q.maxSize > 720)
+        q.maxSize = 720;
+    q.bitrate = std::min(q.bitrate, 1500000);
+    q.fps = std::min(q.fps, 20);
+    return q;
+}
+
+static Quality forSerial(const QString &serial, const Quality &q)
+{
+    return Wifi::isWifiSerial(serial) ? wifiCap(q) : q;
+}
+
 
 qint64 nowMs() { return QDateTime::currentMSecsSinceEpoch(); }
 
@@ -390,6 +407,8 @@ void Tile::refreshTitle()
         const bool connected = statusText == QString("%1 (%2)").arg(model, device->serial);
         text = connected ? QString("%1 (%2)").arg(nick, device->serial) : nick + " · " + statusText;
     }
+    if (Wifi::isWifiSerial(device->serial) && !text.startsWith("📶"))
+        text = "📶 " + text;
     title->setText(text);
     QString tip = text;
     if (!model.isEmpty())
@@ -572,13 +591,16 @@ MainWindow::MainWindow()
         while (!m_quit) {
             const QString server = QCoreApplication::applicationDirPath() + "/scrcpy-server";
             if (QFileInfo::exists(server)) {
-                const QStringList devs = Adb::listDevicesCached(2500);
-                QMetaObject::invokeMethod(this, [this, devs] {
+                QStringList hidden;
+                const QStringList devs = Wifi::dedup(Adb::listDevicesCached(2500), &hidden);
+                QMetaObject::invokeMethod(this, [this, devs, hidden] {
+                    bool need = false;
                     for (const QString &s : devs)
-                        if (!m_devices.contains(s)) {
-                            refresh();
-                            break;
-                        }
+                        need = need || !m_devices.contains(s);
+                    for (const QString &s : hidden)
+                        need = need || m_devices.contains(s);   // ô USB còn đó dù máy đã chạy WiFi
+                    if (need)
+                        refresh();
                 }, Qt::QueuedConnection);
             }
             for (int i = 0; i < 30 && !m_quit; ++i)
@@ -598,6 +620,12 @@ MainWindow::MainWindow()
         } catch (...) {
         }
     });
+    m_wifiThread = std::thread([this] {
+        try {
+            wifiLoop();
+        } catch (...) {
+        }
+    });
 }
 
 MainWindow::~MainWindow()
@@ -607,6 +635,8 @@ MainWindow::~MainWindow()
         m_hotplugThread.join();
     if (m_netThread.joinable())
         m_netThread.join();
+    if (m_wifiThread.joinable())
+        m_wifiThread.join();
 }
 
 void MainWindow::buildUi()
@@ -666,6 +696,29 @@ void MainWindow::buildUi()
         ->setToolTip("Mở cùng 1 app trên mọi máy đang đồng bộ (không phụ thuộc icon nằm đâu) → các máy cùng 1 màn hình");
     tb->addAction("🌐 Mạng USB", this, &MainWindow::openNetWindow)
         ->setToolTip("Cấp mạng cho điện thoại qua cáp USB, mỗi máy 1 proxy (thay NetLink)");
+    auto *wifiBtn = new QToolButton;
+    wifiBtn->setText("📶 WiFi");
+    wifiBtn->setToolTip("Xem / điều khiển máy qua WiFi, không cần cáp");
+    wifiBtn->setPopupMode(QToolButton::InstantPopup);
+    auto *wmenu = new QMenu(wifiBtn);
+    wmenu->addAction("📶 Chuyển sang WiFi (máy đang tick, đang cắm USB)", this, &MainWindow::wifiEnable);
+    wmenu->addAction("➕ Thêm máy WiFi theo IP...", this, &MainWindow::wifiAddByIp);
+    wmenu->addSeparator();
+    wmenu->addAction("🔌 Tắt WiFi, về lại cắm cáp (máy đang tick)", this, &MainWindow::wifiDisable);
+    wmenu->addSeparator();
+    wmenu->addAction("ℹ Hướng dẫn", this, [this] {
+        QMessageBox::information(this, "Xem máy qua WiFi",
+            "1. Cắm USB như bình thường, tick các máy cần chạy WiFi.\n"
+            "2. Bấm 📶 WiFi → Chuyển sang WiFi. Xong thì rút cáp được.\n\n"
+            "• PC và điện thoại phải chung 1 router. PC nên cắm dây LAN vào router.\n"
+            "• Máy khởi động lại → chế độ WiFi tắt: cắm USB lại, PhoneWall tự bật lại WiFi.\n"
+            "• Rớt WiFi → PhoneWall tự nối lại.\n"
+            "• Nên đặt IP cố định cho từng máy trên router (DHCP reservation).\n"
+            "• Máy WiFi tự giới hạn tối đa 720p / 20 hình/giây cho đỡ giật. 10–15 máy WiFi là hợp lý.\n"
+            "• Ô có 📶 là máy đang chạy WiFi. Tên máy và nhóm giữ nguyên như khi cắm USB.");
+    });
+    wifiBtn->setMenu(wmenu);
+    tb->addWidget(wifiBtn);
     auto *diagBtn = new QToolButton;
     diagBtn->setText("🩺 Kiểm tra");
     diagBtn->setPopupMode(QToolButton::InstantPopup);
@@ -713,8 +766,8 @@ void MainWindow::buildUi()
         for (const Preset &p : kPresets)
             if (name == p.name) {
                 for (Device *d : m_devices)
-                    if (d->quality() != p.q)
-                        d->restart(p.q);
+                    if (d->quality() != forSerial(d->serial, p.q))
+                        d->restart(forSerial(d->serial, p.q));
                 log("Đổi độ nét: " + name);
                 return;
             }
@@ -824,6 +877,14 @@ QString MainWindow::label(Device *d) const
     return n.isEmpty() ? d->serial : n;
 }
 
+QString MainWindow::gkey(const QString &serial) const
+{
+    if (!Wifi::isWifiSerial(serial))
+        return serial;
+    const QString usb = Wifi::usbOf(serial);
+    return usb.isEmpty() ? serial : usb;
+}
+
 Quality MainWindow::startQuality(int nTotal) const
 {
     for (const Preset &p : kPresets)
@@ -855,8 +916,26 @@ void MainWindow::refresh()
     }).detach();
 }
 
-void MainWindow::applyScan(const QStringList &serials)
+void MainWindow::applyScan(const QStringList &rawSerials)
 {
+    // 1 máy vừa cắm USB vừa chạy WiFi → chỉ giữ ô WiFi
+    QStringList hiddenUsb;
+    const QStringList serials = Wifi::dedup(rawSerials, &hiddenUsb);
+    if (m_batchRunning == 0) {                          // đang chạy việc hàng loạt → để lần quét sau mới bỏ ô
+        QStringList gone = hiddenUsb;
+        QStringList savedAddrs;
+        for (const auto &e : Wifi::saved())
+            savedAddrs << e.addr;
+        for (auto it = m_devices.begin(); it != m_devices.end(); ++it)
+            if (Wifi::isWifiSerial(it.key()) && !rawSerials.contains(it.key()) && !savedAddrs.contains(it.key()))
+                gone << it.key();                       // máy WiFi đã tắt WiFi / bỏ khỏi danh sách
+        for (const QString &s : gone)
+            if (m_devices.contains(s)) {
+                log(QString("%1: bỏ ô %2 (%3)").arg(label(m_devices[s]), s,
+                                                     Wifi::isWifiSerial(s) ? "đã tắt WiFi" : "máy đang chạy qua WiFi"));
+                removeDevice(s);
+            }
+    }
     QSet<QString> all(serials.begin(), serials.end());
     for (auto it = m_devices.begin(); it != m_devices.end(); ++it)
         all.insert(it.key());
@@ -870,7 +949,9 @@ void MainWindow::applyScan(const QStringList &serials)
             }
             continue;
         }
-        auto *d = new Device(s, m_nextPort++, startQuality(all.size()), this);
+        if (m_removing.contains(s))
+            continue;                                   // ô cũ đang đóng → lần quét sau
+        auto *d = new Device(s, m_nextPort++, forSerial(s, startQuality(all.size())), this);
         connect(d, &Device::clipboard, this, [this, d](const QString &text) {
             QApplication::clipboard()->setText(text);
             log(QString("Copy từ %1: %2").arg(label(d), text.left(40)));
@@ -888,7 +969,7 @@ void MainWindow::applyScan(const QStringList &serials)
             bool in = false;
             for (const auto &grp : m_groups)
                 if (grp.first == cg)
-                    in = grp.second.contains(s);
+                    in = grp.second.contains(gkey(s));
             t->check->setChecked(in);
         }
         d->start();
@@ -983,7 +1064,7 @@ void MainWindow::relayout()
     for (int i = 0; i < keys.size(); ++i) {
         Tile *t = m_tiles[keys[i]];
         t->setIndex(i + 1);
-        if (m_onlyGroup->isChecked() && !g.isEmpty() && !members.contains(keys[i])) {
+        if (m_onlyGroup->isChecked() && !g.isEmpty() && !members.contains(gkey(keys[i]))) {
             t->hide();
             continue;
         }
@@ -1042,6 +1123,7 @@ void MainWindow::updateDisplaySizes()
         const int longSide = std::max(w, h);
         Quality want = autoTier(longSide, n);
         const Quality cur = d->quality();
+        const bool wifi = Wifi::isWifiSerial(d->serial);
         if (longSide && cur != kIdle) {             // vùng đệm 15%: cỡ sát ngưỡng không đổi nét qua lại
             int curLim = -1, prevLim = 0;
             for (const Tier &t : kTiers) {
@@ -1054,6 +1136,8 @@ void MainWindow::updateDisplaySizes()
             if (curLim > 0 && prevLim * 0.85 < longSide && longSide <= curLim * 1.15)
                 want = autoTier(std::min(curLim, std::max(longSide, prevLim + 1)), n);
         }
+        if (wifi && want != kIdle)
+            want = wifiCap(want);
         if (want == cur) {
             m_autoSince.remove(d->serial);
             continue;
@@ -1221,8 +1305,9 @@ QString MainWindow::currentGroup() const
 
 QString MainWindow::groupOf(const QString &serial) const
 {
+    const QString k = gkey(serial);
     for (const auto &g : m_groups)
-        if (g.second.contains(serial))
+        if (g.second.contains(k))
             return g.first;
     return {};
 }
@@ -1268,7 +1353,7 @@ void MainWindow::groupSelected()
                 members = grp.second;
         int online = 0;
         for (auto it = m_tiles.begin(); it != m_tiles.end(); ++it) {
-            const bool in = members.contains(it.key());
+            const bool in = members.contains(gkey(it.key()));
             it.value()->check->setChecked(in);
             online += in;
         }
@@ -1276,11 +1361,17 @@ void MainWindow::groupSelected()
         log(QString("Điều khiển nhóm '%1': %2/%3 máy đang kết nối").arg(g).arg(online).arg(members.size()));
         QStringList sorted = members;
         sorted.sort();
-        for (const QString &s : sorted)
-            if (m_devices.contains(s)) {
-                setActive(m_devices[s]);
+        bool picked = false;
+        for (const QString &s : sorted) {
+            for (const QString &k : serials())
+                if (gkey(k) == s) {
+                    setActive(m_devices[k]);
+                    picked = true;
+                    break;
+                }
+            if (picked)
                 break;
-            }
+        }
     } else {
         checkAll(true);
         m_sync->setChecked(false);
@@ -1293,7 +1384,7 @@ QStringList MainWindow::checkedSerials() const
     QStringList out;
     for (auto it = m_tiles.begin(); it != m_tiles.end(); ++it)
         if (it.value()->check->isChecked())
-            out << it.key();
+            out << gkey(it.key());                  // máy WiFi lưu vào nhóm bằng serial USB
     out.sort();
     return out;
 }
@@ -1356,8 +1447,11 @@ void MainWindow::updateGroup()
     for (auto &grp : m_groups)
         if (grp.first == g) {
             QStringList keep = members;
+            QSet<QString> onlineKeys;
+            for (const QString &k : m_tiles.keys())
+                onlineKeys.insert(gkey(k));
             for (const QString &s : grp.second)
-                if (!m_tiles.contains(s) && !keep.contains(s))
+                if (!onlineKeys.contains(s) && !keep.contains(s))
                     keep << s;                      // giữ máy đang offline
             keep.sort();
             grp.second = keep;
@@ -1401,6 +1495,8 @@ void MainWindow::closeEvent(QCloseEvent *e)
         m_hotplugThread.join();
     if (m_netThread.joinable())
         m_netThread.join();
+    if (m_wifiThread.joinable())
+        m_wifiThread.join();
     if (m_netWindow)
         m_netWindow->close();
     std::vector<std::thread> stoppers;              // dừng các máy song song (đóng nhanh)
@@ -2040,4 +2136,176 @@ void MainWindow::launchAppDialog()
     if (devs.isEmpty())
         devs = {src};
     runBatch("Mở " + pkg, devs, [pkg, fr](Device *d) { return Tools::launchApp(d->serial, pkg, fr); }, 10);
+}
+
+// ---------------------------------------------------------------- WiFi (adb tcpip)
+void MainWindow::removeDevice(const QString &s)
+{
+    Device *d = m_devices.value(s);
+    if (!d || m_removing.contains(s))
+        return;
+    m_removing.insert(s);
+    if (m_active == d)
+        m_active = nullptr;
+    if (m_focus->device() == d)
+        m_focus->setDevice(nullptr, {});
+    for (const auto &w : m_bigs)
+        if (w && w->device == d)
+            w->close();
+    if (Tile *t = m_tiles.take(s)) {
+        m_grid->removeWidget(t);
+        t->hide();
+        t->deleteLater();
+    }
+    m_devices.remove(s);
+    m_autoSince.remove(s);
+    m_dropWarned.remove(s);
+    disconnect(d, nullptr, this, nullptr);
+    d->setParent(nullptr);
+    QPointer<MainWindow> self(this);
+    std::thread([d, self, s] {                          // dừng ở luồng phụ → giao diện không đứng
+        d->stop();
+        QMetaObject::invokeMethod(qApp, [d, self, s] {
+            d->deleteLater();                           // sau mọi tín hiệu còn xếp hàng của máy này
+            if (self)
+                self->m_removing.remove(s);
+        }, Qt::QueuedConnection);
+    }).detach();
+    relayout();
+    if (!m_active && !m_tiles.isEmpty()) {
+        const QStringList keys = serials();
+        setActive(m_devices.value(keys.first()));
+    }
+}
+
+void MainWindow::wifiEnable()
+{
+    QList<Device *> devs;
+    for (Device *d : tickedDevices())
+        if (!Wifi::isWifiSerial(d->serial))
+            devs << d;
+    if (devs.isEmpty()) {
+        log("📶 Không có máy cắm USB nào đang tick (máy có 📶 là đang chạy WiFi rồi)");
+        return;
+    }
+    QPointer<MainWindow> self(this);
+    runBatch("📶 Chuyển sang WiFi", devs, [self](Device *d) {
+        const QString serial = d->serial;
+        return Wifi::enable(serial, [self, serial](const QString &t) {
+            if (self)
+                self->logAsync("📶 " + (Names::get(serial).isEmpty() ? serial : Names::get(serial)) + ": " + t);
+        });
+    }, 4, [this](Device *, Outcome r) {
+        if (r.first)
+            QTimer::singleShot(800, this, &MainWindow::refresh);
+    });
+}
+
+void MainWindow::wifiAddByIp()
+{
+    bool ok = false;
+    const QString text = QInputDialog::getMultiLineText(this, "Thêm máy WiFi",
+        "IP của điện thoại (mỗi dòng 1 máy, vd 192.168.1.23).\n"
+        "Máy phải đã bật adb WiFi trước đó (cắm USB + 'Chuyển sang WiFi' 1 lần) và chưa khởi động lại.",
+        QString(), &ok);
+    if (!ok)
+        return;
+    QStringList addrs;
+    for (const QString &line : text.split(QRegularExpression("[\\s,;]+"), Qt::SkipEmptyParts))
+        addrs << line;
+    if (addrs.isEmpty())
+        return;
+    QPointer<MainWindow> self(this);
+    std::thread([self, addrs] {
+        for (const QString &a : addrs) {
+            const Outcome r = Wifi::connectAddr(a, [](const QString &) {});
+            if (self)
+                self->logAsync(QString("📶 %1: %2 %3").arg(a, r.first ? "✔" : "✘", r.second));
+        }
+        QMetaObject::invokeMethod(qApp, [self] { if (self) self->refresh(); }, Qt::QueuedConnection);
+    }).detach();
+}
+
+void MainWindow::wifiDisable()
+{
+    QList<Device *> devs;
+    for (Device *d : tickedDevices())
+        if (Wifi::isWifiSerial(d->serial) || !Wifi::addrOfUsb(d->serial).isEmpty())
+            devs << d;
+    if (devs.isEmpty()) {
+        log("📶 Không có máy WiFi nào đang tick");
+        return;
+    }
+    if (QMessageBox::question(this, "Tắt WiFi", QString("Tắt chế độ WiFi trên %1 máy?\n"
+            "Máy chưa cắm cáp sẽ mất kết nối tới khi cắm USB lại.").arg(devs.size())) != QMessageBox::Yes)
+        return;
+    runBatch("🔌 Về lại cắm cáp", devs, [](Device *d) { return Wifi::disable(d->serial); }, 4,
+             [this](Device *, Outcome) { QTimer::singleShot(1500, this, &MainWindow::refresh); });
+}
+
+void MainWindow::wifiLoop()
+{
+    // máy WiFi rớt → tự nối lại; máy vừa khởi động lại mà cắm USB → tự bật lại WiFi
+    auto sleepQuit = [this](int ms) {
+        for (int i = 0; i < ms / 100 && !m_quit; ++i)
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    };
+    QHash<QString, qint64> lastTry;
+    QHash<QString, QString> lastMsg;
+    auto inflight = std::make_shared<std::atomic<int>>(0);
+    QString lastSig;
+    sleepQuit(4000);
+    while (!m_quit) {
+        const QList<Wifi::Entry> list = Wifi::saved();
+        if (list.isEmpty()) {
+            sleepQuit(5000);
+            continue;
+        }
+        const QStringList online = Adb::listDevicesCached(3000);
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        QStringList on;
+        for (const Wifi::Entry &e : list) {
+            if (online.contains(e.addr)) {
+                on << e.addr;
+                lastMsg.remove(e.addr);
+                continue;
+            }
+            const bool usbHere = !e.usb.isEmpty() && online.contains(e.usb);
+            if (now - lastTry.value(e.addr) < (usbHere ? 45000 : 10000) || *inflight >= 8)
+                continue;
+            lastTry[e.addr] = now;
+            const QString who = Names::get(e.usb.isEmpty() ? e.addr : e.usb);
+            const QString name = who.isEmpty() ? e.addr : who;
+            QPointer<MainWindow> self(this);
+            ++*inflight;
+            if (usbHere) {                              // vừa khởi động lại, đang cắm cáp → bật lại WiFi
+                const QString usb = e.usb;
+                std::thread([self, usb, name, inflight] {
+                    const Outcome r = Wifi::enable(usb, [](const QString &) {});
+                    if (self)
+                        self->logAsync(QString("📶 %1: cắm USB → tự bật lại WiFi %2 %3").arg(name, r.first ? "✔" : "✘", r.second));
+                    --*inflight;
+                }).detach();
+            } else {
+                const QString addr = e.addr;
+                const bool first = !lastMsg.contains(addr);
+                lastMsg[addr] = "x";
+                std::thread([self, addr, name, inflight, first] {
+                    const bool ok = Wifi::reconnect(addr);
+                    if (self && (ok || first))
+                        self->logAsync(ok ? QString("📶 %1: đã nối lại WiFi").arg(name)
+                                          : QString("📶 %1: mất WiFi (%2) → đang thử nối lại. Máy khởi động lại thì cắm USB 1 lần").arg(name, addr));
+                    --*inflight;
+                }).detach();
+            }
+        }
+        on.sort();
+        const QString sig = on.join(',');
+        if (sig != lastSig) {                           // máy WiFi lên / xuống → quét lại để đổi ô
+            lastSig = sig;
+            QPointer<MainWindow> self(this);
+            QMetaObject::invokeMethod(qApp, [self] { if (self) self->refresh(); }, Qt::QueuedConnection);
+        }
+        sleepQuit(5000);
+    }
 }

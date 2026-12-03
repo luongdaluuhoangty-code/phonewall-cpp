@@ -761,10 +761,7 @@ void MainWindow::buildUi()
         }, 8);
     });
     pmenu->addAction("📱 Khoá màn hình DỌC (máy đang tick)", this, [this] {
-        runBatch("📱 Khoá dọc", tickedDevices(), [](Device *d) {
-            Adb::shell(d->serial, "settings put system accelerometer_rotation 0; settings put system user_rotation 0", 10000);
-            return Outcome{true, "đã khoá dọc"};
-        }, 10);
+        runBatch("📱 Khoá dọc", tickedDevices(), [](Device *d) { return Tools::lockPortrait(d->serial); }, 10);
     });
     pwrBtn->setMenu(pmenu);
     tb->addWidget(pwrBtn);

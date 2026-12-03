@@ -52,6 +52,7 @@ Outcome launchApp(const QString &serial, const QString &pkg, bool fresh);
 // đóng hết app (force-stop app tự cài + app đang có trong Gần đây), trừ màn hình chính / bàn phím / app mạng
 extern const char *kDefaultKeepApps;
 Outcome closeAllApps(const QString &serial, const QString &keepApps);
+Outcome lockPortrait(const QString &serial);        // khoá dọc + kiểm tra lại, báo rõ nếu vẫn ngang (vì sao)
 
 // Shell: bọc chuỗi trong nháy đơn an toàn
 QString shQuote(const QString &s);

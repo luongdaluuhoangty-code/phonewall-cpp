@@ -416,6 +416,43 @@ Outcome closeAllApps(const QString &serial, const QString &keepApps)
     return {true, QString("đã đóng %1 app").arg(m.captured(1))};
 }
 
+Outcome lockPortrait(const QString &serial)
+{
+    auto probe = [&] {
+        return Adb::shell(serial,
+            "echo \"ROT=$(dumpsys input | grep -m1 -oE 'SurfaceOrientation: [0-9]' | grep -oE '[0-9]$')\"; wm size; "
+            "dumpsys window | grep -oE 'mLastOrientation=-?[0-9]+|mLastWindowForcedOrientation=-?[0-9]+|mUserRotation=[0-9]+' | head -4",
+            15000);
+    };
+    auto num = [](const QString &out, const QString &re) {
+        QRegularExpressionMatch m = QRegularExpression(re).match(out);
+        return m.hasMatch() ? m.captured(1) : QString();
+    };
+    // bật tự xoay rồi tắt lại: buộc Android tính lại hướng (chỉ đặt user_rotation đôi khi không ăn ngay)
+    Adb::shell(serial, "settings put system user_rotation 0; settings put system accelerometer_rotation 1; sleep 0.4; "
+                       "settings put system user_rotation 0; settings put system accelerometer_rotation 0", 10000);
+    sleepS(1.0);
+    QString out = probe();
+    QStringList notes;
+    // độ phân giải bị đặt "ngang" (rộng > cao) → máy coi màn hình gốc là ngang, khoá dọc vô tác dụng
+    const QString pw = num(out, "Physical size: (\\d+)x"), ph = num(out, "Physical size: \\d+x(\\d+)");
+    const QString ow = num(out, "Override size: (\\d+)x"), oh = num(out, "Override size: \\d+x(\\d+)");
+    if (!ow.isEmpty() && ph.toInt() > pw.toInt() && ow.toInt() > oh.toInt()) {
+        Adb::shell(serial, QString("wm size %1x%2").arg(oh, ow), 10000);
+        notes << QString("độ phân giải bị đặt ngang %1x%2 → đã đổi thành %3x%4").arg(ow, oh, oh, ow);
+        sleepS(1.0);
+        out = probe();
+    }
+    const QString rot = num(out, "ROT=(\\d)");
+    const QString appWants = num(out, "mLastOrientation=(-?\\d+)");
+    if (rot == "0" || rot.isEmpty())
+        return {true, notes.isEmpty() ? QString("đã khoá dọc") : "đã khoá dọc · " + notes.join(" · ")};
+    // app tự ép ngang: 0 = ngang, 6 = ngang theo cảm biến, 8 = ngang ngược, 11 = ngang theo người dùng
+    if (appWants == "0" || appWants == "6" || appWants == "8" || appWants == "11")
+        return {false, "app đang mở TỰ ÉP màn hình ngang (không khoá dọc được khi app này đang mở)"};
+    return {false, QString("vẫn ngang (hướng %1, app yêu cầu %2) → gửi dòng này cho Claude").arg(rot, appWants.isEmpty() ? "?" : appWants)};
+}
+
 Outcome wake(const QString &serial)
 {
     Adb::shell(serial, "input keyevent 224; sleep 0.5; wm dismiss-keyguard");

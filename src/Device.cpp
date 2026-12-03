@@ -251,6 +251,7 @@ sock_t Device::connectServer(bool first, QProcess *proc)
 
 void Device::launch()
 {
+    m_flushed = false;
     emit status(QStringLiteral("Đang kết nối..."));
     setPhase(QStringLiteral("đang chờ lượt mở phiên"));
     vidW = 0;
@@ -348,6 +349,10 @@ void Device::videoLoop()
             vidW = int(be32(hdr + 4));
             vidH = int(be32(hdr + 8));
             setPhase(QStringLiteral("đang chạy"));
+            if (!m_flushed) {
+                m_flushed = true;
+                std::thread([this] { flushPending(); }).detach();   // gửi bù thao tác lúc đang mở phiên
+            }
             continue;
         }
         if (size > 32 * 1024 * 1024)
@@ -471,6 +476,44 @@ void Device::send(std::string data, bool droppable)
     m_qcv.notify_one();
 }
 
+bool Device::queueInput(const PendingInput &p)
+{
+    if (!m_wanted)
+        return false;
+    std::lock_guard<std::mutex> l(m_pendMtx);
+    if (p.kind == 0 && p.action == ACTION_MOVE && !m_pending.empty() && m_pending.back().kind == 0 &&
+        m_pending.back().action == ACTION_MOVE) {
+        m_pending.back() = p;                           // chỉ giữ điểm kéo mới nhất
+        return true;
+    }
+    if (m_pending.size() >= 300)
+        return false;
+    m_pending.push_back(p);
+    return true;
+}
+
+void Device::flushPending()
+{
+    std::vector<PendingInput> items;
+    {
+        std::lock_guard<std::mutex> l(m_pendMtx);
+        items.swap(m_pending);
+    }
+    if (items.empty())
+        return;
+    const long long now = QDateTime::currentMSecsSinceEpoch();
+    if (now - items.back().t > 4000)
+        return;                                         // quá cũ (máy rớt lâu) → bỏ, tránh bấm nhầm
+    for (const PendingInput &p : items) {
+        if (p.kind == 0)
+            touch(p.action, p.nx, p.ny);
+        else
+            key(p.code, p.meta);
+        if (p.kind == 0 && p.action != ACTION_MOVE)
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    }
+}
+
 void Device::touch(int action, double nx, double ny)
 {
     int w = vidW, h = vidH;
@@ -483,7 +526,10 @@ void Device::touch(int action, double nx, double ny)
         std::lock_guard<std::mutex> l(m_mtx);
         ready = m_ctrl != SOCK_INVALID;
     }
+    lastInputMs = QDateTime::currentMSecsSinceEpoch();
     if (!w || !h || !ready) {
+        if (queueInput({0, action, 0, 0, nx, ny, lastInputMs}))
+            return;                                     // gửi bù khi phiên mở xong
         if (action == ACTION_DOWN)
             emit inputDropped(m_wanted ? QStringLiteral("chưa kết nối xong (%1)").arg(phase()) : QStringLiteral("đã ngắt kết nối"));
         return;
@@ -506,10 +552,12 @@ void Device::touch(int action, double nx, double ny)
 
 void Device::key(int keycode, int meta)
 {
+    lastInputMs = QDateTime::currentMSecsSinceEpoch();
     {
         std::lock_guard<std::mutex> l(m_mtx);
         if (m_ctrl == SOCK_INVALID) {
-            emit inputDropped(QStringLiteral("chưa kết nối xong (%1)").arg(phase()));
+            if (!queueInput({1, 0, keycode, meta, 0, 0, lastInputMs}))
+                emit inputDropped(QStringLiteral("chưa kết nối xong (%1)").arg(phase()));
             return;
         }
     }

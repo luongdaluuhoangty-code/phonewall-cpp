@@ -62,9 +62,9 @@ const Preset kPresets[] = {
 // Bậc nét Tự động: (cạnh dài hiển thị tối đa, thông số)
 struct Tier { int limit; Quality q; };
 const Tier kTiers[] = {
-    {300, {320, 400000, 12}},
-    {500, {480, 800000, 15}},
-    {800, {720, 2000000, 24}},
+    {300, {320, 500000, 15}},
+    {500, {480, 900000, 20}},
+    {800, {720, 2000000, 25}},
     {1000000000, {1080, 5000000, 30}},
 };
 const Quality kIdle = {320, 250000, 3};      // máy khuất > 15 giây: gần như nghỉ
@@ -81,10 +81,10 @@ Quality autoTier(int longSide, int nDevices)
         }
     if (q.maxSize <= 480) {                       // càng nhiều máy, ô nhỏ càng ít hình/giây
         if (nDevices > 60) {
-            q.fps = std::min(q.fps, 8);
+            q.fps = std::min(q.fps, 10);
             q.bitrate = int(q.bitrate * 0.7);
         } else if (nDevices > 30) {
-            q.fps = std::min(q.fps, 10);
+            q.fps = std::min(q.fps, 12);
             q.bitrate = int(q.bitrate * 0.8);
         }
     }
@@ -1065,7 +1065,10 @@ void MainWindow::updateDisplaySizes()
             m_autoSince[d->serial] = {want, now};
             continue;
         }
-        const qint64 wait = up ? 600 : (want == kIdle ? 15000 : 8000);   // nâng nhanh, hạ chậm
+        const qint64 wait = up ? 1500 : (want == kIdle ? 15000 : 8000);   // nâng nhanh, hạ chậm
+        // đang được chạm / đồng bộ thao tác → KHÔNG mở lại phiên (mất điều khiển 1-2 giây); đợi tay rảnh
+        if (now - d->lastInputMs < 5000)
+            continue;
         if (now - it->second >= wait) {
             m_autoSince.remove(d->serial);
             d->restart(want);

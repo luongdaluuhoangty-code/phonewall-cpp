@@ -12,6 +12,7 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <vector>
 
 struct Quality {
     int maxSize = 480;      // cạnh dài tối đa (0 = gốc)
@@ -64,6 +65,7 @@ public:
     std::atomic<bool> gpu{false};
     std::atomic<int> vidW{0}, vidH{0};           // kích thước server báo (bắt buộc dùng khi gửi chạm)
     std::atomic<int> frameW{0}, frameH{0};
+    std::atomic<long long> lastInputMs{0};       // lần cuối được chạm/bấm (để không đổi nét giữa lúc đang thao tác)
 
 signals:
     void frame(const QImage &img);
@@ -93,6 +95,13 @@ private:
     std::atomic<bool> m_wanted{false};
     std::atomic<bool> m_restarting{false};
     std::atomic<bool> m_kick{false};
+    // thao tác đến lúc đang mở lại phiên (đổi nét / nối lại): giữ lại, gửi bù khi xong
+    struct PendingInput { int kind, action, code, meta; double nx, ny; long long t; };
+    std::vector<PendingInput> m_pending;
+    std::mutex m_pendMtx;
+    std::atomic<bool> m_flushed{false};
+    bool queueInput(const PendingInput &p);
+    void flushPending();
     std::atomic<bool> m_quit{false};
     sock_t m_video = SOCK_INVALID;
     sock_t m_ctrl = SOCK_INVALID;

@@ -69,6 +69,15 @@ std::runtime_error err(const QString &m) { return std::runtime_error(m.toStdStri
 
 void Device::setGpuAllowed(bool on) { g_gpuAllowed = on; }
 
+std::atomic<Device *> Device::s_hot{nullptr};
+std::atomic<long long> Device::s_hotUntil{0};
+
+void Device::markHot(Device *d, int ms)
+{
+    s_hot = d;
+    s_hotUntil = QDateTime::currentMSecsSinceEpoch() + ms;
+}
+
 Device::Device(const QString &serial_, int localPort, const Quality &q, QObject *parent)
     : QObject(parent), serial(serial_), m_localPort(localPort), m_quality(q)
 {
@@ -392,6 +401,8 @@ void Device::videoLoop()
             const qint64 t = nowMs();
             if (frameBusy && t - lastEmit < 500)
                 return;                                 // giao diện chưa vẽ kịp → bỏ khung (không dồn trễ)
+            if (!aux && s_hot.load() != this && t < s_hotUntil.load() && t - lastEmit < 600)
+                return;                                 // đang điều khiển máy khác → ô này vẽ thưa, nhường giao diện
             QImage img = dec.toImage(f, dw, dh);
             if (img.isNull())
                 return;

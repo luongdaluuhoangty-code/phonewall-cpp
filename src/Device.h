@@ -62,6 +62,10 @@ public:
     std::atomic<bool> screenOff{false};
     // luồng PHỤ chỉ để xem nét ở khung lớn (không đụng màn hình / clipboard của máy, không dùng để điều khiển)
     bool aux = false;
+    // Đang điều khiển 1 máy → các ô khác vẽ thưa lại (1-2 hình/giây) để PC dồn sức cho máy đang bấm
+    static std::atomic<Device *> s_hot;
+    static std::atomic<long long> s_hotUntil;
+    static void markHot(Device *d, int ms);
 
     // giao diện báo cỡ cần vẽ (0 = đang ẩn → không chuyển đổi hình)
     std::atomic<int> dispW{320}, dispH{640};

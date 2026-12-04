@@ -86,12 +86,15 @@ Quality autoTier(int longSide, int nDevices)
             q = t.q;
             break;
         }
-    if (q.maxSize <= 480) {                       // càng nhiều máy, ô nhỏ càng ít hình/giây
-        if (nDevices > 60) {
-            q.fps = std::min(q.fps, 10);
-            q.bitrate = int(q.bitrate * 0.7);
+    if (q.maxSize <= 480) {                       // càng nhiều máy, ô nhỏ càng ít hình/giây (ô chỉ để nhìn tổng quan;
+        if (nDevices > 60) {                      // máy đang điều khiển có luồng nét riêng 25-30 hình/giây)
+            q.fps = std::min(q.fps, 4);
+            q.bitrate = int(q.bitrate * 0.5);
         } else if (nDevices > 30) {
-            q.fps = std::min(q.fps, 12);
+            q.fps = std::min(q.fps, 6);
+            q.bitrate = int(q.bitrate * 0.6);
+        } else if (nDevices > 15) {
+            q.fps = std::min(q.fps, 10);
             q.bitrate = int(q.bitrate * 0.8);
         }
     }
@@ -106,6 +109,14 @@ static Quality wifiCap(Quality q)
     q.bitrate = std::min(q.bitrate, 1500000);
     q.fps = std::min(q.fps, 20);
     return q;
+}
+
+// khung lớn: tối đa 720p nhưng 30 hình/giây → mượt, ít trễ (1080p làm điện thoại mã hoá chậm, trễ hơn)
+static Quality focusQuality(int longSide)
+{
+    if (longSide <= 500)
+        return autoTier(longSide, 1);
+    return Quality{720, 3000000, 30};
 }
 
 static Quality forSerial(const QString &serial, const Quality &q)
@@ -1230,7 +1241,7 @@ void MainWindow::updateDisplaySizes()
             const double dpr = fv->devicePixelRatioF();
             m_focusAux->dispW = int(fv->width() * dpr);
             m_focusAux->dispH = int(fv->height() * dpr);
-            Quality want = forSerial(fd->serial, autoTier(std::max(fv->width(), fv->height()), 1));
+            Quality want = forSerial(fd->serial, focusQuality(std::max(fv->width(), fv->height())));
             if (want != m_focusAux->quality() && now - m_focusAuxSince > 3000) {   // khung lớn đổi cỡ hẳn
                 m_focusAuxSince = now;
                 m_focusAux->restart(want);
@@ -1381,6 +1392,8 @@ void MainWindow::logTouch(Device *src, int action, double nx, double ny)
 void MainWindow::dispatchTouch(Device *src, int action, double nx, double ny)
 {
     logTouch(src, action, nx, ny);
+    if (!m_sync->isChecked())
+        Device::markHot(src, 2000);                     // đang bấm 1 máy → các ô khác vẽ thưa 2 giây
     const QList<Device *> ts = targets(src);
     if (!m_smart || !m_smart->isChecked() || ts.size() < 2) {
         for (Device *d : ts)
@@ -3053,7 +3066,7 @@ void MainWindow::setFocusAux(Device *d)
         return;
     ScreenView *fv = m_focus->view();
     const int longSide = std::max(fv->width(), fv->height());
-    const Quality q = forSerial(d->serial, longSide > 50 ? autoTier(longSide, 1) : kTiers[2].q);
+    const Quality q = forSerial(d->serial, focusQuality(longSide > 50 ? longSide : 800));
     auto *aux = new Device(d->serial, m_nextPort++, q, nullptr);
     aux->aux = true;
     aux->dispW = int(fv->width() * fv->devicePixelRatioF());

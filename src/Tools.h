@@ -22,6 +22,7 @@ extern const QStringList kApkExts;             // .apk .xapk .apks .apkm
 bool isApk(const QString &path);
 
 Outcome installPackage(const QString &serial, const QString &path);
+Outcome installSplit(const QString &serial, const QStringList &apks);   // các mảnh APK của 1 app → cài chung
 Outcome pushPath(const QString &serial, const QString &local, QString remoteDir);
 Outcome uninstall(const QString &serial, const QString &pkg);
 QStringList userPackages(const QString &serial);

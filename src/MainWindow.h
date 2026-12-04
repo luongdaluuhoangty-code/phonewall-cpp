@@ -140,6 +140,9 @@ public:
     void setActive(Device *d);
     void openBig(Device *d);
     void renameDevice(Device *d);
+    void wifiEnableOn(const QList<Device *> &devs);
+    void wifiDisableOn(const QList<Device *> &devs);
+    void phoneWifi(const QList<Device *> &devs, bool on);
     QString label(Device *d) const;
     void log(const QString &msg);
     Device *active() const { return m_active; }
@@ -147,8 +150,9 @@ public:
     // dùng chung cho các hộp thoại / công cụ
     using Job = std::function<Outcome(Device *)>;
     using DoneFn = std::function<void(Device *, Outcome)>;
+    using FinishFn = std::function<void(int ok, int total, const QString &summary)>;   // chạy xong tất cả
     void runBatch(const QString &title, const QList<Device *> &devs, Job job, int parallel = 4, DoneFn onDone = {},
-                  double delaySec = 0);
+                  double delaySec = 0, FinishFn onFinish = {});
     void logAsync(const QString &msg);              // gọi được từ mọi luồng
     Device *device(const QString &serial) const { return m_devices.value(serial); }
     QStringList serials() const;

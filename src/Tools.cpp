@@ -185,7 +185,14 @@ Outcome installFiles(const QString &serial, QStringList files)
         if (!QRegularExpression("Unknown option|unrecognized|-g|-d").match(out).hasMatch())
             break;
     }
-    return {false, explainInstall(out)};
+    QString msg = explainInstall(out);
+    // khác chữ ký: ghi kèm tên gói để PhoneWall hỏi "gỡ bản cũ rồi cài lại" cho các máy này
+    if (out.contains("INSTALL_FAILED_UPDATE_INCOMPATIBLE") || out.contains("INSTALL_FAILED_VERSION_DOWNGRADE")) {
+        QRegularExpressionMatch m = QRegularExpression("Package ([A-Za-z0-9_.]+)").match(out);
+        if (m.hasMatch())
+            msg += " {pkg=" + m.captured(1) + "}";
+    }
+    return {false, msg};
 }
 
 QString humanSize(qint64 n)
@@ -213,6 +220,11 @@ QString shQuote(const QString &s)
     QString r = s;
     r.replace("'", "'\"'\"'");
     return "'" + r + "'";
+}
+
+Outcome installSplit(const QString &serial, const QStringList &apks)
+{
+    return installFiles(serial, filterAbiSplits(serial, apks));
 }
 
 Outcome installPackage(const QString &serial, const QString &path)

@@ -307,6 +307,11 @@ Tile::Tile(Device *d, MainWindow *w) : device(d), m_wall(w)
         QMenu m(this);
         m.addAction("✏️ Đặt tên máy...", this, [this] { m_wall->renameDevice(device); });
         m.addAction("🔍 Mở cửa sổ riêng", this, [this] { m_wall->openBig(device); });
+        m.addSeparator();
+        if (Wifi::isWifiSerial(device->serial))
+            m.addAction("🔌 Về lại cắm cáp (máy này)", this, [this] { m_wall->wifiDisableOn({device}); });
+        else
+            m.addAction("📶 Chuyển máy này sang WiFi", this, [this] { m_wall->wifiEnableOn({device}); });
         m.exec(title->mapToGlobal(pos));
     });
     head->addWidget(check);
@@ -740,10 +745,23 @@ void MainWindow::buildUi()
     wifiBtn->setToolTip("Xem / điều khiển máy qua WiFi, không cần cáp");
     wifiBtn->setPopupMode(QToolButton::InstantPopup);
     auto *wmenu = new QMenu(wifiBtn);
-    wmenu->addAction("📶 Chuyển sang WiFi (máy đang tick, đang cắm USB)", this, &MainWindow::wifiEnable);
+    wmenu->addAction("📶 Chuyển sang WiFi — TẤT CẢ máy đang tick", this, &MainWindow::wifiEnable);
+    wmenu->addAction("📶 Chuyển sang WiFi — chỉ máy đang chọn (máy hiện to)", this, [this] {
+        if (!m_active)
+            log("Hãy click chọn 1 máy trước");
+        else
+            wifiEnableOn({m_active});
+    });
     wmenu->addAction("➕ Thêm máy WiFi theo IP...", this, &MainWindow::wifiAddByIp);
     wmenu->addSeparator();
-    wmenu->addAction("🔌 Tắt WiFi, về lại cắm cáp (máy đang tick)", this, &MainWindow::wifiDisable);
+    wmenu->addAction("🔌 Về lại cắm cáp — TẤT CẢ máy đang tick", this, &MainWindow::wifiDisable);
+    wmenu->addAction("🔌 Về lại cắm cáp — chỉ máy đang chọn", this, [this] {
+        if (m_active)
+            wifiDisableOn({m_active});
+    });
+    wmenu->addSeparator();
+    wmenu->addAction("📡 Bật WiFi của điện thoại (máy đang tick)", this, [this] { phoneWifi(tickedDevices(), true); });
+    wmenu->addAction("📡 Tắt WiFi của điện thoại (máy đang tick)", this, [this] { phoneWifi(tickedDevices(), false); });
     wmenu->addSeparator();
     wmenu->addAction("ℹ Hướng dẫn", this, [this] {
         QMessageBox::information(this, "Xem máy qua WiFi",
@@ -1735,7 +1753,7 @@ void MainWindow::setNetAuto(bool on)
 }
 
 void MainWindow::runBatch(const QString &title, const QList<Device *> &devs, Job job, int parallel, DoneFn onDone,
-                          double delaySec)
+                          double delaySec, FinishFn onFinish)
 {
     if (devs.isEmpty())
         return;
@@ -1746,7 +1764,7 @@ void MainWindow::runBatch(const QString &title, const QList<Device *> &devs, Job
     log(QString("%1: bắt đầu trên %2 máy...").arg(title).arg(total));
     ++m_batchRunning;
     QPointer<MainWindow> self(this);
-    std::thread([self, this, title, devs, job, parallel, onDone, delaySec, total, names] {
+    std::thread([self, this, title, devs, job, parallel, onDone, delaySec, total, names, onFinish] {
         std::mutex mtx;
         int next = 0, done = 0, okN = 0;
         QStringList fails;
@@ -1799,11 +1817,13 @@ void MainWindow::runBatch(const QString &title, const QList<Device *> &devs, Job
         for (auto it = failBy.begin(); it != failBy.end(); ++it)
             summary += QString("\n   ✘ %1 (%2 máy): %3%4").arg(it.key()).arg(it.value().size())
                            .arg(it.value().mid(0, 12).join(", "), it.value().size() > 12 ? " ..." : "");
-        QMetaObject::invokeMethod(qApp, [self, summary] {
+        QMetaObject::invokeMethod(qApp, [self, summary, onFinish, okN, total] {
             if (!self)
                 return;
             self->log(summary);
             --self->m_batchRunning;
+            if (onFinish)
+                onFinish(okN, total, summary);
         }, Qt::QueuedConnection);
     }).detach();
 }
@@ -1905,16 +1925,73 @@ void MainWindow::installApksOn(const QList<Device *> &devs, const QStringList &f
     const int parallel = total > 300LL * 1048576 ? 2 : 4;
     if (parallel < 4)
         log(QString("File lớn %1 MB → cài lần lượt 2 máy một lúc, mỗi máy có thể mất vài phút").arg(total / 1048576));
-    runBatch("Cài " + names.join(", "), devs, [files](Device *d) -> Outcome {
+    // nhiều file .apk mà có file "split_..." / "config.xxx" → là CÁC MẢNH của 1 app: phải cài chung 1 lần
+    QStringList apks, others;
+    bool hasSplit = false;
+    for (const QString &f : files) {
+        const QString n = QFileInfo(f).fileName().toLower();
+        if (n.endsWith(".apk")) {
+            apks << f;
+            hasSplit = hasSplit || n.startsWith("split_") || n.startsWith("config.") || n.contains(".config.");
+        } else {
+            others << f;
+        }
+    }
+    const bool together = hasSplit && apks.size() > 1;
+    if (together)
+        log(QString("%1 file APK là các mảnh của 1 app → cài chung 1 lần").arg(apks.size()));
+    const QString title = "Cài " + names.join(", ");
+    auto job = [files, apks, others, together](Device *d) -> Outcome {
         bool ok = true;
         QStringList msgs;
-        for (const QString &f : files) {
+        if (together) {
+            Outcome r = Tools::installSplit(d->serial, apks);
+            ok = r.first;
+            msgs << r.second;
+        }
+        for (const QString &f : together ? others : files) {
             Outcome r = Tools::installPackage(d->serial, f);
             ok = ok && r.first;
             msgs << (files.size() > 1 ? QFileInfo(f).fileName() + ": " + r.second : r.second);
         }
         return {ok, msgs.join(" | ")};
-    }, parallel);
+    };
+    // máy có bản app cũ KHÁC CHỮ KÝ (vd bản CH Play vs bản APKPure) → gom lại, hỏi gỡ rồi cài lại
+    auto incompatible = std::make_shared<QList<QPair<QPointer<Device>, QString>>>();
+    auto onDone = [incompatible](Device *d, Outcome r) {
+        QRegularExpressionMatch m = QRegularExpression("\\{pkg=([A-Za-z0-9_.]+)\\}").match(r.second);
+        if (!r.first && m.hasMatch())
+            incompatible->append({QPointer<Device>(d), m.captured(1)});
+    };
+    runBatch(title, devs, job, parallel, onDone, 0, [this, title, job, parallel, incompatible](int okN, int totalN, const QString &summary) {
+        // cài xong: hiện hộp thông báo + nháy biểu tượng trên thanh taskbar
+        QApplication::alert(this);
+        if (!incompatible->isEmpty()) {
+            QList<Device *> again;
+            QHash<Device *, QString> pkgOf;
+            for (const auto &e : *incompatible)
+                if (e.first) {
+                    again << e.first;
+                    pkgOf[e.first] = e.second;
+                }
+            if (!again.isEmpty() && QMessageBox::question(this, "App cũ khác chữ ký",
+                    QString("%1 máy đang có bản app cũ KHÁC NGUỒN (khác chữ ký: %2) nên không cài đè được.\n\n"
+                            "Gỡ bản cũ rồi cài lại trên các máy này?\n"
+                            "⚠ Gỡ app = mất dữ liệu / cài đặt của app đó trên máy (vd proxy đã điền).")
+                        .arg(again.size()).arg(pkgOf.value(again.first()))) == QMessageBox::Yes) {
+                runBatch(title + " (gỡ bản cũ rồi cài lại)", again, [job, pkgOf](Device *d) -> Outcome {
+                    Adb::run(d->serial, {"uninstall", pkgOf.value(d)}, 60000);
+                    return job(d);
+                }, parallel);
+                return;
+            }
+        }
+        auto *box = new QMessageBox(okN == totalN ? QMessageBox::Information : QMessageBox::Warning,
+                                    okN == totalN ? "Cài xong" : "Cài xong — có máy lỗi", summary, QMessageBox::Ok, this);
+        box->setAttribute(Qt::WA_DeleteOnClose);
+        box->setModal(false);
+        box->show();
+    });
 }
 
 QString MainWindow::askRemoteDir(const QStringList &paths)
@@ -2540,12 +2617,17 @@ void MainWindow::removeDevice(const QString &s)
 
 void MainWindow::wifiEnable()
 {
+    wifiEnableOn(tickedDevices());
+}
+
+void MainWindow::wifiEnableOn(const QList<Device *> &list)
+{
     QList<Device *> devs;
-    for (Device *d : tickedDevices())
-        if (!Wifi::isWifiSerial(d->serial))
+    for (Device *d : list)
+        if (d && !Wifi::isWifiSerial(d->serial))
             devs << d;
     if (devs.isEmpty()) {
-        log("📶 Không có máy cắm USB nào đang tick (máy có 📶 là đang chạy WiFi rồi)");
+        log("📶 Không có máy cắm USB nào để chuyển (máy có 📶 là đang chạy WiFi rồi)");
         return;
     }
     QPointer<MainWindow> self(this);
@@ -2588,12 +2670,17 @@ void MainWindow::wifiAddByIp()
 
 void MainWindow::wifiDisable()
 {
+    wifiDisableOn(tickedDevices());
+}
+
+void MainWindow::wifiDisableOn(const QList<Device *> &list)
+{
     QList<Device *> devs;
-    for (Device *d : tickedDevices())
-        if (Wifi::isWifiSerial(d->serial) || !Wifi::addrOfUsb(d->serial).isEmpty())
+    for (Device *d : list)
+        if (d && (Wifi::isWifiSerial(d->serial) || !Wifi::addrOfUsb(d->serial).isEmpty()))
             devs << d;
     if (devs.isEmpty()) {
-        log("📶 Không có máy WiFi nào đang tick");
+        log("📶 Không có máy nào đang chạy WiFi trong số máy đã chọn");
         return;
     }
     if (QMessageBox::question(this, "Tắt WiFi", QString("Tắt chế độ WiFi trên %1 máy?\n"
@@ -2730,4 +2817,23 @@ void MainWindow::writeOrderFile(const QStringList &keys)
         f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
         f.commit();
     }
+}
+
+void MainWindow::phoneWifi(const QList<Device *> &devs, bool on)
+{
+    if (devs.isEmpty())
+        return;
+    if (!on) {
+        int wifiN = 0;
+        for (Device *d : devs)
+            wifiN += Wifi::isWifiSerial(d->serial);
+        if (wifiN && QMessageBox::question(this, "Tắt WiFi điện thoại",
+                QString("%1 máy đang xem QUA WiFi — tắt WiFi là mất kết nối tới máy đó (phải cắm cáp lại).\nVẫn tắt?")
+                    .arg(wifiN)) != QMessageBox::Yes)
+            return;
+    }
+    runBatch(on ? "📡 Bật WiFi điện thoại" : "📡 Tắt WiFi điện thoại", devs, [on](Device *d) {
+        Adb::shell(d->serial, on ? "svc wifi enable" : "svc wifi disable", 10000);
+        return Outcome{true, on ? "đã bật WiFi" : "đã tắt WiFi"};
+    }, 10);
 }

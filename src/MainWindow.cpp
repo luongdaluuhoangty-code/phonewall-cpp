@@ -819,6 +819,7 @@ void MainWindow::buildUi()
     dmenu->addAction("🔄 Kết nối lại máy lỗi (máy đang tick)", this, &MainWindow::reconnectBad);
     dmenu->addAction("📐 Đồng bộ độ phân giải (click không lệch)...", this, &MainWindow::syncDisplayDialog);
     dmenu->addAction("🔎 So sánh màn hình các máy (tìm vì sao click lệch)...", this, &MainWindow::compareScreens);
+    dmenu->addAction("📧 Xuất tài khoản Gmail các máy đang tick...", this, &MainWindow::exportAccounts);
     dmenu->addSeparator();
     dmenu->addAction("🔁 Khởi động lại máy đang tick...", this, [this] { rebootDevices(tickedDevices()); });
     diagBtn->setMenu(dmenu);
@@ -2841,4 +2842,129 @@ void MainWindow::phoneWifi(const QList<Device *> &devs, bool on)
     }
     runBatch(on ? "📡 Bật WiFi điện thoại" : "📡 Tắt WiFi điện thoại", devs,
              [on](Device *d) { return Tools::setPhoneWifi(d->serial, on); }, 6);
+}
+
+// ---------------------------------------------------------------- xuất tài khoản (Gmail ...) từng máy
+void MainWindow::exportAccounts()
+{
+    const QList<Device *> devs = tickedDevices();
+    if (devs.isEmpty())
+        return;
+    struct Row { QString model, google, other; };
+    auto rows = std::make_shared<QHash<QString, Row>>();
+    auto mtx = std::make_shared<std::mutex>();
+    QStringList order = m_tiles.keys();
+    order.sort();                                         // đúng số #n trên ô máy
+    runBatch("📧 Đọc tài khoản", devs, [rows, mtx](Device *d) -> Outcome {
+        const QString out = Adb::shell(d->serial,
+            "echo \"MODEL=$(getprop ro.product.model)\"; dumpsys account | grep -oE 'Account \\{name=[^,]+, type=[^}]+\\}'",
+            20000);
+        Row r;
+        QStringList google, other;
+        static const QRegularExpression acc("Account \\{name=([^,]+), type=([^}]+)\\}");
+        auto it = acc.globalMatch(out);
+        QSet<QString> seen;                               // dumpsys liệt kê 1 tài khoản nhiều lần (theo từng user / mục)
+        while (it.hasNext()) {
+            const auto m = it.next();
+            const QString name = m.captured(1).trimmed(), type = m.captured(2).trimmed();
+            if (seen.contains(type + "|" + name))
+                continue;
+            seen.insert(type + "|" + name);
+            if (type == "com.google")
+                google << name;
+            else
+                other << QString("%1: %2").arg(type.section('.', -1), name);   // vd katana: 1000..., osp: ...
+        }
+        const QRegularExpressionMatch mm = QRegularExpression("MODEL=([^\\r\\n]*)").match(out);
+        r.model = mm.hasMatch() ? mm.captured(1).trimmed() : QString();
+        r.google = google.join("; ");
+        r.other = other.join("; ");
+        {
+            std::lock_guard<std::mutex> l(*mtx);
+            (*rows)[d->serial] = r;
+        }
+        return {true, google.isEmpty() ? QString("không có Gmail") : QString("%1 Gmail").arg(google.size())};
+    }, 8, {}, 0, [this, rows, order, devs](int, int, const QString &) {
+        QList<QStringList> table;
+        for (Device *d : devs) {
+            if (!m_devices.values().contains(d))
+                continue;
+            const Row r = rows->value(d->serial);
+            table << QStringList{QString::number(order.indexOf(d->serial) + 1), Names::get(d->serial), d->serial,
+                                 r.model, r.google, r.other};
+        }
+        std::sort(table.begin(), table.end(), [](const QStringList &a, const QStringList &b) { return a[0].toInt() < b[0].toInt(); });
+        const QStringList head{"Số", "Tên máy", "Serial", "Dòng máy", "Gmail", "Tài khoản khác"};
+
+        auto *dlg = new QDialog(this);
+        dlg->setAttribute(Qt::WA_DeleteOnClose);
+        dlg->setWindowTitle(QString("📧 Tài khoản trên %1 máy").arg(table.size()));
+        dlg->resize(1000, 560);
+        auto *v = new QVBoxLayout(dlg);
+        auto *tw = new QTableWidget(table.size(), head.size());
+        tw->setHorizontalHeaderLabels(head);
+        for (int i = 0; i < table.size(); ++i)
+            for (int j = 0; j < head.size(); ++j) {
+                auto *it = new QTableWidgetItem(table[i][j]);
+                if (j == 4 && table[i][j].isEmpty())
+                    it->setBackground(QColor("#ffd6d6"));   // máy chưa đăng nhập Gmail
+                tw->setItem(i, j, it);
+            }
+        tw->resizeColumnsToContents();
+        tw->horizontalHeader()->setStretchLastSection(true);
+        tw->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        v->addWidget(tw);
+        auto toText = [table, head](QChar sep) {
+            auto cell = [sep](QString c) {
+                if (sep == ',' && (c.contains(',') || c.contains('"') || c.contains(';'))) {
+                    c.replace("\"", "\"\"");
+                    c = "\"" + c + "\"";
+                }
+                return c;
+            };
+            QStringList lines;
+            QStringList h;
+            for (const QString &c : head)
+                h << cell(c);
+            lines << h.join(sep);
+            for (const QStringList &r : table) {
+                QStringList l;
+                for (const QString &c : r)
+                    l << cell(c);
+                lines << l.join(sep);
+            }
+            return lines.join("\r\n");
+        };
+        auto *bar = new QHBoxLayout;
+        auto *save = new QPushButton("💾 Lưu file Excel (.csv)");
+        auto *copy = new QPushButton("📋 Copy bảng (dán vào Excel / Google Sheets)");
+        auto *close = new QPushButton("Đóng");
+        bar->addWidget(save);
+        bar->addWidget(copy);
+        bar->addStretch(1);
+        bar->addWidget(close);
+        v->addLayout(bar);
+        connect(close, &QPushButton::clicked, dlg, &QDialog::close);
+        connect(copy, &QPushButton::clicked, dlg, [this, toText] {
+            QApplication::clipboard()->setText(toText('\t'));
+            log("📧 Đã copy bảng tài khoản — dán (Ctrl+V) vào Excel / Google Sheets");
+        });
+        connect(save, &QPushButton::clicked, dlg, [this, dlg, toText] {
+            const QString path = QFileDialog::getSaveFileName(dlg, "Lưu danh sách tài khoản",
+                QDir::homePath() + "/Desktop/tai_khoan_" + QDateTime::currentDateTime().toString("yyyyMMdd_HHmm") + ".csv",
+                "CSV (Excel) (*.csv)");
+            if (path.isEmpty())
+                return;
+            QFile f(path);
+            if (!f.open(QIODevice::WriteOnly)) {
+                QMessageBox::warning(dlg, "Lỗi", "Không ghi được file: " + path);
+                return;
+            }
+            f.write("\xEF\xBB\xBF");                       // BOM: Excel đọc đúng tiếng Việt
+            f.write(toText(',').toUtf8());
+            f.close();
+            log("📧 Đã lưu " + path);
+        });
+        dlg->show();
+    });
 }

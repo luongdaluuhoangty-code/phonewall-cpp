@@ -241,6 +241,7 @@ private:
     QAction *m_autoScreenOff = nullptr;
     void setScreensOff(const QList<Device *> &devs, bool off);
     void closeAllDialog();
+    void exportAccounts();
     void writeOrderFile(const QStringList &keys);
     QByteArray m_lastOrder;
     void installApksOn(const QList<Device *> &devs, const QStringList &files);

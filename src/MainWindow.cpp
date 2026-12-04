@@ -1088,6 +1088,14 @@ void MainWindow::checkAll(bool v)
 
 void MainWindow::setActive(Device *d)
 {
+    if (m_active && m_active != d)
+        m_lastFocused[m_active->serial] = nowMs();     // máy vừa rời khung lớn: giữ nét thêm 1 lúc (quay lại không mờ)
+    if (d && d != m_active) {
+        m_urgent = d->serial;                           // máy mới lên khung lớn: nâng nét NGAY
+        m_urgentAt = nowMs();
+        QTimer::singleShot(80, this, &MainWindow::updateDisplaySizes);
+        QTimer::singleShot(400, this, &MainWindow::updateDisplaySizes);   // khung lớn đã đổi cỡ xong
+    }
     m_active = d;
     for (Tile *t : m_tiles)
         t->setActive(t->device == d);
@@ -1240,6 +1248,19 @@ void MainWindow::updateDisplaySizes()
         }
         const int wMax = want.maxSize ? want.maxSize : 1 << 30, cMax = cur.maxSize ? cur.maxSize : 1 << 30;
         const bool up = std::make_pair(wMax, want.fps) > std::make_pair(cMax, cur.fps);
+        // máy vừa lên khung lớn → nâng nét ngay, không chờ, kể cả đang chạm (mờ còn khó chịu hơn 1 giây nối lại)
+        if (up && m_urgent == d->serial && now - m_urgentAt < 4000 && m_focus->device() == d) {
+            m_urgent.clear();
+            m_autoSince.remove(d->serial);
+            d->restart(want);
+            log(QString("%1: lên khung lớn → nâng nét ngay %2 → %3 (%4 hình/s)").arg(label(d))
+                    .arg(cur.maxSize ? QString("%1p").arg(cur.maxSize) : QString("gốc"))
+                    .arg(want.maxSize ? QString("%1p").arg(want.maxSize) : QString("gốc")).arg(want.fps));
+            continue;
+        }
+        // máy vừa rời khung lớn < 60 giây → chưa hạ nét (đổi qua lại giữa vài máy không bị mờ)
+        if (!up && nowMs() - m_lastFocused.value(d->serial, 0) < 60000)
+            continue;
         auto it = m_autoSince.find(d->serial);
         if (it == m_autoSince.end() || it->first != want) {
             m_autoSince[d->serial] = {want, now};

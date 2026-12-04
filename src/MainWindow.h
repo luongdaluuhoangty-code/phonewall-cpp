@@ -239,6 +239,9 @@ private:
     int m_gestSeq = 0;
     QCheckBox *m_smart = nullptr;
     QAction *m_autoScreenOff = nullptr;
+    QString m_urgent;                          // máy vừa chọn lên khung lớn → nâng nét ngay
+    qint64 m_urgentAt = 0;
+    QHash<QString, qint64> m_lastFocused;      // lúc máy rời khung lớn
     void setScreensOff(const QList<Device *> &devs, bool off);
     void closeAllDialog();
     void exportAccounts();

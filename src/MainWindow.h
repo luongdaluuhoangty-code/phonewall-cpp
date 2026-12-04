@@ -40,10 +40,12 @@ public:
     void setFixedWidthMode(int w);              // ô nhỏ: rộng cố định, cao theo tỉ lệ máy
     QImage image() const { return m_img; }
     void setImage(const QImage &img) { m_img = img; update(); }
+    void setAuxSource(Device *aux);              // khung lớn: hình nét lấy từ luồng phụ, chạm vẫn gửi máy chính
 signals:
     void resized();
 public slots:
     void onFrame(const QImage &img);
+    void onAuxFrame(const QImage &img);
 protected:
     void paintEvent(QPaintEvent *) override;
     void mousePressEvent(QMouseEvent *e) override;
@@ -57,6 +59,8 @@ private:
     double aspect() const;
     Device *m_dev;
     MainWindow *m_wall;
+    QPointer<Device> m_aux;
+    bool m_auxLive = false;
     QImage m_img;
     int m_fixedW = 0;
     double m_ratio = 0;
@@ -239,9 +243,10 @@ private:
     int m_gestSeq = 0;
     QCheckBox *m_smart = nullptr;
     QAction *m_autoScreenOff = nullptr;
-    QString m_urgent;                          // máy vừa chọn lên khung lớn → nâng nét ngay
-    qint64 m_urgentAt = 0;
-    QHash<QString, qint64> m_lastFocused;      // lúc máy rời khung lớn
+    Device *m_focusAux = nullptr;              // luồng phụ nét cao cho máy ở khung lớn
+    qint64 m_focusAuxSince = 0;
+    void setFocusAux(Device *d);
+    void stopFocusAux();
     void setScreensOff(const QList<Device *> &devs, bool off);
     void closeAllDialog();
     void exportAccounts();

@@ -60,6 +60,8 @@ public:
     // tắt màn hình điện thoại nhưng vẫn xem / điều khiển trên PC (đỡ tốn pin, đỡ nóng)
     void setScreenOff(bool off);
     std::atomic<bool> screenOff{false};
+    // luồng PHỤ chỉ để xem nét ở khung lớn (không đụng màn hình / clipboard của máy, không dùng để điều khiển)
+    bool aux = false;
 
     // giao diện báo cỡ cần vẽ (0 = đang ẩn → không chuyển đổi hình)
     std::atomic<int> dispW{320}, dispH{640};

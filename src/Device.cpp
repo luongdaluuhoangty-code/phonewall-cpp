@@ -284,14 +284,19 @@ void Device::launch()
     QProcess proc;
     Adb::hideWindow(proc);
     QDir().mkpath(dir + "/logs");
-    proc.setStandardOutputFile(dir + QString("/logs/scrcpy_%1.log").arg(QString(serial).replace(':', '_')));   // IP:5555 → Windows cấm dấu :
+    proc.setStandardOutputFile(dir + QString("/logs/scrcpy_%1%2.log").arg(QString(serial).replace(':', '_'),
+                                                                        aux ? "_khunglon" : ""));   // IP:5555 → Windows cấm dấu :
     proc.setProcessChannelMode(QProcess::MergedChannels);
     QStringList args = Adb::base(serial);
     args << "shell" << QString("CLASSPATH=%1").arg(kDeviceServerPath) << "app_process" << "/"
          << "com.genymobile.scrcpy.Server" << kServerVersion << "scid=" + scidHex << "tunnel_forward=true"
          << "audio=false" << "control=true" << "video_codec=h264" << QString("max_size=%1").arg(q.maxSize)
          << QString("video_bit_rate=%1").arg(q.bitrate) << QString("max_fps=%1").arg(q.fps) << "stay_awake=true"
-         << "cleanup=true" << "log_level=info" << "clipboard_autosync=true";
+         << "cleanup=true" << "log_level=info";
+    if (aux)
+        args << "clipboard_autosync=false" << "power_on=false";   // không bật màn hình đang tắt (🌙), không đồng bộ clipboard
+    else
+        args << "clipboard_autosync=true";
     proc.start(Adb::exe(), args);
     if (!proc.waitForStarted(5000))
         throw err(QStringLiteral("không chạy được adb"));

@@ -196,10 +196,30 @@ void ScreenView::setFixedWidthMode(int w)
     applySize(true);
 }
 
+void ScreenView::setAuxSource(Device *aux)
+{
+    m_aux = aux;
+    m_auxLive = false;
+    if (aux)
+        connect(aux, &Device::frame, this, &ScreenView::onAuxFrame);
+}
+
+void ScreenView::onAuxFrame(const QImage &img)
+{
+    if (!m_aux)
+        return;
+    m_aux->frameBusy = false;
+    if (!isVisible())
+        return;
+    m_auxLive = true;                                   // đã có hình nét → bỏ hình 320p của luồng chính
+    m_img = img;
+    update();
+}
+
 void ScreenView::onFrame(const QImage &img)
 {
     m_dev->frameBusy = false;
-    if (!isVisible())
+    if (!isVisible() || (m_auxLive && m_aux))
         return;
     m_img = img;
     if (m_fixedW)
@@ -642,6 +662,13 @@ MainWindow::MainWindow()
 MainWindow::~MainWindow()
 {
     m_quit = true;
+    if (m_focusAux) {
+        Device *a = m_focusAux;
+        m_focusAux = nullptr;
+        disconnect(a, nullptr, nullptr, nullptr);
+        a->stop();
+        delete a;
+    }
     if (m_hotplugThread.joinable())
         m_hotplugThread.join();
     if (m_netThread.joinable())
@@ -1088,19 +1115,15 @@ void MainWindow::checkAll(bool v)
 
 void MainWindow::setActive(Device *d)
 {
-    if (m_active && m_active != d)
-        m_lastFocused[m_active->serial] = nowMs();     // máy vừa rời khung lớn: giữ nét thêm 1 lúc (quay lại không mờ)
-    if (d && d != m_active) {
-        m_urgent = d->serial;                           // máy mới lên khung lớn: nâng nét NGAY
-        m_urgentAt = nowMs();
-        QTimer::singleShot(80, this, &MainWindow::updateDisplaySizes);
-        QTimer::singleShot(400, this, &MainWindow::updateDisplaySizes);   // khung lớn đã đổi cỡ xong
-    }
+    const bool changed = d != m_active;
     m_active = d;
     for (Tile *t : m_tiles)
         t->setActive(t->device == d);
-    if (m_focusOn->isChecked() && d)
+    if (m_focusOn->isChecked() && d) {
         m_focus->setDevice(d, m_tiles.contains(d->serial) ? m_tiles[d->serial]->view->image() : QImage());
+        if (changed || !m_focusAux || m_focusAux->serial != d->serial)
+            setFocusAux(d);                             // luồng nét riêng cho khung lớn: máy chính KHÔNG phải mở lại
+    }
 }
 
 void MainWindow::openBig(Device *d)
@@ -1197,13 +1220,30 @@ void MainWindow::updateDisplaySizes()
 {
     bool autoMode = m_quality->currentText() == kAuto;
     const qint64 now = nowMs();
+    // luồng phụ khung lớn: theo cỡ khung lớn; khung lớn ẩn / đổi máy → tắt
+    if (m_focusAux) {
+        Device *fd = m_focus->device();
+        ScreenView *fv = m_focus->view();
+        if (!fd || fd->serial != m_focusAux->serial || !fv || !m_focus->isVisible()) {
+            stopFocusAux();
+        } else {
+            const double dpr = fv->devicePixelRatioF();
+            m_focusAux->dispW = int(fv->width() * dpr);
+            m_focusAux->dispH = int(fv->height() * dpr);
+            Quality want = forSerial(fd->serial, autoTier(std::max(fv->width(), fv->height()), 1));
+            if (want != m_focusAux->quality() && now - m_focusAuxSince > 3000) {   // khung lớn đổi cỡ hẳn
+                m_focusAuxSince = now;
+                m_focusAux->restart(want);
+            }
+        }
+    }
     const int n = m_devices.size();
     for (Device *d : m_devices) {
         QList<ScreenView *> views;
         if (m_tiles.contains(d->serial))
             views << m_tiles[d->serial]->view;
-        if (m_focus->device() == d && m_focus->view())
-            views << m_focus->view();
+        if (m_focus->device() == d && m_focus->view() && !(m_focusAux && m_focusAux->serial == d->serial))
+            views << m_focus->view();                   // có luồng phụ cho khung lớn → máy chính chỉ theo ô nhỏ
         for (const auto &w : m_bigs)
             if (w && w->device == d && w->isVisible())
                 views << w->view;
@@ -1248,19 +1288,7 @@ void MainWindow::updateDisplaySizes()
         }
         const int wMax = want.maxSize ? want.maxSize : 1 << 30, cMax = cur.maxSize ? cur.maxSize : 1 << 30;
         const bool up = std::make_pair(wMax, want.fps) > std::make_pair(cMax, cur.fps);
-        // máy vừa lên khung lớn → nâng nét ngay, không chờ, kể cả đang chạm (mờ còn khó chịu hơn 1 giây nối lại)
-        if (up && m_urgent == d->serial && now - m_urgentAt < 4000 && m_focus->device() == d) {
-            m_urgent.clear();
-            m_autoSince.remove(d->serial);
-            d->restart(want);
-            log(QString("%1: lên khung lớn → nâng nét ngay %2 → %3 (%4 hình/s)").arg(label(d))
-                    .arg(cur.maxSize ? QString("%1p").arg(cur.maxSize) : QString("gốc"))
-                    .arg(want.maxSize ? QString("%1p").arg(want.maxSize) : QString("gốc")).arg(want.fps));
-            continue;
-        }
-        // máy vừa rời khung lớn < 60 giây → chưa hạ nét (đổi qua lại giữa vài máy không bị mờ)
-        if (!up && nowMs() - m_lastFocused.value(d->serial, 0) < 60000)
-            continue;
+
         auto it = m_autoSince.find(d->serial);
         if (it == m_autoSince.end() || it->first != want) {
             m_autoSince[d->serial] = {want, now};
@@ -1749,6 +1777,13 @@ void MainWindow::closeEvent(QCloseEvent *e)
         st.setValue("splitter", v);
     }
     m_quit = true;
+    if (m_focusAux) {
+        Device *a = m_focusAux;
+        m_focusAux = nullptr;
+        disconnect(a, nullptr, nullptr, nullptr);
+        a->stop();
+        delete a;
+    }
     if (m_hotplugThread.joinable())
         m_hotplugThread.join();
     if (m_netThread.joinable())
@@ -2627,6 +2662,8 @@ void MainWindow::removeDevice(const QString &s)
     if (!d || m_removing.contains(s))
         return;
     m_removing.insert(s);
+    if (m_focusAux && m_focusAux->serial == s)
+        stopFocusAux();
     if (m_gest.active && (m_gest.src == d || m_gest.devs.contains(d)))
         m_gest = Gesture();
     if (m_active == d)
@@ -3006,4 +3043,36 @@ void MainWindow::exportAccounts()
         });
         dlg->show();
     });
+}
+
+// ---------------------------------------------------------------- luồng phụ cho khung lớn
+void MainWindow::setFocusAux(Device *d)
+{
+    stopFocusAux();
+    if (!d || !m_focus->view())
+        return;
+    ScreenView *fv = m_focus->view();
+    const int longSide = std::max(fv->width(), fv->height());
+    const Quality q = forSerial(d->serial, longSide > 50 ? autoTier(longSide, 1) : kTiers[2].q);
+    auto *aux = new Device(d->serial, m_nextPort++, q, nullptr);
+    aux->aux = true;
+    aux->dispW = int(fv->width() * fv->devicePixelRatioF());
+    aux->dispH = int(fv->height() * fv->devicePixelRatioF());
+    m_focusAux = aux;
+    m_focusAuxSince = nowMs();
+    fv->setAuxSource(aux);                              // tới khi có hình nét: vẫn hiện hình từ luồng chính
+    aux->start();
+}
+
+void MainWindow::stopFocusAux()
+{
+    Device *a = m_focusAux;
+    if (!a)
+        return;
+    m_focusAux = nullptr;
+    disconnect(a, nullptr, nullptr, nullptr);
+    std::thread([a] {                                   // dừng ở luồng phụ → bấm đổi máy không bị khựng
+        a->stop();
+        QMetaObject::invokeMethod(qApp, [a] { a->deleteLater(); }, Qt::QueuedConnection);
+    }).detach();
 }

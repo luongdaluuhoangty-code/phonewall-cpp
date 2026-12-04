@@ -1982,7 +1982,14 @@ void MainWindow::installApksOn(const QList<Device *> &devs, const QStringList &f
                 runBatch(title + " (gỡ bản cũ rồi cài lại)", again, [job, pkgOf](Device *d) -> Outcome {
                     Adb::run(d->serial, {"uninstall", pkgOf.value(d)}, 60000);
                     return job(d);
-                }, parallel);
+                }, parallel, {}, 0, [this](int ok2, int total2, const QString &sum2) {
+                    QApplication::alert(this);
+                    auto *b = new QMessageBox(ok2 == total2 ? QMessageBox::Information : QMessageBox::Warning,
+                                              "Cài lại xong", sum2, QMessageBox::Ok, this);
+                    b->setAttribute(Qt::WA_DeleteOnClose);
+                    b->setModal(false);
+                    b->show();
+                });
                 return;
             }
         }

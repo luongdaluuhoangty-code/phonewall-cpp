@@ -798,8 +798,14 @@ void MainWindow::buildUi()
             wifiDisableOn({m_active});
     });
     wmenu->addSeparator();
-    wmenu->addAction("📡 Bật WiFi của điện thoại (máy đang tick)", this, [this] { phoneWifi(tickedDevices(), true); });
-    wmenu->addAction("📡 Tắt WiFi của điện thoại (máy đang tick)", this, [this] { phoneWifi(tickedDevices(), false); });
+    wmenu->addAction("📡 Bật WiFi điện thoại — TẤT CẢ máy đang tick", this, [this] { phoneWifi(tickedDevices(), true); });
+    wmenu->addAction("📡 Bật WiFi điện thoại — chỉ máy đang chọn (máy hiện to)", this, [this] {
+        if (m_active)
+            phoneWifi({m_active}, true);
+        else
+            log("Hãy click chọn 1 máy trước");
+    });
+    wmenu->addAction("📡 Tắt WiFi điện thoại — TẤT CẢ máy đang tick", this, [this] { phoneWifi(tickedDevices(), false); });
     wmenu->addSeparator();
     wmenu->addAction("ℹ Hướng dẫn", this, [this] {
         QMessageBox::information(this, "Xem máy qua WiFi",
@@ -1242,7 +1248,8 @@ void MainWindow::updateDisplaySizes()
             m_focusAux->dispW = int(fv->width() * dpr);
             m_focusAux->dispH = int(fv->height() * dpr);
             Quality want = forSerial(fd->serial, focusQuality(std::max(fv->width(), fv->height())));
-            if (want != m_focusAux->quality() && now - m_focusAuxSince > 3000) {   // khung lớn đổi cỡ hẳn
+            const bool upQ = want.maxSize > m_focusAux->quality().maxSize || want.fps > m_focusAux->quality().fps;
+            if (want != m_focusAux->quality() && now - m_focusAuxSince > (upQ ? 800 : 5000)) {   // khung lớn đổi cỡ hẳn
                 m_focusAuxSince = now;
                 m_focusAux->restart(want);
             }
@@ -3062,19 +3069,32 @@ void MainWindow::exportAccounts()
 void MainWindow::setFocusAux(Device *d)
 {
     stopFocusAux();
-    if (!d || !m_focus->view())
+    if (!d || !m_focus->view() || nowMs() < m_auxOffUntil)
         return;
     ScreenView *fv = m_focus->view();
-    const int longSide = std::max(fv->width(), fv->height());
+    // khung vừa tạo chưa giãn hết cỡ (mới ~160x280) → lấy cỡ cả khung lớn, nếu không sẽ mở luồng 320p → mờ
+    const int fw = std::max(fv->width(), m_focus->width() - 10), fh = std::max(fv->height(), m_focus->height() - 90);
+    const int longSide = std::max(fw, fh);
     const Quality q = forSerial(d->serial, focusQuality(longSide > 50 ? longSide : 800));
     auto *aux = new Device(d->serial, m_nextPort++, q, nullptr);
     aux->aux = true;
-    aux->dispW = int(fv->width() * fv->devicePixelRatioF());
-    aux->dispH = int(fv->height() * fv->devicePixelRatioF());
+    aux->dispW = int(fw * fv->devicePixelRatioF());
+    aux->dispH = int(fh * fv->devicePixelRatioF());
     m_focusAux = aux;
     m_focusAuxSince = nowMs();
     fv->setAuxSource(aux);                              // tới khi có hình nét: vẫn hiện hình từ luồng chính
+    connect(aux, &Device::logLine, this, [this, d](const QString &t) { log(label(d) + " [khung lớn]: " + t); });
     aux->start();
+    // 8 giây chưa có hình nét (máy chậm / không mở thêm phiên được) → quay về cách cũ: nâng nét luồng chính
+    QPointer<Device> guard(aux);
+    QTimer::singleShot(8000, this, [this, guard, d] {
+        if (!guard || m_focusAux != guard.data() || !m_focus->view() || m_focus->view()->auxLive())
+            return;
+        log(label(d) + ": luồng nét khung lớn không lên → dùng cách cũ (nâng nét máy chính) trong 10 phút");
+        m_auxOffUntil = nowMs() + 10 * 60 * 1000;
+        stopFocusAux();
+        updateDisplaySizes();
+    });
 }
 
 void MainWindow::stopFocusAux()

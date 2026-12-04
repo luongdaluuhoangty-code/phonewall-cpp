@@ -41,6 +41,7 @@ public:
     QImage image() const { return m_img; }
     void setImage(const QImage &img) { m_img = img; update(); }
     void setAuxSource(Device *aux);              // khung lớn: hình nét lấy từ luồng phụ, chạm vẫn gửi máy chính
+    bool auxLive() const { return m_auxLive && m_aux; }
 signals:
     void resized();
 public slots:
@@ -245,6 +246,7 @@ private:
     QAction *m_autoScreenOff = nullptr;
     Device *m_focusAux = nullptr;              // luồng phụ nét cao cho máy ở khung lớn
     qint64 m_focusAuxSince = 0;
+    qint64 m_auxOffUntil = 0;                  // luồng phụ không lên được → tạm dùng cách cũ (nâng nét máy chính)
     void setFocusAux(Device *d);
     void stopFocusAux();
     void setScreensOff(const QList<Device *> &devs, bool off);

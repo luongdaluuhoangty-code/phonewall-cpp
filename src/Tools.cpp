@@ -470,16 +470,34 @@ QStringList launchableApps(const QString &serial)
     return list;
 }
 
+// Lệnh shell mở app y như bấm icon ngoài màn hình chính. KHÔNG dùng "monkey" làm cách chính:
+// monkey có thể tự xoay màn hình rồi KHOÁ luôn ở hướng ngang (ghi đè user_rotation) → máy xoay ngang
+// dù đã khoá dọc. In ra LAUNCHED nếu mở được, NOAPP nếu máy không có app.
+QString launchCmd(const QString &pkg)
+{
+    const QString p = shQuote(pkg);
+    return "A=$(settings get system accelerometer_rotation); R=$(settings get system user_rotation); "
+           "C=$(cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
+           + p + " 2>/dev/null | tail -n 1); "
+           "case \"$C\" in */*) am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER "
+           "-f 0x10200000 -n \"$C\" >/dev/null 2>&1 && echo LAUNCHED ;; "
+           "*) O=$(monkey --pct-rotation 0 -p " + p + " -c android.intent.category.LAUNCHER 1 2>&1); "
+           "case \"$O\" in *'No activities'*|*aborted*) echo NOAPP ;; *) echo LAUNCHED ;; esac; "
+           // máy cũ không có resolve-activity: dùng monkey nhưng trả lại hướng màn hình như trước
+           "settings put system accelerometer_rotation ${A:-0}; "
+           "if [ \"$A\" = 0 ]; then settings put system user_rotation 0; else settings put system user_rotation ${R:-0}; fi ;; esac";
+}
+
 Outcome launchApp(const QString &serial, const QString &pkg, bool fresh)
 {
     // máy đã tắt tự xoay → Android khoá theo hướng đã lưu (có thể là NGANG) → ép về dọc trước khi mở app
     QString cmd = "input keyevent 224; [ \"$(settings get system accelerometer_rotation)\" = 0 ] && settings put system user_rotation 0; ";
     if (fresh)
         cmd += "am force-stop " + shQuote(pkg) + "; sleep 0.3; ";      // mở lại từ đầu → mọi máy cùng màn hình
-    cmd += "monkey -p " + shQuote(pkg) + " -c android.intent.category.LAUNCHER 1";
+    cmd += launchCmd(pkg);
     const QString out = Adb::shell(serial, cmd, 20000);
-    if (out.contains("No activities found") || out.contains("monkey aborted"))
-        return {false, "máy không có app này"};
+    if (out.contains("NOAPP") || !out.contains("LAUNCHED"))
+        return {false, out.contains("NOAPP") ? QString("máy không có app này") : "không mở được: " + out.right(80)};
     return {true, "đã mở " + pkg};
 }
 
@@ -1067,7 +1085,7 @@ Outcome fillSocksDroid(const QString &serial, const Proxy &p, bool start, const 
             if (!ui.sh(QString("pm list packages %1").arg(kSocksPkg)).contains(kSocksPkg))
                 return {false, "máy chưa cài SocksDroid"};
             ui.log("đưa SocksDroid lên màn hình");
-            ui.sh(QString("monkey -p %1 -c android.intent.category.LAUNCHER 1").arg(kSocksPkg));
+            ui.sh(launchCmd(kSocksPkg));
             if (!ui.waitUntil([&] { return onSocksScreen(ui); }, 20))
                 return {false, "không thấy màn hình SocksDroid (máy đang khóa màn hình?)"};
         }

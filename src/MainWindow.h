@@ -245,6 +245,7 @@ private:
     void setScreensOff(const QList<Device *> &devs, bool off);
     void closeAllDialog();
     void exportAccounts();
+    void logTouch(Device *src, int action, double nx, double ny);
     void writeOrderFile(const QStringList &keys);
     QByteArray m_lastOrder;
     void installApksOn(const QList<Device *> &devs, const QStringList &files);

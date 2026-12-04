@@ -1333,8 +1333,26 @@ QList<Device *> MainWindow::targets(Device *source) const
     return {};
 }
 
+void MainWindow::logTouch(Device *src, int action, double nx, double ny)
+{
+    // Coord "Ghi chạm" đọc file này: cú bấm từ PhoneWall đi thẳng vào Android, getevent trên máy không thấy
+    if (!src || (action != ACTION_DOWN && action != ACTION_UP))
+        return;
+    static QString path = QFileInfo(Names::file()).absolutePath() + "/touch_log.jsonl";
+    QFile f(path);
+    if (f.size() > 512 * 1024)
+        f.remove();
+    if (!f.open(QIODevice::Append))
+        return;
+    const QJsonObject o{{"serial", src->serial}, {"usb", Wifi::usbOf(src->serial)},
+                        {"a", action == ACTION_DOWN ? "down" : "up"}, {"x", nx}, {"y", ny},
+                        {"t", double(QDateTime::currentMSecsSinceEpoch()) / 1000.0}};
+    f.write(QJsonDocument(o).toJson(QJsonDocument::Compact) + "\n");
+}
+
 void MainWindow::dispatchTouch(Device *src, int action, double nx, double ny)
 {
+    logTouch(src, action, nx, ny);
     const QList<Device *> ts = targets(src);
     if (!m_smart || !m_smart->isChecked() || ts.size() < 2) {
         for (Device *d : ts)

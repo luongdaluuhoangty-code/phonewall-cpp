@@ -1086,58 +1086,111 @@ static bool onSocksScreen(const UiAuto &ui)
 
 Outcome setPhoneWifi(const QString &serial, bool on)
 {
-    // wifi_on: 0 tắt, 1 bật, 2 bật (do chế độ máy bay), 3 tắt ... → coi 1/2 là bật
-    auto isOn = [&] {
+    // Trạng thái THẬT: "dumpsys wifi" (Wi-Fi is enabled/disabled); thiếu thì xem settings wifi_on
+    auto state = [&]() -> int {                          // 1 bật, 0 tắt, -1 không rõ
+        const QString d = Adb::shell(serial, "dumpsys wifi | grep -m1 -oE 'Wi-Fi is (enabled|disabled|enabling|disabling)'", 10000);
+        if (d.contains("is enabled") || d.contains("is enabling"))
+            return 1;
+        if (d.contains("is disabled") || d.contains("is disabling"))
+            return 0;
         const QString v = Adb::shell(serial, "settings get global wifi_on", 8000).trimmed();
-        return v == "1" || v == "2";
+        return (v == "1" || v == "2") ? 1 : (v == "0" || v == "3") ? 0 : -1;
     };
-    auto waitState = [&](double sec) {
+    auto reached = [&](double sec) {
         for (int i = 0; i < int(sec * 2); ++i) {
-            if (isOn() == on)
+            if (state() == int(on))
                 return true;
             sleepS(0.5);
         }
-        return isOn() == on;
+        return state() == int(on);
     };
-    if (isOn() == on)
+    if (state() == int(on))
         return {true, on ? "WiFi đã bật sẵn" : "WiFi đã tắt sẵn"};
+
+    // Cách 1: lệnh hệ thống
     Adb::shell(serial, on ? "svc wifi enable" : "svc wifi disable", 10000);
-    if (waitState(5))
+    if (reached(4))
         return {true, on ? "đã bật WiFi" : "đã tắt WiFi"};
-    // Samsung chặn lệnh → bấm công tắc trong Cài đặt > WiFi
+
+    // Các cách sau phải bấm trên màn hình → bật màn hình, mở khoá vuốt
+    wake(serial);
     UiAuto ui(serial);
+    static const QRegularExpression wifiName("(?i)wi[-‑ ]?fi|wlan|ワイファイ");
+    static const QRegularExpression offOn("(?i)^(on|off|bật|tắt|オン|オフ)$");
+    auto isSwitchNode = [](const UiNode &n) {
+        const QString cls = n.a.value("class");
+        return n.a.value("checkable") == "true" || cls.endsWith("Switch") || cls.endsWith("SwitchCompat")
+               || cls.endsWith("ToggleButton") || cls.endsWith("CheckBox");
+    };
+    auto tapNode = [&](const UiNode &n) {
+        ui.tap(n);
+        return reached(6);
+    };
+    QStringList tried;
     try {
-        ui.sh("input keyevent 224; am start -a android.settings.WIFI_SETTINGS");
-        sleepS(1.5);
-        bool tapped = false;
-        for (int attempt = 0; attempt < 3 && !tapped; ++attempt) {
+        // Cách 2: kéo bảng nhanh (Quick Settings) → bấm ô WiFi
+        tried << "bảng nhanh";
+        ui.sh("cmd statusbar expand-settings");
+        sleepS(1.2);
+        for (int attempt = 0; attempt < 2; ++attempt) {
             ui.dump();
             for (const UiNode &n : ui.nodes()) {
-                const QString cls = n.a.value("class");
-                if (!(cls.endsWith("Switch") || cls.endsWith("SwitchCompat") || cls.endsWith("ToggleButton")))
+                const QString label = n.a.value("content-desc") + " " + n.a.value("text");
+                if (!wifiName.match(label).hasMatch() || n.a.value("clickable") != "true")
                     continue;
-                if (n.box.top() > ui.screenSize().height() / 3)
-                    continue;                                       // công tắc WiFi chính nằm trên cùng
-                if ((n.a.value("checked") == "true") != on)
-                    ui.tap(n);
-                tapped = true;
+                if (n.box.height() > ui.screenSize().height() / 4)
+                    continue;                                     // bỏ khung lớn, chỉ lấy ô nút
+                const bool ok = tapNode(n);
+                ui.sh("cmd statusbar collapse");
+                if (ok)
+                    return {true, on ? "đã bật WiFi (bấm ô WiFi ở bảng nhanh)" : "đã tắt WiFi (bảng nhanh)"};
+                attempt = 2;
                 break;
             }
-            if (!tapped)
+            if (attempt < 2)
                 sleepS(1.0);
         }
-        const bool ok = waitState(8);
-        ui.sh("input keyevent 3");                                  // về màn hình chính
-        if (ok)
-            return {true, on ? "đã bật WiFi (gạt công tắc trong Cài đặt)" : "đã tắt WiFi (gạt công tắc trong Cài đặt)"};
-        if (!tapped)
-            return {false, "không thấy công tắc WiFi trong Cài đặt — máy có thể đang khoá màn hình"};
+        ui.sh("cmd statusbar collapse");
+
+        // Cách 3: bảng WiFi của Android 10 / trang Cài đặt > WiFi → gạt công tắc
+        const QStringList intents = {"android.settings.panel.action.WIFI", "android.settings.WIFI_SETTINGS"};
+        for (const QString &act : intents) {
+            tried << (act.contains("panel") ? "bảng WiFi" : "Cài đặt WiFi");
+            ui.sh("am start -a " + act + " >/dev/null 2>&1");
+            sleepS(1.8);
+            for (int attempt = 0; attempt < 2; ++attempt) {
+                ui.dump();
+                std::optional<UiNode> best;
+                for (const UiNode &n : ui.nodes()) {             // công tắc / chữ On-Off nằm nửa trên màn hình
+                    if (n.box.center().y() > ui.screenSize().height() / 2)
+                        continue;
+                    if (isSwitchNode(n) || offOn.match(n.a.value("text").trimmed()).hasMatch()) {
+                        if (!best || n.box.top() < best->box.top())
+                            best = n;
+                    }
+                }
+                if (best) {
+                    const bool already = best->a.value("checked") == (on ? "true" : "false");
+                    const bool ok = already ? reached(3) : tapNode(*best);
+                    ui.sh("input keyevent 4; input keyevent 3");
+                    if (ok)
+                        return {true, QString(on ? "đã bật WiFi (%1)" : "đã tắt WiFi (%1)").arg(tried.last())};
+                    break;
+                }
+                sleepS(1.0);
+            }
+            ui.sh("input keyevent 4");
+        }
+        ui.sh("input keyevent 3");
     } catch (const std::exception &e) {
-        return {false, QString("không bật được: ") + e.what()};
+        tried << QString("lỗi: ") + e.what();
     }
-    if (Adb::shell(serial, "settings get global airplane_mode_on", 8000).trimmed() == "1")
-        return {false, "máy đang bật Chế độ máy bay"};
-    return {false, on ? "đã thử cả lệnh lẫn công tắc nhưng WiFi vẫn tắt" : "WiFi vẫn bật"};
+    if (diagnose(serial).locked)
+        return {false, "máy đang khoá mật khẩu/mã PIN → mở khoá tay rồi chạy lại"};
+    if (on && Adb::shell(serial, "settings get global airplane_mode_on", 8000).trimmed() == "1")
+        return {false, "máy đang bật Chế độ máy bay → tắt trên bảng nhanh rồi chạy lại"};
+    return {false, QString("không %1 được WiFi (đã thử lệnh, %2) → gửi dòng này cho Claude")
+                       .arg(on ? "bật" : "tắt", tried.join(", "))};
 }
 
 Outcome fillSocksDroid(const QString &serial, const Proxy &p, bool start, const LogFn &log)

@@ -165,7 +165,7 @@ Outcome enable(const QString &usbSerial, const LogFn &step)
     QString ip = phoneIp(usbSerial);
     if (ip.isEmpty()) {
         step("WiFi đang tắt → bật WiFi trên máy...");
-        Adb::shell(usbSerial, "svc wifi enable", 8000);
+        Tools::setPhoneWifi(usbSerial, true);          // Samsung hay bỏ qua "svc wifi" → tự gạt công tắc
         for (int i = 0; i < 15 && ip.isEmpty(); ++i) {
             sleepMs(1000);
             ip = phoneIp(usbSerial);

@@ -2839,8 +2839,6 @@ void MainWindow::phoneWifi(const QList<Device *> &devs, bool on)
                     .arg(wifiN)) != QMessageBox::Yes)
             return;
     }
-    runBatch(on ? "📡 Bật WiFi điện thoại" : "📡 Tắt WiFi điện thoại", devs, [on](Device *d) {
-        Adb::shell(d->serial, on ? "svc wifi enable" : "svc wifi disable", 10000);
-        return Outcome{true, on ? "đã bật WiFi" : "đã tắt WiFi"};
-    }, 10);
+    runBatch(on ? "📡 Bật WiFi điện thoại" : "📡 Tắt WiFi điện thoại", devs,
+             [on](Device *d) { return Tools::setPhoneWifi(d->serial, on); }, 6);
 }

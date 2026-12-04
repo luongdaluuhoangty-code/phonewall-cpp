@@ -119,6 +119,10 @@ private:
     int m_multiOk = -1;        // máy xoá nhiều ký tự trong 1 lệnh được không (-1 chưa biết)
 };
 
+// Bật / tắt WiFi điện thoại, có KIỂM TRA LẠI. Samsung Android 9/10 hay bỏ qua "svc wifi" → tự mở
+// Cài đặt > WiFi và gạt công tắc.
+Outcome setPhoneWifi(const QString &serial, bool on);
+
 // SocksDroid ĐÃ MỞ SẴN trên máy: điền proxy (và bật kết nối nếu start=true)
 Outcome fillSocksDroid(const QString &serial, const Proxy &p, bool start, const LogFn &log);
 

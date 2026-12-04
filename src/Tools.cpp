@@ -482,6 +482,12 @@ QStringList launchableApps(const QString &serial)
     return list;
 }
 
+// Máy đã TẮT tự xoay mà đang lưu hướng ngang (do monkey cũ / bấm nút xoay) → đưa về dọc.
+// Máy đang BẬT tự xoay thì để yên (người dùng muốn xoay theo cảm biến).
+const char *kKeepPortrait =
+    "[ \"$(settings get system accelerometer_rotation)\" = 0 ] && [ \"$(settings get system user_rotation)\" != 0 ] "
+    "&& settings put system user_rotation 0; ";
+
 // Lệnh shell mở app y như bấm icon ngoài màn hình chính. KHÔNG dùng "monkey" làm cách chính:
 // monkey có thể tự xoay màn hình rồi KHOÁ luôn ở hướng ngang (ghi đè user_rotation) → máy xoay ngang
 // dù đã khoá dọc. In ra LAUNCHED nếu mở được, NOAPP nếu máy không có app.
@@ -503,7 +509,7 @@ QString launchCmd(const QString &pkg)
 Outcome launchApp(const QString &serial, const QString &pkg, bool fresh)
 {
     // máy đã tắt tự xoay → Android khoá theo hướng đã lưu (có thể là NGANG) → ép về dọc trước khi mở app
-    QString cmd = "input keyevent 224; [ \"$(settings get system accelerometer_rotation)\" = 0 ] && settings put system user_rotation 0; ";
+    QString cmd = QString("input keyevent 224; ") + kKeepPortrait;
     if (fresh)
         cmd += "am force-stop " + shQuote(pkg) + "; sleep 0.3; ";      // mở lại từ đầu → mọi máy cùng màn hình
     cmd += launchCmd(pkg);
@@ -595,7 +601,8 @@ Outcome lockPortrait(const QString &serial)
 
 Outcome wake(const QString &serial)
 {
-    Adb::shell(serial, "input keyevent 224; sleep 0.5; wm dismiss-keyguard");
+    // bật màn hình → mở khoá vuốt → app đang mở hiện lại: giữ màn hình DỌC (trước đây hay hiện ngang)
+    Adb::shell(serial, QString(kKeepPortrait) + "input keyevent 224; sleep 0.5; wm dismiss-keyguard; sleep 0.3; " + kKeepPortrait);
     sleepS(1);
     if (diagnose(serial).locked)
         return {false, "vẫn khóa (máy có mật khẩu/mã PIN → mở tay)"};

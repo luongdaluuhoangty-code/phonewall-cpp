@@ -427,6 +427,14 @@ Outcome UsbNet::startRelay(int shard)
 {
     if (relayAlive(shard))
         return {true, ""};
+    // 5 máy cấp song song cùng gọi vào đây: không khoá thì mỗi luồng bật 1 relay và luồng sau tắt relay của luồng trước
+    QMutexLocker startLock(&m_relayStartMtx);
+    {
+        QMutexLocker l(&m_mtx);
+        m_stCache.remove(shard);
+    }
+    if (relayAlive(shard))
+        return {true, ""};
     const QString script = dir() + "/usbnet_relay.py";
     if (!QFileInfo::exists(script))
         return {false, "thiếu file usbnet_relay.py cạnh PhoneWall.exe"};

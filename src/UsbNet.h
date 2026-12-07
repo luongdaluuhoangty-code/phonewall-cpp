@@ -71,4 +71,5 @@ private:
     QHash<int, qint64> m_pids;                    // relay do PhoneWall bật: shard -> pid
     QHash<int, QPair<double, QJsonObject>> m_stCache;
     QMutex m_apkMtx;
+    QMutex m_relayStartMtx;                       // nhiều máy cấp cùng lúc → chỉ 1 luồng được bật relay
 };

@@ -145,7 +145,7 @@ std::unique_ptr<QTcpSocket> proxyConnect(const Tools::Proxy &p, const QString &h
 
 // Tiến trình đang NGHE cổng relay (relay cũ chạy ngầm không còn ghi trạng thái → relay mới không mở được cổng).
 // Là python (relay cũ) → tắt. Chương trình khác → trả tên để báo.
-QString freeRelayPort(int port)
+QString freeRelayPorts(int first, int last)
 {
     QProcess ns;
     Adb::hideWindow(ns);
@@ -155,7 +155,10 @@ QString freeRelayPort(int port)
     const QString out = QString::fromLocal8Bit(ns.readAllStandardOutput());
     for (const QString &line : out.split('\n')) {
         const QStringList f = line.simplified().split(' ');
-        if (f.size() >= 5 && f[1].endsWith(QString(":%1").arg(port)) && f[3].toUpper().startsWith("LISTEN"))
+        if (f.size() < 5 || !f[3].toUpper().startsWith("LISTEN"))
+            continue;
+        const int port = f[1].section(':', -1).toInt();
+        if (port >= first && port <= last)
             pids.insert(f[4].toLongLong());
     }
     QStringList others;
@@ -420,7 +423,8 @@ QJsonObject UsbNet::readStatus(int shard)
 bool UsbNet::relayAlive(int shard)
 {
     const QJsonObject st = readStatus(shard);
-    return !st.isEmpty() && nowS() - st.value("time").toDouble() < 4;
+    // relay ghi trạng thái mỗi giây; Windows đôi khi không cho ghi đè file lúc PhoneWall đang đọc → cho trễ tới 15 giây
+    return !st.isEmpty() && nowS() - st.value("time").toDouble() < 15;
 }
 
 Outcome UsbNet::startRelay(int shard)
@@ -443,7 +447,7 @@ Outcome UsbNet::startRelay(int shard)
         return {false, "không tìm thấy Python (cần để chạy relay). Cài Python hoặc đặt đường dẫn python.exe"};
     writeRelayCfg();
     const int a = kBasePort + shard * perRelay(), b = a + perRelay() - 1;
-    const QString busy = freeRelayPort(a);                   // relay cũ chạy ngầm giữ cổng → tắt trước
+    const QString busy = freeRelayPorts(a, b);                   // relay cũ chạy ngầm giữ cổng → tắt trước
     if (!busy.isEmpty())
         return {false, QString("cổng %1 đang bị %2 chiếm — tắt chương trình đó rồi bấm lại").arg(a).arg(busy)};
     const QString logFile = QString("%1/usbnet_relay_%2.log").arg(dir()).arg(shard);
@@ -457,6 +461,7 @@ Outcome UsbNet::startRelay(int shard)
     p.setStandardErrorFile(logFile, QIODevice::Append);
     Adb::hideWindow(p);
     qint64 pid = 0;
+    const double t0 = nowS();
     if (!p.startDetached(&pid))
         return {false, "không chạy được Python: " + py.join(' ')};
     {
@@ -467,7 +472,7 @@ Outcome UsbNet::startRelay(int shard)
     for (int i = 0; i < 40; ++i) {
         sleepS(0.25);
         const QJsonObject st = readStatus(shard);
-        if (!st.isEmpty() && nowS() - st.value("time").toDouble() < 3) {
+        if (!st.isEmpty() && st.value("time").toDouble() >= t0 - 0.5) {
             m_log(QString("🌐 Relay %1 đã bật (cổng %2-%3)").arg(shard + 1).arg(a).arg(b));
             return {true, ""};
         }
@@ -539,7 +544,7 @@ void UsbNet::stopRelays()
             k.waitForFinished(5000);
         }
         QFile::remove(QString("%1/usbnet_status_%2.json").arg(dir()).arg(sh));
-        freeRelayPort(kBasePort + sh * perRelay());          // relay cũ không còn trong danh sách vẫn bị tắt
+        freeRelayPorts(kBasePort + sh * perRelay(), kBasePort + (sh + 1) * perRelay() - 1);          // relay cũ không còn trong danh sách vẫn bị tắt
     }
     {
         QMutexLocker l(&m_mtx);

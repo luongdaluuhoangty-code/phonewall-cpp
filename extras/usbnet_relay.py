@@ -690,7 +690,18 @@ class Relay:
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f)
-            os.replace(tmp, self.status_path)
+        except OSError:
+            return
+        # Windows: PhoneWall đang đọc file → os.replace bị từ chối. Thử lại vài lần, cuối cùng ghi thẳng.
+        for _ in range(5):
+            try:
+                os.replace(tmp, self.status_path)
+                return
+            except OSError:
+                time.sleep(0.03)
+        try:
+            with open(self.status_path, "w", encoding="utf-8") as f:
+                json.dump(data, f)
         except OSError:
             pass
 
@@ -727,9 +738,12 @@ class Relay:
                 servers.append(srv)
             except OSError as e:
                 self.listen_err[p] = f"cổng {p} đang bị chương trình khác dùng ({e.__class__.__name__})"
-        if not servers:
-            self.write_status()
-            print("Không mở được cổng nào", file=sys.stderr)
+        if self.listen_err:
+            # cổng đã bị relay khác giữ → KHÔNG chạy nửa vời (2 relay chia nhau cổng = máy lúc có lúc mất mạng)
+            for srv in servers:
+                srv.close()
+            busy = ", ".join(str(p) for p in sorted(self.listen_err))
+            print(f"[relay] thoát: cổng {busy} đang bị chương trình khác giữ", file=sys.stderr, flush=True)
             return
         print(f"[relay] nghe {len(servers)} cổng {self.ports[0]}-{self.ports[-1]}", flush=True)
         tick = 0

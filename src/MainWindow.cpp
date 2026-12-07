@@ -56,10 +56,14 @@ namespace {
 
 const QStringList kGroupColors = {"#e53935", "#1e88e5", "#43a047", "#fb8c00", "#8e24aa",
                                   "#00897b", "#6d4c41", "#d81b60", "#3949ab", "#7cb342"};
-const char *kAuto = "Tự động (khuyên dùng)";
+const char *kAuto = "Tự động (đổi nét theo cỡ ô — cách cũ)";
+// Cách của Xiaowei: MỖI MÁY 1 LUỒNG CỐ ĐỊNH, KHÔNG BAO GIỜ ĐỔI. Ô nhỏ và khung lớn vẽ cùng 1 luồng
+// (to hay nhỏ) → chọn máy là nét ngay, không mở lại luồng, không khựng.
+const char *kFixed = "Cố định 720p — giống Xiaowei (khuyên dùng)";
 
 struct Preset { const char *name; Quality q; };
 const Preset kPresets[] = {
+    {kFixed, {720, 1500000, 20}},
     {"Thấp (480p)", {480, 1000000, 20}},
     {"Vừa (720p)", {720, 2500000, 25}},
     {"Cao (1080p)", {1080, 5000000, 30}},
@@ -894,12 +898,14 @@ void MainWindow::buildUi()
     m_quality->addItem(kAuto);
     for (const Preset &p : kPresets)
         m_quality->addItem(p.name);
-    const QString savedQ = st.value("quality", kAuto).toString();
+    const QString savedQ = st.value("quality_v2", kFixed).toString();   // khoá mới: máy cũ đang lưu "Tự động" → về Cố định
     if (m_quality->findText(savedQ) >= 0)
         m_quality->setCurrentText(savedQ);
-    m_quality->setToolTip("Tự động: ô nhỏ nét thấp + ít hình/giây (càng nhiều máy càng nhẹ), máy hiện to 1080p.");
+    m_quality->setToolTip("Cố định 720p (giống Xiaowei): mỗi máy 1 luồng 720p không đổi → chọn máy hiện to là nét ngay.\n"
+                          "Nên bật GPU khi chạy nhiều máy.\n"
+                          "Tự động (cách cũ): ô nhỏ nét thấp, chọn máy thì mở lại luồng nét cao → khựng 1-2 giây.");
     connect(m_quality, &QComboBox::currentTextChanged, this, [this](const QString &name) {
-        QSettings("PhoneWall", "PhoneWall").setValue("quality", name);
+        QSettings("PhoneWall", "PhoneWall").setValue("quality_v2", name);
         for (const Preset &p : kPresets)
             if (name == p.name) {
                 for (Device *d : m_devices)
@@ -913,7 +919,8 @@ void MainWindow::buildUi()
     });
     gb->addWidget(m_quality);
     auto *gpu = new QCheckBox("GPU");
-    gpu->setToolTip("Giải mã hình bằng card đồ hoạ cho máy hiện to (1080p).\nMặc định TẮT: một số driver card bị lỗi làm tắt PhoneWall.");
+    gpu->setToolTip("Giải mã hình bằng card đồ hoạ (luồng 720p trở lên) — nên bật khi chạy nhiều máy ở Cố định 720p.\n"
+                    "Nếu PhoneWall bị tắt đột ngột thì bỏ tick (driver card lỗi).");
     gpu->setChecked(st.value("gpu_decode", "false").toString() == "true");
     Device::setGpuAllowed(gpu->isChecked());
     connect(gpu, &QCheckBox::toggled, this, [](bool on) {
@@ -3069,8 +3076,8 @@ void MainWindow::exportAccounts()
 void MainWindow::setFocusAux(Device *d)
 {
     stopFocusAux();
-    if (!d || !m_focus->view())
-        return;
+    if (!d || !m_focus->view() || m_quality->currentText() != kAuto)
+        return;                                         // độ nét cố định (giống Xiaowei): KHÔNG đổi luồng khi chọn máy
     // Luồng phụ (2 phiên hình cùng lúc) KHÔNG chạy được trên S9 / SC-02K / SCV38 (log: "[khung lớn] mất kết nối")
     // → TẮT hẳn. Chọn máy = nâng nét luồng chính NGAY (mất ~1-2 giây mở lại, không mờ kéo dài).
     if (true) {

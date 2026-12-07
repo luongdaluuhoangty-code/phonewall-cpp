@@ -36,6 +36,8 @@ private:
     void batch(const QString &title, const QStringList &serials, std::function<Outcome(const QString &)> fn, int par = 0);
     Outcome connectJob(const QString &s);
     Outcome directJob(const QString &s);
+    int markDuplicates();
+    void removeDuplicates();
     void directSel(QStringList sel = {});
     Outcome checkJob(const QString &s);
     void connectSel();

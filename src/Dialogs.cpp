@@ -49,7 +49,8 @@ Android chỉ cho 1 VPN chạy.</p>
 <b>Proxy (mỗi máy 1 IP)</b><ol>
 <li><b>Nhập proxy</b> → mỗi dòng 1 proxy: <code>ip:port</code>, <code>ip:port:user:pass</code>, <code>user:pass@ip:port</code>,
 <code>user:pass:ip:port</code>, ghi loại đầu dòng nếu biết: <code>http://</code> <code>socks5://</code> <code>socks4://</code>.
-Ít proxy hơn máy thì quay vòng. Sửa 1 máy: bấm đúp ô Proxy.</li>
+Mỗi máy 1 proxy: proxy trùng tự bỏ qua, không quay vòng.
+Ô Proxy tô đỏ = 2 máy dùng chung 1 proxy → bấm <b>Bỏ proxy trùng</b>. Sửa 1 máy: bấm đúp ô Proxy.</li>
 <li>Đổi proxy khi máy đang có mạng: áp dụng ngay, không cần cấp lại.</li>
 <li><b>Check proxy</b> → xem IP + tốc độ, tự nhận HTTP / SOCKS5 / SOCKS4. <b>Xoá proxy die</b> để bỏ proxy chết.
 "proxy không trả lời" = proxy chết, hết hạn hoặc chưa whitelist IP của PC.</li></ol>
@@ -57,6 +58,12 @@ Android chỉ cho 1 VPN chạy.</p>
 <li><b>Cấp trực tiếp → SocksDroid (máy chọn)</b>: điền proxy của dòng đó vào app SocksDroid trên máy.
 Máy đi mạng bằng WiFi/4G của chính nó. <b>Chỉ proxy SOCKS5</b>. Không bật ON — kiểm tra rồi bật tay.</li>
 <li>Máy đang dùng Mạng USB thì <b>Ngắt mạng</b> trước khi bật SocksDroid (Android chỉ cho 1 VPN).</li></ol>)";
+// 2 dòng cùng IP:port + cùng user = cùng 1 proxy (không phân biệt http/socks)
+QString proxyKey(const QString &raw)
+{
+    auto p = Tools::parseProxy(raw);
+    return p ? QString("%1:%2:%3").arg(p->host.toLower()).arg(p->port).arg(p->user) : QString();
+}
 } // namespace
 
 // =====================================================================================
@@ -90,6 +97,7 @@ NetWindow::NetWindow(MainWindow *w) : m_wall(w), m_net(w->usbNet())
         {"Nhập proxy", [this] { importProxy(); }, "#fff3cd"},
         {"Check proxy", [this] { checkSel(); }, "#e8f0fe"},
         {"Xoá proxy die", [this] { removeDead(); }, "#f8d7da"},
+        {"Bỏ proxy trùng", [this] { removeDuplicates(); }, "#f8d7da"},
         {"Xoá proxy (máy chọn)", [this] { clearProxySel(); }, "#eeeeee"},
         {"Cấp trực tiếp → SocksDroid (máy chọn)", [this] { directSel(); }, "#e1f5fe"},
         {"Kiểm tra mạng (máy chọn)", [this] { testSel(); }, "#e8f0fe"},
@@ -280,6 +288,7 @@ void NetWindow::reload()
         hl->addWidget(bd);
         m_table->setCellWidget(r, C_ACT, box);
     }
+    markDuplicates();
     m_filling = false;
     updateCount();
     refreshStatus();
@@ -341,6 +350,9 @@ void NetWindow::itemChanged(QTableWidgetItem *it)
     } else {
         it->setText(p ? p->raw : QString());
         it->setForeground(QColor("#000"));
+        markDuplicates();
+        if (p && !it->toolTip().isEmpty())
+            m_wall->log(QString("⚠ %1: proxy này đang gán cho máy khác (ô tô đỏ)").arg(s));
         m_checks.remove(s);
         setCell(s, C_IP, "");
     }
@@ -467,13 +479,54 @@ void NetWindow::importProxy()
                 t2 << s;
         targets = t2;
     }
-    for (int i = 0; i < targets.size(); ++i) {
-        m_net->setProxy(targets[i], proxies[i % proxies.size()].raw);
+    // bỏ proxy trùng: trùng trong danh sách dán vào, hoặc đang gán cho máy KHÁC (không nằm trong nhóm được điền)
+    QSet<QString> usedByOthers, seen;
+    for (const QString &s : m_serials)
+        if (!targets.contains(s))
+            if (const QString k = proxyKey(m_net->proxyRaw(s)); !k.isEmpty())
+                usedByOthers.insert(k);
+    QList<Tools::Proxy> fresh;
+    int dupList = 0, dupOther = 0;
+    for (const Tools::Proxy &p : proxies) {
+        const QString k = proxyKey(p.raw);
+        if (seen.contains(k)) {
+            ++dupList;
+            continue;
+        }
+        seen.insert(k);
+        if (usedByOthers.contains(k)) {
+            ++dupOther;
+            continue;
+        }
+        fresh << p;
+    }
+    // mỗi máy 1 proxy, KHÔNG quay vòng (quay vòng = 1 proxy cho 2 máy)
+    const int n = std::min(fresh.size(), targets.size());
+    for (int i = 0; i < n; ++i) {
+        m_net->setProxy(targets[i], fresh[i].raw);
         m_checks.remove(targets[i]);
     }
+    // máy còn lại không có proxy mới: proxy cũ trùng với proxy vừa điền thì bỏ
+    QSet<QString> assigned;
+    for (int i = 0; i < n; ++i)
+        assigned.insert(proxyKey(fresh[i].raw));
+    int cleared = 0;
+    for (int i = n; i < targets.size(); ++i)
+        if (assigned.contains(proxyKey(m_net->proxyRaw(targets[i])))) {
+            m_net->setProxy(targets[i], "");
+            m_checks.remove(targets[i]);
+            ++cleared;
+        }
     reload();
-    m_wall->log(QString("🌐 Đã điền %1 proxy cho %2 máy%3. Máy đang có mạng được áp proxy mới ngay.")
-                    .arg(proxies.size()).arg(targets.size()).arg(proxies.size() < targets.size() ? " (quay vòng)" : ""));
+    QString msg = QString("🌐 Đã điền %1 proxy cho %1 máy").arg(n);
+    if (dupList)
+        msg += QString(" · bỏ %1 dòng trùng trong danh sách").arg(dupList);
+    if (dupOther)
+        msg += QString(" · bỏ %1 proxy máy khác đang dùng").arg(dupOther);
+    if (targets.size() > n)
+        msg += QString(" · %1 máy THIẾU proxy (giữ proxy cũ%2)").arg(targets.size() - n)
+                   .arg(cleared ? QString(", %1 máy bị bỏ vì trùng").arg(cleared) : QString());
+    m_wall->log(msg + ". Máy đang có mạng được áp proxy mới ngay.");
 }
 
 Outcome NetWindow::checkJob(const QString &s)
@@ -560,6 +613,56 @@ void NetWindow::directSel(QStringList sel)
                     "• Không bật ON — kiểm tra rồi bật tay.").arg(ok.size())) != QMessageBox::Yes)
         return;
     batch("Cấp trực tiếp (SocksDroid)", ok, [this](const QString &s) { return directJob(s); });
+}
+
+// tô đỏ ô Proxy của các máy dùng chung 1 proxy
+int NetWindow::markDuplicates()
+{
+    QHash<QString, QList<int>> rows;
+    for (int r = 0; r < m_serials.size(); ++r)
+        if (const QString k = proxyKey(m_net->proxyRaw(m_serials[r])); !k.isEmpty())
+            rows[k] << r;
+    const bool was = m_filling;
+    m_filling = true;
+    int dup = 0;
+    for (auto it = rows.begin(); it != rows.end(); ++it) {
+        const bool d = it.value().size() > 1;
+        QStringList nums;
+        for (int r : it.value())
+            nums << "#" + QString::number(r + 1);
+        for (int r : it.value()) {
+            QTableWidgetItem *item = m_table->item(r, C_PROXY);
+            if (!item)
+                continue;
+            item->setBackground(d ? QColor("#ffcdd2") : QBrush());
+            item->setToolTip(d ? "TRÙNG proxy với máy " + nums.join(", ") + " — bấm 'Bỏ proxy trùng'" : QString());
+        }
+        if (d)
+            dup += it.value().size() - 1;
+    }
+    m_filling = was;
+    return dup;
+}
+
+void NetWindow::removeDuplicates()
+{
+    QSet<QString> seen;
+    int n = 0;
+    for (const QString &s : m_serials) {
+        const QString k = proxyKey(m_net->proxyRaw(s));
+        if (k.isEmpty())
+            continue;
+        if (seen.contains(k)) {                              // giữ máy đầu tiên, máy sau bỏ proxy
+            m_net->setProxy(s, "");
+            m_checks.remove(s);
+            ++n;
+        } else {
+            seen.insert(k);
+        }
+    }
+    reload();
+    m_wall->log(n ? QString("🌐 Đã bỏ proxy ở %1 máy bị trùng (giữ máy đứng trước). Nhập proxy mới cho các máy đó.").arg(n)
+                  : QString("🌐 Không có proxy trùng"));
 }
 
 void NetWindow::removeDead()

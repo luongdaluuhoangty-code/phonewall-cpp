@@ -2981,13 +2981,30 @@ void MainWindow::exportAccounts()
         }
         const QRegularExpressionMatch mm = QRegularExpression("MODEL=([^\\r\\n]*)").match(out);
         r.model = mm.hasMatch() ? mm.captured(1).trimmed() : QString();
+        QString out2;
+        if (google.isEmpty()) {
+            // Nguồn 2: danh sách tài khoản ĐỒNG BỘ (dumpsys content). Có máy (vd SM-G960U) "dumpsys account"
+            // không trả về dòng nào dù máy có Gmail.
+            out2 = Adb::shell(d->serial, "dumpsys content | grep -i 'com.google' | head -n 200", 40000);
+            static const QRegularExpression email("[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}");
+            for (const QString &line : out2.split('\n')) {
+                if (!line.contains("com.google", Qt::CaseInsensitive))
+                    continue;
+                auto em = email.globalMatch(line);
+                while (em.hasNext()) {
+                    const QString e = em.next().captured(0);
+                    if (!google.contains(e, Qt::CaseInsensitive))
+                        google << e;
+                }
+            }
+        }
         r.google = google.join("; ");
         r.other = other.join("; ");
-        if (google.isEmpty()) {                           // không thấy Gmail → lưu dữ liệu thô để kiểm tra
+        if (google.isEmpty()) {                           // vẫn không thấy Gmail → lưu dữ liệu thô của CẢ 2 nguồn
             QDir().mkpath(QCoreApplication::applicationDirPath() + "/logs");
             QFile f(QCoreApplication::applicationDirPath() + QString("/logs/taikhoan_%1.txt").arg(QString(d->serial).replace(':', '_')));
             if (f.open(QIODevice::WriteOnly))
-                f.write(out.toUtf8());
+                f.write((out + "\n----- dumpsys content (com.google) -----\n" + out2).toUtf8());
         }
         {
             std::lock_guard<std::mutex> l(*mtx);

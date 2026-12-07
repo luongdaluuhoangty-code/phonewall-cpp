@@ -3071,7 +3071,9 @@ void MainWindow::setFocusAux(Device *d)
     stopFocusAux();
     if (!d || !m_focus->view())
         return;
-    if (nowMs() < m_auxOffUntil) {                      // máy không mở được luồng phụ → nâng nét luồng chính NGAY
+    // Luồng phụ (2 phiên hình cùng lúc) KHÔNG chạy được trên S9 / SC-02K / SCV38 (log: "[khung lớn] mất kết nối")
+    // → TẮT hẳn. Chọn máy = nâng nét luồng chính NGAY (mất ~1-2 giây mở lại, không mờ kéo dài).
+    if (true) {
         ScreenView *v = m_focus->view();
         const int ls = std::max({v->width(), v->height(), m_focus->width(), m_focus->height() - 90});
         const Quality want = forSerial(d->serial, autoTier(ls, int(m_devices.size())));

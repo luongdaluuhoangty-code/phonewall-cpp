@@ -2974,7 +2974,7 @@ void MainWindow::exportAccounts()
             if (seen.contains(type + "|" + name))
                 continue;
             seen.insert(type + "|" + name);
-            if (type.startsWith("com.google"))
+            if (type == "com.google")                     // ĐÚNG loại Gmail (Duo / Meet cũng là com.google.xxx)
                 google << name;
             else
                 other << QString("%1: %2").arg(type.section('.', -1), name);   // vd katana: 1000..., osp: ...

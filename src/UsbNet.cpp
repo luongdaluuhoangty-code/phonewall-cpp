@@ -142,6 +142,44 @@ std::unique_ptr<QTcpSocket> proxyConnect(const Tools::Proxy &p, const QString &h
     }
     return s;
 }
+
+// Tiến trình đang NGHE cổng relay (relay cũ chạy ngầm không còn ghi trạng thái → relay mới không mở được cổng).
+// Là python (relay cũ) → tắt. Chương trình khác → trả tên để báo.
+QString freeRelayPort(int port)
+{
+    QProcess ns;
+    Adb::hideWindow(ns);
+    ns.start("netstat", {"-ano", "-p", "tcp"});
+    ns.waitForFinished(8000);
+    QSet<qint64> pids;
+    const QString out = QString::fromLocal8Bit(ns.readAllStandardOutput());
+    for (const QString &line : out.split('\n')) {
+        const QStringList f = line.simplified().split(' ');
+        if (f.size() >= 5 && f[1].endsWith(QString(":%1").arg(port)) && f[3].toUpper().startsWith("LISTEN"))
+            pids.insert(f[4].toLongLong());
+    }
+    QStringList others;
+    for (qint64 pid : pids) {
+        if (pid <= 0)
+            continue;
+        QProcess tl;
+        Adb::hideWindow(tl);
+        tl.start("tasklist", {"/FI", QString("PID eq %1").arg(pid), "/FO", "CSV", "/NH"});
+        tl.waitForFinished(5000);
+        const QString name = QString::fromLocal8Bit(tl.readAllStandardOutput()).section(',', 0, 0).remove('"').trimmed();
+        if (name.toLower().startsWith("python") || name.toLower() == "py.exe" || name.isEmpty()) {
+            QProcess k;
+            Adb::hideWindow(k);
+            k.start("taskkill", {"/PID", QString::number(pid), "/T", "/F"});
+            k.waitForFinished(5000);
+        } else {
+            others << QString("%1 (PID %2)").arg(name).arg(pid);
+        }
+    }
+    if (!pids.isEmpty())
+        QThread::msleep(500);
+    return others.join(", ");
+}
 } // namespace
 
 UsbNet::UsbNet(LogFn log) : m_log(std::move(log)) { load(); }
@@ -397,6 +435,9 @@ Outcome UsbNet::startRelay(int shard)
         return {false, "không tìm thấy Python (cần để chạy relay). Cài Python hoặc đặt đường dẫn python.exe"};
     writeRelayCfg();
     const int a = kBasePort + shard * perRelay(), b = a + perRelay() - 1;
+    const QString busy = freeRelayPort(a);                   // relay cũ chạy ngầm giữ cổng → tắt trước
+    if (!busy.isEmpty())
+        return {false, QString("cổng %1 đang bị %2 chiếm — tắt chương trình đó rồi bấm lại").arg(a).arg(busy)};
     const QString logFile = QString("%1/usbnet_relay_%2.log").arg(dir()).arg(shard);
     const QString status = QString("%1/usbnet_status_%2.json").arg(dir()).arg(shard);
     QProcess p;
@@ -490,6 +531,7 @@ void UsbNet::stopRelays()
             k.waitForFinished(5000);
         }
         QFile::remove(QString("%1/usbnet_status_%2.json").arg(dir()).arg(sh));
+        freeRelayPort(kBasePort + sh * perRelay());          // relay cũ không còn trong danh sách vẫn bị tắt
     }
     {
         QMutexLocker l(&m_mtx);

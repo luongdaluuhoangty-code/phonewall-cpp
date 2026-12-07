@@ -272,7 +272,9 @@ void Device::launch()
     setPhase(QStringLiteral("đang chờ lượt mở phiên"));
     vidW = 0;
     vidH = 0;
-    auto slot = std::make_unique<LaunchSlot>();         // chỉ giữ suất lúc MỞ phiên
+    std::unique_ptr<LaunchSlot> slot;                   // chỉ giữ suất lúc MỞ phiên
+    if (!aux)
+        slot = std::make_unique<LaunchSlot>();          // luồng khung lớn được ưu tiên: không xếp hàng sau 40 máy
     setPhase(QStringLiteral("đang mở phiên"));
     const QString dir = QCoreApplication::applicationDirPath();
     const QString serverFile = dir + "/scrcpy-server";

@@ -3085,15 +3085,25 @@ void MainWindow::setFocusAux(Device *d)
     fv->setAuxSource(aux);                              // tới khi có hình nét: vẫn hiện hình từ luồng chính
     connect(aux, &Device::logLine, this, [this, d](const QString &t) { log(label(d) + " [khung lớn]: " + t); });
     aux->start();
-    // 8 giây chưa có hình nét (máy chậm / không mở thêm phiên được) → quay về cách cũ: nâng nét luồng chính
+    // báo 1 lần khi khung lớn đã nét (để biết luồng phụ chạy)
     QPointer<Device> guard(aux);
-    QTimer::singleShot(8000, this, [this, guard, d] {
+    auto once = std::make_shared<bool>(false);
+    connect(aux, &Device::frame, this, [this, d, once, guard](const QImage &img) {
+        if (*once || !guard)
+            return;
+        *once = true;
+        log(QString("%1: khung lớn nét %2x%3 ✔").arg(label(d)).arg(img.width()).arg(img.height()));
+    });
+    // 12 giây chưa có hình nét → nâng nét luồng chính NGAY cho máy này (cách cũ), lần chọn sau lại thử luồng phụ
+    QTimer::singleShot(12000, this, [this, guard, d] {
         if (!guard || m_focusAux != guard.data() || !m_focus->view() || m_focus->view()->auxLive())
             return;
-        log(label(d) + ": luồng nét khung lớn không lên → dùng cách cũ (nâng nét máy chính) trong 10 phút");
-        m_auxOffUntil = nowMs() + 10 * 60 * 1000;
+        log(label(d) + ": luồng nét khung lớn không lên (" + guard->phase() + ") → nâng nét luồng chính");
         stopFocusAux();
-        updateDisplaySizes();
+        if (m_devices.values().contains(d) && m_focus->view()) {
+            const int ls = std::max(m_focus->view()->width(), m_focus->view()->height());
+            d->restart(forSerial(d->serial, autoTier(ls, int(m_devices.size()))));   // đúng mức tự động sẽ chọn
+        }
     });
 }
 

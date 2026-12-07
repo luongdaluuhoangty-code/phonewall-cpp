@@ -783,14 +783,26 @@ Outcome UsbNet::connect(const QString &serial, bool autoVpn, bool testAfter, con
     }
     step("bật VPN trên máy");
     Adb::shell(serial, "input keyevent 224");
-    Adb::shell(serial, QString("am start -a %1.START -n %2 --esa dnsServers %3 --esa routes 0.0.0.0/0")
-                           .arg(kAppPkg, kAppActivity, kDns), 20000);
-    const double tEnd = nowS() + 25;
-    bool tapped = false, ok = false;
+    // app còn phiên cũ (relay cũ đã bị tắt) thì START không làm gì, app tự thử lại rất chậm → tắt hẳn rồi bật lại
+    const QString startCmd = QString("am start -a %1.START -n %2 --esa dnsServers %3 --esa routes 0.0.0.0/0")
+                                 .arg(kAppPkg, kAppActivity, kDns);
+    Adb::shell(serial, QString("am start -a %1.STOP -n %2").arg(kAppPkg, kAppActivity), 15000);
+    sleepS(1.5);
+    Adb::shell(serial, startCmd, 20000);
+    const double t0 = nowS(), tEnd = t0 + 30;
+    bool tapped = false, ok = false, restarted = false;
     while (nowS() < tEnd) {
         if (portStatus(serial).value("connected").toBool()) {
             ok = true;
             break;
+        }
+        if (!restarted && nowS() - t0 > 14) {                // chưa nối → tắt app hẳn, bật lại 1 lần
+            restarted = true;
+            step("chưa nối → khởi động lại app gnirehtet");
+            Adb::shell(serial, QString("am force-stop %1").arg(kAppPkg), 15000);
+            sleepS(1.0);
+            Adb::shell(serial, startCmd, 20000);
+            continue;
         }
         if (autoVpn && !tapped && acceptVpnDialog(serial)) {
             step("đã bấm OK cho phép VPN");

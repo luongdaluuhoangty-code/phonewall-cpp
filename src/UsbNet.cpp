@@ -842,8 +842,22 @@ Outcome UsbNet::testNet(const QString &serial)
     const QString out = Adb::shell(serial, "printf 'HEAD / HTTP/1.0\\r\\nHost: www.google.com\\r\\n\\r\\n' | "
                                            "(toybox nc -w 6 www.google.com 80 || nc -w 6 www.google.com 80) 2>&1 | head -1", 20000);
     const int ms = int(QDateTime::currentMSecsSinceEpoch() - t0);
-    if (out.contains("HTTP/"))
-        return {true, QString("%1ms").arg(ms)};
+    if (out.contains("HTTP/")) {
+        // IP mà web thấy từ chính điện thoại → biết chắc máy có đi qua proxy hay không
+        const QString ipOut = Adb::shell(serial, "printf 'GET / HTTP/1.0\\r\\nHost: api.ipify.org\\r\\n\\r\\n' | "
+                                                 "(toybox nc -w 8 api.ipify.org 80 || nc -w 8 api.ipify.org 80) 2>&1 | tail -1", 20000);
+        const QString ip = QRegularExpression("\\d+\\.\\d+\\.\\d+\\.\\d+").match(ipOut).captured(0);
+        const QJsonObject st = portStatus(serial);
+        const QJsonValue pv = st.value("proxy");
+        const bool relayHasProxy = pv.isBool() ? pv.toBool() : !(pv.isNull() || pv.isUndefined());
+        QString extra = ip.isEmpty() ? QString(" · IP máy: ?") : " · IP máy: " + ip;
+        auto want = Tools::parseProxy(proxyRaw(serial));
+        if (want && !relayHasProxy)
+            extra += " ⚠ relay CHƯA nhận proxy (đi thẳng mạng PC)";
+        else if (!want)
+            extra += " (không proxy)";
+        return {true, QString("%1ms").arg(ms) + extra};
+    }
     const QString out2 = Adb::shell(serial, "ping -c 1 -W 3 www.google.com 2>&1 | head -1", 15000);
     const QJsonObject st = portStatus(serial);
     const QString err = st.value("err").toString();

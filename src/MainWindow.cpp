@@ -2959,12 +2959,13 @@ void MainWindow::exportAccounts()
     QStringList order = m_tiles.keys();
     order.sort();                                         // đúng số #n trên ô máy
     runBatch("📧 Đọc tài khoản", devs, [rows, mtx](Device *d) -> Outcome {
+        // lấy NGUYÊN dòng có "Account {" rồi tự tách name / type (mỗi bản Android ghi hơi khác nhau,
+        // vd thêm trường sau type → khuôn cứng cũ đọc sai, máy có Gmail mà bảng trống)
         const QString out = Adb::shell(d->serial,
-            "echo \"MODEL=$(getprop ro.product.model)\"; dumpsys account | grep -oE 'Account \\{name=[^,]+, type=[^}]+\\}'",
-            20000);
+            "echo \"MODEL=$(getprop ro.product.model)\"; dumpsys account | grep 'Account {'", 40000);
         Row r;
         QStringList google, other;
-        static const QRegularExpression acc("Account \\{name=([^,]+), type=([^}]+)\\}");
+        static const QRegularExpression acc("Account \\{\\s*name=([^,}]+)[^}]*?type=([^,}\\s]+)");
         auto it = acc.globalMatch(out);
         QSet<QString> seen;                               // dumpsys liệt kê 1 tài khoản nhiều lần (theo từng user / mục)
         while (it.hasNext()) {
@@ -2973,7 +2974,7 @@ void MainWindow::exportAccounts()
             if (seen.contains(type + "|" + name))
                 continue;
             seen.insert(type + "|" + name);
-            if (type == "com.google")
+            if (type.startsWith("com.google"))
                 google << name;
             else
                 other << QString("%1: %2").arg(type.section('.', -1), name);   // vd katana: 1000..., osp: ...
@@ -2982,6 +2983,12 @@ void MainWindow::exportAccounts()
         r.model = mm.hasMatch() ? mm.captured(1).trimmed() : QString();
         r.google = google.join("; ");
         r.other = other.join("; ");
+        if (google.isEmpty()) {                           // không thấy Gmail → lưu dữ liệu thô để kiểm tra
+            QDir().mkpath(QCoreApplication::applicationDirPath() + "/logs");
+            QFile f(QCoreApplication::applicationDirPath() + QString("/logs/taikhoan_%1.txt").arg(QString(d->serial).replace(':', '_')));
+            if (f.open(QIODevice::WriteOnly))
+                f.write(out.toUtf8());
+        }
         {
             std::lock_guard<std::mutex> l(*mtx);
             (*rows)[d->serial] = r;

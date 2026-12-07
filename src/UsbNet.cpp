@@ -200,6 +200,28 @@ void UsbNet::load()
         for (auto it = o.begin(); it != o.end(); ++it)
             m_state[it.key()] = it.value();
     }
+    // file dùng chung với bản Python → có thể 2 máy trùng 1 cổng (máy sau lấy proxy/mạng của máy trước).
+    // Giữ cổng cho máy đang dùng trước, máy trùng bỏ cổng → lần cấp sau nhận cổng mới.
+    QJsonObject slotMap = m_state.value("slots").toObject(), fixed;
+    QSet<int> used;
+    QStringList order;
+    for (const QJsonValue &v : m_state.value("wanted").toArray())
+        if (slotMap.contains(v.toString()))
+            order << v.toString();
+    for (auto it = slotMap.begin(); it != slotMap.end(); ++it)
+        if (!order.contains(it.key()))
+            order << it.key();
+    for (const QString &k : order) {
+        const int sl = slotMap.value(k).toInt(-1);
+        if (sl < 0 || used.contains(sl))
+            continue;
+        used.insert(sl);
+        fixed[k] = sl;
+    }
+    if (fixed.size() != slotMap.size()) {
+        m_state["slots"] = fixed;
+        save();
+    }
 }
 
 void UsbNet::save()
@@ -297,7 +319,7 @@ void UsbNet::writeRelayCfg()
         const QString key = QString::number(kBasePort + it.value().toInt());
         if (p)
             ports[key] = QJsonObject{{"type", p->type}, {"host", p->host}, {"port", p->port}, {"user", p->user}, {"pass", p->pass}};
-        else
+        else if (!ports.contains(key))                   // không để máy không proxy xoá proxy của máy cùng cổng
             ports[key] = QJsonValue::Null;
     }
     writeJson(relayCfgPath(), QJsonObject{{"ports", ports}, {"block_udp_with_proxy", true}}, false);
@@ -616,6 +638,8 @@ UsbNet::State UsbNet::deviceState(const QString &serial)
             const QString t = st.value("ptype").toString();
             pt = t == "socks5" ? " · SOCKS5" : t == "socks4" ? " · SOCKS4" : t == "http" ? " · HTTP" : "";
         }
+        if (!hasProxy && !proxyRaw(serial).isEmpty())
+            return {"error", "Đã cấp ⚠ CHƯA qua proxy (bấm Cấp lại)"};
         return {"ok", "Đã cấp" + pt};
     }
     return {"wait", "Đã cấp (chờ truy cập)"};

@@ -3003,8 +3003,11 @@ void MainWindow::exportAccounts()
         if (google.isEmpty()) {                           // vẫn không thấy Gmail → lưu dữ liệu thô của CẢ 2 nguồn
             QDir().mkpath(QCoreApplication::applicationDirPath() + "/logs");
             QFile f(QCoreApplication::applicationDirPath() + QString("/logs/taikhoan_%1.txt").arg(QString(d->serial).replace(':', '_')));
+            // + 80 dòng đầu "dumpsys account" NGUYÊN BẢN (không lọc) → thấy máy ghi tài khoản kiểu gì
+            const QString raw = Adb::shell(d->serial, "dumpsys account 2>&1 | head -n 80", 40000);
             if (f.open(QIODevice::WriteOnly))
-                f.write((out + "\n----- dumpsys content (com.google) -----\n" + out2).toUtf8());
+                f.write((out + "\n----- dumpsys content (com.google) -----\n" + out2
+                         + "\n----- dumpsys account (nguyên bản, 80 dòng đầu) -----\n" + raw).toUtf8());
         }
         {
             std::lock_guard<std::mutex> l(*mtx);

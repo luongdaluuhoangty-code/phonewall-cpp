@@ -2,6 +2,7 @@
 #include "MainWindow.h"
 #include "UsbNet.h"
 
+#include <QComboBox>
 #include <QDialogButtonBox>
 #include <QFile>
 #include <QFileDialog>
@@ -47,9 +48,15 @@ Android chỉ cho 1 VPN chạy.</p>
 <li>Cột <b>Mạng = Đã cấp</b>, cột <b>Kiểm tra = có mạng</b> là xong.</li></ol>
 <b>Proxy (mỗi máy 1 IP)</b><ol>
 <li><b>Nhập proxy</b> → mỗi dòng 1 proxy: <code>ip:port</code>, <code>ip:port:user:pass</code>, <code>user:pass@ip:port</code>,
-<code>socks5://...</code>. Ít proxy hơn máy thì quay vòng. Sửa 1 máy: bấm đúp ô Proxy.</li>
+<code>user:pass:ip:port</code>, ghi loại đầu dòng nếu biết: <code>http://</code> <code>socks5://</code> <code>socks4://</code>.
+Ít proxy hơn máy thì quay vòng. Sửa 1 máy: bấm đúp ô Proxy.</li>
 <li>Đổi proxy khi máy đang có mạng: áp dụng ngay, không cần cấp lại.</li>
-<li><b>Check proxy</b> → xem IP + tốc độ, tự nhận HTTP / SOCKS5. <b>Xoá proxy die</b> để bỏ proxy chết.</li></ol>)";
+<li><b>Check proxy</b> → xem IP + tốc độ, tự nhận HTTP / SOCKS5 / SOCKS4. <b>Xoá proxy die</b> để bỏ proxy chết.
+"proxy không trả lời" = proxy chết, hết hạn hoặc chưa whitelist IP của PC.</li></ol>
+<b>Cấp trực tiếp (không qua cáp)</b><ol>
+<li><b>Cấp trực tiếp → SocksDroid (máy chọn)</b>: điền proxy của dòng đó vào app SocksDroid trên máy.
+Máy đi mạng bằng WiFi/4G của chính nó. <b>Chỉ proxy SOCKS5</b>. Không bật ON — kiểm tra rồi bật tay.</li>
+<li>Máy đang dùng Mạng USB thì <b>Ngắt mạng</b> trước khi bật SocksDroid (Android chỉ cho 1 VPN).</li></ol>)";
 } // namespace
 
 // =====================================================================================
@@ -84,6 +91,7 @@ NetWindow::NetWindow(MainWindow *w) : m_wall(w), m_net(w->usbNet())
         {"Check proxy", [this] { checkSel(); }, "#e8f0fe"},
         {"Xoá proxy die", [this] { removeDead(); }, "#f8d7da"},
         {"Xoá proxy (máy chọn)", [this] { clearProxySel(); }, "#eeeeee"},
+        {"Cấp trực tiếp → SocksDroid (máy chọn)", [this] { directSel(); }, "#e1f5fe"},
         {"Kiểm tra mạng (máy chọn)", [this] { testSel(); }, "#e8f0fe"},
         {"Khởi động lại (máy chọn)", [this] {
              QList<Device *> devs;
@@ -391,18 +399,27 @@ void NetWindow::importProxy()
     dlg.setWindowTitle("Nhập proxy");
     dlg.resize(560, 420);
     auto *v = new QVBoxLayout(&dlg);
-    v->addWidget(new QLabel("Mỗi dòng 1 proxy: ip:port  ·  ip:port:user:pass  ·  user:pass@ip:port  ·  socks5://..."));
+    v->addWidget(new QLabel("Mỗi dòng 1 proxy: ip:port  ·  ip:port:user:pass  ·  user:pass@ip:port  ·  user:pass:ip:port  ·  "
+                            "http:// · socks5:// · socks4://..."));
     auto *edit = new QPlainTextEdit;
     edit->setPlaceholderText("Ví dụ (mỗi máy 1 dòng):\n200.229.24.103:19166:hoang123:hoang123\n"
                              "200.229.24.104:19167:hoang123:hoang123\n\n"
-                             "Cũng nhận: ip:port  ·  user:pass@ip:port  ·  socks5://ip:port:user:pass\n"
+                             "Cũng nhận: ip:port  ·  user:pass@ip:port  ·  ip:port@user:pass  ·  user:pass:ip:port\n"
+                             "Ghi loại ở đầu dòng nếu biết: http://...  socks5://...  socks4://...\n"
                              "và dòng cách nhau bằng dấu cách / tab / | (copy từ Excel)");
     v->addWidget(edit, 1);
     auto *h = new QHBoxLayout;
     auto *bfile = new QPushButton("Mở file .txt...");
     h->addWidget(bfile);
-    auto *socks = new QCheckBox("Là proxy SOCKS5");
-    h->addWidget(socks);
+    h->addWidget(new QLabel("Loại:"));
+    auto *ptype = new QComboBox;
+    ptype->addItem("Tự nhận (khi Check)", "http");
+    ptype->addItem("HTTP", "http");
+    ptype->addItem("SOCKS5", "socks5");
+    ptype->addItem("SOCKS4", "socks4");
+    ptype->setToolTip("Dòng có ghi sẵn http:// socks5:// socks4:// thì theo dòng đó.\n"
+                      "Không biết loại: để Tự nhận rồi bấm Check proxy — tool tự thử HTTP / SOCKS5 / SOCKS4 và ghi lại loại đúng.");
+    h->addWidget(ptype);
     auto *onlyEmpty = new QCheckBox("Chỉ điền máy chưa có proxy");
     h->addWidget(onlyEmpty);
     h->addStretch(1);
@@ -435,7 +452,7 @@ void NetWindow::importProxy()
     v->addWidget(bb);
     if (dlg.exec() != QDialog::Accepted)
         return;
-    const QString def = socks->isChecked() ? "socks5" : "http";
+    const QString def = ptype->currentData().toString();
     QList<Tools::Proxy> proxies;
     for (const QString &l : edit->toPlainText().split('\n'))
         if (auto p = Tools::parseProxy(l, def))
@@ -469,12 +486,10 @@ Outcome NetWindow::checkJob(const QString &s)
     QString ip, ptype;
     int ms = 0;
     Outcome r = UsbNet::checkProxy(*p, &ip, &ms, &ptype);
-    if (r.first && ptype != p->type) {                       // tự nhận loại proxy đúng (HTTP / SOCKS5)
-        QString raw = p->raw;
-        raw.remove("socks5://");
-        m_net->setProxy(s, ptype == "socks5" ? "socks5://" + raw : raw);
-    }
-    const QString txt = r.first ? QString("✔ %1 · %2ms%3").arg(ip).arg(ms).arg(ptype == "socks5" ? " · SOCKS5" : "")
+    if (r.first && ptype != p->type)                         // tự nhận loại proxy đúng (HTTP / SOCKS5 / SOCKS4)
+        m_net->setProxy(s, Tools::proxyRawAs(*p, ptype));
+    const QString tname = ptype == "socks5" ? " · SOCKS5" : ptype == "socks4" ? " · SOCKS4" : " · HTTP";
+    const QString txt = r.first ? QString("✔ %1 · %2ms%3").arg(ip).arg(ms).arg(tname)
                                 : "✘ DIE: " + r.second;
     QMetaObject::invokeMethod(qApp, [self, s, txt, ok = r.first] {
         if (!self)
@@ -496,6 +511,55 @@ void NetWindow::checkSel()
         return;
     }
     batch("Check proxy", sel, [this](const QString &s) { return checkJob(s); }, 30);   // check từ PC → nhiều cùng lúc
+}
+
+// Cấp proxy THẲNG trên điện thoại (không qua cáp/relay): điền vào SocksDroid, máy đi bằng WiFi/4G của chính nó.
+// SocksDroid chỉ chạy SOCKS5 → proxy HTTP/SOCKS4 thì báo, không điền bừa. KHÔNG bật ON (bạn kiểm tra rồi bật tay).
+Outcome NetWindow::directJob(const QString &s)
+{
+    auto p = Tools::parseProxy(m_net->proxyRaw(s));
+    if (!p)
+        return {false, "chưa có proxy"};
+    if (p->type != "socks5") {
+        QString ip, pt;
+        int ms = 0;
+        if (UsbNet::checkProxy(*p, &ip, &ms, &pt).first && pt != p->type) {   // chưa rõ loại → check để biết
+            m_net->setProxy(s, Tools::proxyRawAs(*p, pt));
+            p = Tools::parseProxy(m_net->proxyRaw(s));
+        }
+        if (!p || p->type != "socks5")
+            return {false, QString("proxy là %1 — SocksDroid chỉ nhận SOCKS5").arg(p && p->type == "socks4" ? "SOCKS4" : "HTTP")};
+    }
+    QPointer<NetWindow> self(this);
+    Outcome r = Tools::fillSocksDroid(s, *p, false, [self, s](const QString &m) {
+        QMetaObject::invokeMethod(qApp, [self, s, m] { if (self) self->setCell(s, C_TEST, "… " + m); }, Qt::QueuedConnection);
+    });
+    if (r.first) {
+        Tools::saveProxyAssignment(s, m_net->model(s), *p);
+        r.second = "đã điền SocksDroid " + p->host + ":" + QString::number(p->port) + " (chưa bật ON)";
+    }
+    return r;
+}
+
+void NetWindow::directSel(QStringList sel)
+{
+    if (sel.isEmpty())
+        sel = selected();
+    QStringList ok;
+    for (const QString &s : sel)
+        if (!m_net->proxyRaw(s).isEmpty())
+            ok << s;
+    if (ok.isEmpty()) {
+        m_wall->log("Các máy chọn chưa có proxy (bấm Nhập proxy trước)");
+        return;
+    }
+    if (ok.size() > 1 && QMessageBox::question(this, "Cấp trực tiếp",
+            QString("Điền proxy vào SocksDroid trên %1 máy?\n\n"
+                    "• Máy đi mạng bằng WiFi/4G của chính nó, không qua cáp.\n"
+                    "• Chỉ proxy SOCKS5 (SocksDroid không nhận HTTP).\n"
+                    "• Không bật ON — kiểm tra rồi bật tay.").arg(ok.size())) != QMessageBox::Yes)
+        return;
+    batch("Cấp trực tiếp (SocksDroid)", ok, [this](const QString &s) { return directJob(s); });
 }
 
 void NetWindow::removeDead()
@@ -546,6 +610,7 @@ void NetWindow::ctxMenu(const QPoint &pos)
     });
     m.addSeparator();
     m.addAction("Check proxy dòng này", this, [this, s] { batch("Check proxy", {s}, [this](const QString &x) { return checkJob(x); }); });
+    m.addAction("Cấp trực tiếp → điền vào SocksDroid", this, [this, s] { directSel({s}); });
     m.addAction("Xoá proxy dòng này", this, [this, s] {
         m_net->setProxy(s, "");
         m_checks.remove(s);

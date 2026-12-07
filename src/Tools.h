@@ -62,14 +62,15 @@ QString shQuote(const QString &s);
 
 // ---------------------------------------------------------------- proxy
 struct Proxy {
-    QString type = "http";     // http | socks5
+    QString type = "http";     // http | socks5 | socks4
     QString host;
     int port = 0;
     QString user, pass;
-    QString raw;               // dạng chuẩn để lưu: ip:port[:user:pass], socks5:// phía trước nếu SOCKS5
+    QString raw;               // dạng chuẩn để lưu: ip:port[:user:pass], socks5:// / socks4:// phía trước nếu là SOCKS
     bool valid() const { return !host.isEmpty() && port > 0; }
 };
 std::optional<Proxy> parseProxy(const QString &line, const QString &defaultType = "http");
+QString proxyRawAs(const Proxy &p, const QString &type);   // cùng proxy, đổi loại (http / socks5 / socks4)
 QList<Proxy> loadProxyFile(const QString &path, int *bad = nullptr);
 void saveProxyAssignment(const QString &serial, const QString &name, const Proxy &p);
 

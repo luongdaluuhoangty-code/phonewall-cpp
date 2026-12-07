@@ -60,7 +60,11 @@ std::unique_ptr<QTcpSocket> proxyConnect(const Tools::Proxy &p, const QString &h
         s->write(p.user.isEmpty() ? QByteArray("\x05\x01\x00", 3) : QByteArray("\x05\x02\x00\x02", 4));
         s->waitForBytesWritten(timeoutMs);
         QByteArray r = readN(2);
-        if (r.size() < 2 || r[0] != 5) {
+        if (r.size() < 2) {
+            *err = "proxy không trả lời (chết / chưa whitelist IP PC?)";
+            return nullptr;
+        }
+        if (r[0] != 5) {
             *err = "không phải SOCKS5";
             return nullptr;
         }
@@ -93,6 +97,27 @@ std::unique_ptr<QTcpSocket> proxyConnect(const Tools::Proxy &p, const QString &h
             n = l1.isEmpty() ? 0 : int(quint8(l1[0]));
         }
         readN(n + 2);
+    } else if (p.type == "socks4") {
+        // SOCKS4a: không có mật khẩu, user (nếu có) gửi làm userid
+        QByteArray req("\x04\x01", 2);
+        req += char((port >> 8) & 0xFF);
+        req += char(port & 0xFF);
+        req += QByteArray("\x00\x00\x00\x01", 4);
+        req += p.user.toUtf8() + QByteArray(1, 0) + host.toUtf8() + QByteArray(1, 0);
+        s->write(req);
+        const QByteArray r = readN(8);
+        if (r.size() < 8) {
+            *err = r.isEmpty() ? "proxy không trả lời (chết / chưa whitelist IP PC?)" : "không phải SOCKS4";
+            return nullptr;
+        }
+        if (r[0] != 0) {
+            *err = "không phải SOCKS4";
+            return nullptr;
+        }
+        if (quint8(r[1]) != 0x5A) {
+            *err = QString("SOCKS4 từ chối (mã %1)").arg(int(quint8(r[1])));
+            return nullptr;
+        }
     } else {
         QByteArray req = QString("CONNECT %1:%2 HTTP/1.1\r\nHost: %1:%2\r\n").arg(host).arg(port).toUtf8();
         if (!p.user.isEmpty())
@@ -110,7 +135,8 @@ std::unique_ptr<QTcpSocket> proxyConnect(const Tools::Proxy &p, const QString &h
             return nullptr;
         }
         if (!line.contains(" 200")) {
-            *err = line.isEmpty() ? QString("không phải proxy HTTP") : line.left(40);
+            *err = head.isEmpty() ? QString("proxy không trả lời (chết / chưa whitelist IP PC?)")
+                 : !line.startsWith("HTTP/") ? QString("không phải proxy HTTP") : line.left(40);
             return nullptr;
         }
     }
@@ -238,10 +264,12 @@ void UsbNet::writeRelayCfg()
 
 Outcome UsbNet::checkProxy(const Tools::Proxy &proxy, QString *ip, int *ms, QString *ptype, int timeoutMs)
 {
+    // thử loại đang ghi trước, sai loại thì tự dò các loại còn lại (HTTP / SOCKS5 / SOCKS4)
     QStringList types{proxy.type};
-    if (!proxy.raw.startsWith("socks5://"))
-        types << (proxy.type == "http" ? "socks5" : "http");      // tự dò loại proxy
-    QString lastErr = "lỗi";
+    for (const QString &t : {QString("http"), QString("socks5"), QString("socks4")})
+        if (!types.contains(t))
+            types << t;
+    QString lastErr = "lỗi", firstErr;
     *ptype = proxy.type;
     for (const QString &t : types) {
         Tools::Proxy p = proxy;
@@ -252,10 +280,14 @@ Outcome UsbNet::checkProxy(const Tools::Proxy &proxy, QString *ip, int *ms, QStr
             auto s = proxyConnect(p, host, 80, timeoutMs, &err);
             if (!s) {
                 lastErr = err;
+                if (firstErr.isEmpty())
+                    firstErr = err;
                 if (err.contains("user:pass")) {
                     *ptype = t;
                     return {false, err};
                 }
+                if (err.startsWith("không kết nối được") || err == "hết thời gian")
+                    return {false, err};                          // không mở được cổng → loại nào cũng vậy
                 break;
             }
             s->write(QString("GET / HTTP/1.1\r\nHost: %1\r\nUser-Agent: curl/8\r\nConnection: close\r\n\r\n").arg(host).toUtf8());
@@ -274,6 +306,8 @@ Outcome UsbNet::checkProxy(const Tools::Proxy &proxy, QString *ip, int *ms, QStr
             lastErr = "trả lời lạ";
         }
     }
+    if (lastErr.startsWith("không phải") && !firstErr.isEmpty())
+        lastErr = firstErr + " (đã thử HTTP / SOCKS5 / SOCKS4)";
     return {false, lastErr};
 }
 
@@ -509,7 +543,7 @@ UsbNet::State UsbNet::deviceState(const QString &serial)
                                 (pv.isString() && pv.toString().isEmpty()));
         if (hasProxy) {
             const QString t = st.value("ptype").toString();
-            pt = t == "socks5" ? " · SOCKS5" : t == "http" ? " · HTTP" : "";
+            pt = t == "socks5" ? " · SOCKS5" : t == "socks4" ? " · SOCKS4" : t == "http" ? " · HTTP" : "";
         }
         return {"ok", "Đã cấp" + pt};
     }

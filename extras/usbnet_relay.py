@@ -160,6 +160,17 @@ async def open_upstream(host, port, proxy):
             if n is None:
                 n = (await _readexactly(reader, 1))[0]
             await _readexactly(reader, n + 2)
+        elif proxy.get("type") == "socks4":   # SOCKS4a: không mật khẩu, user gửi làm userid
+            writer.write(b"\x04\x01" + struct.pack("!H", port) + b"\x00\x00\x00\x01"
+                         + user.encode() + b"\x00" + host.encode() + b"\x00")
+            try:
+                r = await asyncio.wait_for(_readexactly(reader, 8), HANDSHAKE_TIMEOUT)
+            except asyncio.TimeoutError:
+                raise ProxyError("proxy không trả lời kiểu SOCKS4", switchable=True)
+            if r[0] != 0:
+                raise ProxyError("không phải proxy SOCKS4", switchable=True)
+            if r[1] != 0x5A:
+                raise ProxyError(f"SOCKS4 từ chối (mã {r[1]})")
         else:  # HTTP CONNECT
             req = f"CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n"
             if user:
@@ -601,7 +612,7 @@ class Relay:
         key = (proxy["host"], int(proxy["port"]))
         first = self.learned.get(key, proxy.get("type") or "http")
         err = None
-        for t in (first, "socks5" if first == "http" else "http"):
+        for t in [first] + [x for x in ("http", "socks5", "socks4") if x != first]:
             try:
                 rw = await open_upstream(host, port, dict(proxy, type=t))
                 self.learned[key] = t
@@ -612,7 +623,7 @@ class Relay:
                 if not e.switchable:
                     raise
         # thử cả HTTP lẫn SOCKS5 đều bị ngắt → gần như chắc chắn proxy chết / chưa whitelist IP PC
-        raise ProxyError(f"{err} (đã thử HTTP và SOCKS5) — proxy chết, hết hạn hoặc chưa whitelist IP của PC")
+        raise ProxyError(f"{err} (đã thử HTTP, SOCKS5, SOCKS4) — proxy chết, hết hạn hoặc chưa whitelist IP của PC")
 
     def port_stats(self, port):
         return self.stats.setdefault(port, {"up": 0, "down": 0, "last_ok": 0, "last_err": 0, "err": "",

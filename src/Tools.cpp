@@ -670,30 +670,39 @@ static std::optional<Proxy> parseProxyLine(QString line, const QString &defaultT
 {
     Proxy p;
     p.type = defaultType;
-    QRegularExpressionMatch m = QRegularExpression("^(socks5h?|socks4|socks|https?)://",
+    QRegularExpressionMatch m = QRegularExpression("^(socks5h?|socks4a?|socks|https?)://",
                                                    QRegularExpression::CaseInsensitiveOption).match(line);
     if (m.hasMatch()) {
-        p.type = m.captured(1).toLower().startsWith("socks") ? "socks5" : "http";
+        const QString t = m.captured(1).toLower();
+        p.type = t.startsWith("socks4") ? "socks4" : t.startsWith("socks") ? "socks5" : "http";
         line = line.mid(m.capturedLength());
     }
+    auto isPort = [](const QString &x) { return QRegularExpression("^\\s*\\d{1,5}\\s*$").match(x).hasMatch(); };
+    auto isHost = [](const QString &x) {
+        return QRegularExpression("^\\s*(\\d{1,3}(\\.\\d{1,3}){3}|[A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+)\\s*$").match(x).hasMatch();
+    };
     QString host, port, user, pw;
     const QStringList parts = line.split(':');
-    bool digits = parts.size() >= 2 && QRegularExpression("^\\s*\\d+\\s*$").match(parts[1]).hasMatch();
-    if (parts.size() >= 4 && digits) {
-        host = parts[0];
-        port = parts[1];
-        user = parts[2];
-        pw = parts.mid(3).join(':');
-    } else if (parts.size() == 2 && !line.contains('@')) {
-        host = parts[0];
-        port = parts[1];
-    } else if (line.contains('@') &&
-               QRegularExpression("^[^@:\\s]+:\\d+$").match(line.section('@', -1).trimmed()).hasMatch()) {
-        const QString cred = line.section('@', 0, -2), hp = line.section('@', -1).trimmed();
-        user = cred.section(':', 0, 0);
-        pw = cred.section(':', 1);
-        host = hp.section(':', 0, -2);
-        port = hp.section(':', -1);
+    if (line.contains('@')) {
+        const QString a = line.section('@', 0, -2).trimmed(), b = line.section('@', -1).trimmed();
+        const QStringList bp = b.split(':'), ap = a.split(':');
+        if (bp.size() == 2 && isHost(bp[0]) && isPort(bp[1])) {            // user:pass@host:port
+            host = bp[0]; port = bp[1];
+            user = a.section(':', 0, 0); pw = a.section(':', 1);
+        } else if (ap.size() == 2 && isHost(ap[0]) && isPort(ap[1])) {     // host:port@user:pass
+            host = ap[0]; port = ap[1];
+            user = b.section(':', 0, 0); pw = b.section(':', 1);
+        } else {
+            return std::nullopt;
+        }
+    } else if (parts.size() == 2 && isPort(parts[1])) {                    // host:port
+        host = parts[0]; port = parts[1];
+    } else if (parts.size() >= 4 && isPort(parts[1])) {                    // host:port:user:pass
+        host = parts[0]; port = parts[1];
+        user = parts[2]; pw = parts.mid(3).join(':');
+    } else if (parts.size() >= 4 && isPort(parts.last()) && isHost(parts[parts.size() - 2])) {   // user:pass:host:port
+        host = parts[parts.size() - 2]; port = parts.last();
+        user = parts[0]; pw = parts.mid(1, parts.size() - 3).join(':');
     } else {
         return std::nullopt;
     }
@@ -708,9 +717,16 @@ static std::optional<Proxy> parseProxyLine(QString line, const QString &defaultT
     p.user = user.trimmed();
     p.pass = pw.trimmed();
     p.raw = QString("%1:%2").arg(host).arg(pn) + (p.user.isEmpty() ? QString() : QString(":%1:%2").arg(p.user, p.pass));
-    if (p.type == "socks5")
-        p.raw = "socks5://" + p.raw;
+    if (p.type != "http")
+        p.raw = p.type + "://" + p.raw;
     return p;
+}
+
+QString proxyRawAs(const Proxy &p, const QString &type)
+{
+    QString raw = p.raw;
+    raw.remove(QRegularExpression("^[a-z0-9]+://"));
+    return type == "http" ? raw : type + "://" + raw;
 }
 
 std::optional<Proxy> parseProxy(const QString &text, const QString &defaultType)

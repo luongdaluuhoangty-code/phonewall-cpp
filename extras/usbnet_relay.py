@@ -685,7 +685,7 @@ class Relay:
                                  listening=p not in self.listen_err, listen_err=self.listen_err.get(p, ""),
                                  proxy=bool(self.proxies.get(p)),
                                  ptype=self._ptype(p))
-        data = {"pid": os.getpid(), "time": now, "ports": ports}
+        data = {"pid": os.getpid(), "time": now, "config": self.config_path, "ports": ports}
         tmp = f"{self.status_path}.tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as f:

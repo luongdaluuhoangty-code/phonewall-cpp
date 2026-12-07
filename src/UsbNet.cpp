@@ -300,7 +300,7 @@ void UsbNet::writeRelayCfg()
         else
             ports[key] = QJsonValue::Null;
     }
-    writeJson(dir() + "/usbnet_relay_config.json", QJsonObject{{"ports", ports}, {"block_udp_with_proxy", true}}, false);
+    writeJson(relayCfgPath(), QJsonObject{{"ports", ports}, {"block_udp_with_proxy", true}}, false);
 }
 
 Outcome UsbNet::checkProxy(const Tools::Proxy &proxy, QString *ip, int *ms, QString *ptype, int timeoutMs)
@@ -427,9 +427,23 @@ bool UsbNet::relayAlive(int shard)
     return !st.isEmpty() && nowS() - st.value("time").toDouble() < 15;
 }
 
+// File cấu hình riêng của PhoneWall: bản Python cũ ghi đè usbnet_relay_config.json (chỉ có proxy của nó)
+// → relay mất proxy, máy đi thẳng mạng PC.
+QString UsbNet::relayCfgPath() const { return dir() + "/usbnet_relay_config_pw.json"; }
+
+// relay đang chạy có phải do PhoneWall bật (đọc đúng file cấu hình của PhoneWall) không
+bool UsbNet::relayOurs(int shard)
+{
+    if (!relayAlive(shard))
+        return false;
+    QString c = readStatus(shard).value("config").toString();
+    c.replace('\\', '/');
+    return c.compare(relayCfgPath(), Qt::CaseInsensitive) == 0;
+}
+
 Outcome UsbNet::startRelay(int shard)
 {
-    if (relayAlive(shard))
+    if (relayOurs(shard))
         return {true, ""};
     // 5 máy cấp song song cùng gọi vào đây: không khoá thì mỗi luồng bật 1 relay và luồng sau tắt relay của luồng trước
     QMutexLocker startLock(&m_relayStartMtx);
@@ -437,8 +451,10 @@ Outcome UsbNet::startRelay(int shard)
         QMutexLocker l(&m_mtx);
         m_stCache.remove(shard);
     }
-    if (relayAlive(shard))
+    if (relayOurs(shard))
         return {true, ""};
+    if (relayAlive(shard))
+        m_log(QString("🌐 Relay %1 đang chạy là bản cũ / của tool khác (không có proxy của PhoneWall) → bật lại").arg(shard + 1));
     const QString script = dir() + "/usbnet_relay.py";
     if (!QFileInfo::exists(script))
         return {false, "thiếu file usbnet_relay.py cạnh PhoneWall.exe"};
@@ -455,7 +471,7 @@ Outcome UsbNet::startRelay(int shard)
     QProcess p;
     p.setProgram(py.first());
     p.setArguments(py.mid(1) + QStringList{script, "--ports", QString("%1-%2").arg(a).arg(b), "--config",
-                                           dir() + "/usbnet_relay_config.json", "--status", status});
+                                           relayCfgPath(), "--status", status});
     p.setWorkingDirectory(dir());
     p.setStandardOutputFile(logFile, QIODevice::Append);
     p.setStandardErrorFile(logFile, QIODevice::Append);

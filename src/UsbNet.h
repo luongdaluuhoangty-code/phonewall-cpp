@@ -1,5 +1,5 @@
 // UsbNet.h — "Mạng USB": cấp mạng cho điện thoại qua cáp USB, mỗi máy 1 proxy riêng.
-// Dùng chung file với bản Python (usbnet.json, usbnet_relay_config.json, usbnet_status_N.json).
+// Dùng chung usbnet.json với bản Python; cấu hình relay dùng file RIÊNG usbnet_relay_config_pw.json.
 // Relay (usbnet_relay.py) chạy thành TIẾN TRÌNH RIÊNG bằng Python: lỗi/bận mạng không làm giật phần xem máy,
 // tắt PhoneWall máy vẫn có mạng.
 #pragma once
@@ -55,6 +55,8 @@ private:
     QJsonObject readStatus(int shard);
     QJsonObject portStatus(const QString &serial);
     bool relayAlive(int shard);
+    bool relayOurs(int shard);
+    QString relayCfgPath() const;
     Outcome startRelay(int shard);
     Outcome waitOnline(const QString &serial, const LogFn &step, int tries = 3);
     Outcome installApp(const QString &serial, const LogFn &step);

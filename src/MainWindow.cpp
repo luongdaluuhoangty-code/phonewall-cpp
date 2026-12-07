@@ -3069,8 +3069,16 @@ void MainWindow::exportAccounts()
 void MainWindow::setFocusAux(Device *d)
 {
     stopFocusAux();
-    if (!d || !m_focus->view() || nowMs() < m_auxOffUntil)
+    if (!d || !m_focus->view())
         return;
+    if (nowMs() < m_auxOffUntil) {                      // máy không mở được luồng phụ → nâng nét luồng chính NGAY
+        ScreenView *v = m_focus->view();
+        const int ls = std::max({v->width(), v->height(), m_focus->width(), m_focus->height() - 90});
+        const Quality want = forSerial(d->serial, autoTier(ls, int(m_devices.size())));
+        if (want != d->quality())
+            d->restart(want);
+        return;
+    }
     ScreenView *fv = m_focus->view();
     // khung vừa tạo chưa giãn hết cỡ (mới ~160x280) → lấy cỡ cả khung lớn, nếu không sẽ mở luồng 320p → mờ
     const int fw = std::max(fv->width(), m_focus->width() - 10), fh = std::max(fv->height(), m_focus->height() - 90);
@@ -3083,7 +3091,35 @@ void MainWindow::setFocusAux(Device *d)
     m_focusAux = aux;
     m_focusAuxSince = nowMs();
     fv->setAuxSource(aux);                              // tới khi có hình nét: vẫn hiện hình từ luồng chính
-    connect(aux, &Device::logLine, this, [this, d](const QString &t) { log(label(d) + " [khung lớn]: " + t); });
+    // luồng phụ rớt khi CHƯA có hình nét → bỏ luồng phụ, nâng nét luồng chính NGAY (cách cũ) + ghi lý do từ log server
+    QPointer<Device> g0(aux);
+    connect(aux, &Device::logLine, this, [this, d, g0](const QString &t) {
+        if (!g0 || m_focusAux != g0.data())
+            return;
+        if (m_focus->view() && m_focus->view()->auxLive()) {
+            log(label(d) + " [khung lớn]: " + t);
+            return;
+        }
+        QString why;
+        QFile f(QCoreApplication::applicationDirPath() + QString("/logs/scrcpy_%1_khunglon.log")
+                                                            .arg(QString(d->serial).replace(':', '_')));
+        if (f.open(QIODevice::ReadOnly)) {
+            QStringList lines = QString::fromUtf8(f.readAll()).split('\n', Qt::SkipEmptyParts);
+            QStringList keep;
+            for (int i = lines.size() - 1; i >= 0 && keep.size() < 3; --i)
+                if (lines[i].contains("ERROR") || lines[i].contains("Exception") || lines[i].contains("WARN"))
+                    keep.prepend(lines[i].trimmed().left(160));
+            why = keep.join(" | ");
+        }
+        log(label(d) + " [khung lớn] không mở được luồng nét (" + t + ")" + (why.isEmpty() ? QString() : " — server: " + why)
+            + " → nâng nét luồng chính");
+        m_auxOffUntil = nowMs() + 5 * 60 * 1000;          // máy này không mở được 2 phiên → 5 phút dùng cách cũ
+        stopFocusAux();
+        if (m_devices.values().contains(d) && m_focus->view()) {
+            const int ls = std::max(m_focus->view()->width(), m_focus->view()->height());
+            d->restart(forSerial(d->serial, autoTier(ls, int(m_devices.size()))));
+        }
+    });
     aux->start();
     // báo 1 lần khi khung lớn đã nét (để biết luồng phụ chạy)
     QPointer<Device> guard(aux);

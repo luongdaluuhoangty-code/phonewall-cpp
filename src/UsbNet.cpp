@@ -950,14 +950,17 @@ QString UsbNet::connIssues(const QString &serial)
         parts << QString("⚠ %1 đích TCP lỗi (%2)").arg(fails.size()).arg(f.join("; "));
     }
     const QJsonArray udp = st.value("udp_blocked").toArray();
-    if (!udp.isEmpty()) {
+    {
         QStringList u;
         for (const QJsonValue &v : udp) {
             const QJsonArray a = v.toArray();
+            if (a.at(0).toString().endsWith(":123"))     // NTP (đồng bộ giờ của Android) — không liên quan game
+                continue;
             if (u.size() < 4)
                 u << QString("%1 ×%2").arg(a.at(0).toString()).arg(a.at(1).toInt());
         }
-        parts << QString("⚠ app gửi UDP bị chặn vì có proxy (%1) → game cần UDP thì proxy HTTP không chạy được").arg(u.join("; "));
+        if (!u.isEmpty())
+            parts << QString("⚠ app gửi UDP bị chặn vì có proxy (%1) → game cần UDP thì proxy HTTP không chạy được").arg(u.join("; "));
     }
     QStringList ok;
     for (const QJsonValue &v : st.value("ok_ports").toArray())

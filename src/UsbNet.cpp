@@ -934,6 +934,39 @@ Outcome UsbNet::disconnect(const QString &serial)
     return {true, "đã ngắt mạng USB"};
 }
 
+// Kết nối của app/game bị lỗi trong 10 phút gần nhất (relay ghi lại): TCP bị proxy từ chối / hết giờ, UDP bị chặn.
+QString UsbNet::connIssues(const QString &serial)
+{
+    const QJsonObject st = portStatus(serial);
+    QStringList parts;
+    const QJsonArray fails = st.value("fails").toArray();
+    if (!fails.isEmpty()) {
+        QStringList f;
+        for (const QJsonValue &v : fails) {
+            const QJsonArray a = v.toArray();
+            if (f.size() < 4)
+                f << QString("%1 ×%2: %3").arg(a.at(0).toString()).arg(a.at(1).toInt()).arg(a.at(2).toString());
+        }
+        parts << QString("⚠ %1 đích TCP lỗi (%2)").arg(fails.size()).arg(f.join("; "));
+    }
+    const QJsonArray udp = st.value("udp_blocked").toArray();
+    if (!udp.isEmpty()) {
+        QStringList u;
+        for (const QJsonValue &v : udp) {
+            const QJsonArray a = v.toArray();
+            if (u.size() < 4)
+                u << QString("%1 ×%2").arg(a.at(0).toString()).arg(a.at(1).toInt());
+        }
+        parts << QString("⚠ app gửi UDP bị chặn vì có proxy (%1) → game cần UDP thì proxy HTTP không chạy được").arg(u.join("; "));
+    }
+    QStringList ok;
+    for (const QJsonValue &v : st.value("ok_ports").toArray())
+        ok << QString::number(v.toInt());
+    if (!ok.isEmpty() && !parts.isEmpty())
+        parts << "cổng nối được: " + ok.join(",");
+    return parts.join(" · ");
+}
+
 Outcome UsbNet::testNet(const QString &serial)
 {
     const qint64 t0 = QDateTime::currentMSecsSinceEpoch();
@@ -954,6 +987,11 @@ Outcome UsbNet::testNet(const QString &serial)
             extra += " ⚠ relay CHƯA nhận proxy (đi thẳng mạng PC)";
         else if (!want)
             extra += " (không proxy)";
+        const QString iss = connIssues(serial);
+        if (!iss.isEmpty())
+            extra += " · " + iss;
+        else
+            extra += " · không có kết nối lỗi trong 10 phút";
         return {true, QString("%1ms").arg(ms) + extra};
     }
     const QString out2 = Adb::shell(serial, "ping -c 1 -W 3 www.google.com 2>&1 | head -1", 15000);

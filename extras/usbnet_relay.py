@@ -291,6 +291,7 @@ class TcpConn:
         except (ProxyError, OSError, asyncio.TimeoutError) as e:
             msg = str(e) if isinstance(e, ProxyError) else (
                 "hết thời gian kết nối" if isinstance(e, asyncio.TimeoutError) else f"lỗi mạng ({e.__class__.__name__})")
+            self.client.relay.note_fail(self.client.port, f"{host}:{self.dport}", msg)
             if isinstance(e, ProxyError) or proxy:
                 self.client.relay.note_error(self.client.port, msg)
             if self.state != "closed":
@@ -299,7 +300,7 @@ class TcpConn:
         if self.state == "closed":
             self.writer.close()
             return
-        self.client.relay.note_ok(self.client.port)
+        self.client.relay.note_ok(self.client.port, self.dport)
         self.state = "syn_ack_sent"
         self.send_flags(SYN | ACK)
         self.snd_nxt = (self.snd_nxt + 1) & 0xFFFFFFFF
@@ -552,6 +553,8 @@ class Client:
                 return
             proxy = self.relay.proxy_for(self.port)
             if dport == 443 or (proxy and self.relay.block_udp_with_proxy):
+                if dport != 443:                  # ghi lại: game dùng UDP mà bị chặn → biết lý do không vào được
+                    self.relay.note_udp_blocked(self.port, f"{_ip_str(dst)}:{dport}")
                 return                            # chặn QUIC / UDP khi có proxy → app tự dùng TCP qua proxy
             key = (src, sport, dst, dport)
             u = self.udp.get(key)
@@ -603,6 +606,9 @@ class Relay:
         self.stats = {}
         self.listen_err = {}
         self.learned = {}           # (host, port proxy) -> "http" | "socks5" đã nhận ra
+        self.fails = {}             # port -> {"ip:cổng": [số lần, lỗi, lúc]}  kết nối TCP của app bị lỗi
+        self.udp_blocked = {}       # port -> {"ip:cổng": [số gói, lúc]}       UDP bị chặn vì có proxy
+        self.ok_ports = {}          # port -> {cổng đích: lúc}                 cổng đích đã nối được
         self._cfg_mtime = None
 
     async def connect_via(self, host, port, proxy):
@@ -632,8 +638,35 @@ class Relay:
     def proxy_for(self, port):
         return self.proxies.get(port)
 
-    def note_ok(self, port):
-        self.port_stats(port)["last_ok"] = time.time()
+    def note_ok(self, port, dport=None):
+        now = time.time()
+        self.port_stats(port)["last_ok"] = now
+        if dport is not None:
+            self.ok_ports.setdefault(port, {})[dport] = now
+
+    def note_fail(self, port, dest, msg):
+        d = self.fails.setdefault(port, {})
+        n = d.get(dest, [0])[0] + 1
+        d[dest] = [n, msg, time.time()]
+        if len(d) > 40:                          # giữ 40 đích gần nhất
+            for k in sorted(d, key=lambda k: d[k][2])[:len(d) - 40]:
+                del d[k]
+
+    def note_udp_blocked(self, port, dest):
+        d = self.udp_blocked.setdefault(port, {})
+        n = d.get(dest, [0])[0] + 1
+        d[dest] = [n, time.time()]
+        if len(d) > 40:
+            for k in sorted(d, key=lambda k: d[k][1])[:len(d) - 40]:
+                del d[k]
+
+    def recent_issues(self, port, now, window=600):
+        fails = sorted(([k, v[0], v[1], int(now - v[2])] for k, v in self.fails.get(port, {}).items()
+                        if now - v[2] < window), key=lambda x: x[3])[:10]
+        udp = sorted(([k, v[0], int(now - v[1])] for k, v in self.udp_blocked.get(port, {}).items()
+                      if now - v[1] < window), key=lambda x: x[2])[:10]
+        okp = sorted(int(k) for k, t in self.ok_ports.get(port, {}).items() if now - t < window)
+        return fails, udp, okp
 
     def note_error(self, port, msg):
         st = self.port_stats(port)
@@ -681,7 +714,9 @@ class Relay:
         for p in self.ports:
             st = self.port_stats(p)
             c = self.clients.get(p)
+            fails, udp, okp = self.recent_issues(p, now)
             ports[str(p)] = dict(st, connected=bool(c), conns=len(c.tcp) if c else 0,
+                                 fails=fails, udp_blocked=udp, ok_ports=okp,
                                  listening=p not in self.listen_err, listen_err=self.listen_err.get(p, ""),
                                  proxy=bool(self.proxies.get(p)),
                                  ptype=self._ptype(p))

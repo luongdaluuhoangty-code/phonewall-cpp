@@ -44,6 +44,7 @@ public:
     Outcome quickRestore(const QString &serial);  // chỉ chạy lại adb reverse, chờ ≤10s app tự nối lại
     Outcome disconnect(const QString &serial);
     Outcome testNet(const QString &serial);
+    QString connIssues(const QString &serial);   // kết nối app/game bị lỗi gần đây (relay ghi)
     QString model(const QString &serial);
     QStringList needReconnect(const QSet<QString> &online);
 

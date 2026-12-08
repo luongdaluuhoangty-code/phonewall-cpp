@@ -26,6 +26,7 @@ QStringList listDevicesCached(int maxAgeMs = 1500);
 int portOf(const QString &serial);
 void setLogger(std::function<void(const QString &)> fn);   // báo lên khung log của PhoneWall
 qint64 lastMassDropMs();                          // lúc gần nhất mất hết máy cùng lúc (adb server khởi động lại)
-QString versionInfo();                            // "đường dẫn · Version x.y.z"
+QString versionInfo();
+void setDropInfo(std::function<QString()> fn);    // thông tin kèm khi rớt hàng loạt (máy đang mở phiên)                            // "đường dẫn · Version x.y.z"
 
 } // namespace Adb

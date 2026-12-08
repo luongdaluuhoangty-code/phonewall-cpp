@@ -53,6 +53,11 @@ void uiLog(const QString &msg)
 }
 
 std::atomic<qint64> g_massDropMs{0};
+std::function<QString()> &dropInfo()      // hàm-static: an toàn khi file khác đăng ký lúc khởi tạo tĩnh
+{
+    static std::function<QString()> f;
+    return f;
+}
 const qint64 g_appStart = QDateTime::currentMSecsSinceEpoch();   // lúc mở PhoneWall
 int g_lastCount = 0;
 
@@ -122,6 +127,8 @@ void setLogger(std::function<void(const QString &)> fn)
 }
 
 qint64 lastMassDropMs() { return g_massDropMs; }
+
+void setDropInfo(std::function<QString()> fn) { dropInfo() = std::move(fn); }
 
 QString versionInfo()
 {
@@ -283,6 +290,8 @@ QStringList listDevices()
                               "mà USB ngắt hết máy cùng lúc (hub mất nguồn / Windows tắt USB tiết kiệm điện) hoặc máy chuyển 'offline'. "
                               "PhoneWall tự nối lại khi máy hiện lại. adb devices: %3")
                           .arg(before).arg(out.size()).arg(lst.left(1500)));
+                if (dropInfo())
+                    uiLog(dropInfo()() + " → 2 phút tới mở phiên TỪNG MÁY (chậm) để tránh rớt lặp lại");
                 logProcesses();
             }
         }

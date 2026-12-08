@@ -7,6 +7,7 @@
 #include <QDateTime>
 #include <QDir>
 #include <QFileInfo>
+#include <QHash>
 #include <QProcess>
 #include <QRandomGenerator>
 
@@ -27,26 +28,57 @@ enum { DEV_MSG_CLIPBOARD = 0, DEV_MSG_ACK_CLIPBOARD = 1, DEV_MSG_UHID = 2 };
 
 std::atomic<bool> g_gpuAllowed{false};      // giải mã bằng card đồ hoạ: mặc định TẮT (driver lỗi có thể làm tắt app)
 
-// Tối đa 3 máy mở phiên cùng lúc (10 máy cắm lại không làm nghẽn USB/adb)
+// Tối đa 3 máy mở phiên cùng lúc (10 máy cắm lại không làm nghẽn USB/adb).
+// Vừa rớt hết máy cùng lúc (USB ngắt) → 2 phút sau đó mở TỪNG MÁY, cách nhau 1.5 giây, tránh rớt lặp lại.
 std::mutex g_launchMtx;
 std::condition_variable g_launchCv;
 int g_launching = 0;
+QHash<QString, qint64> g_launchSerials;      // máy đang mở phiên → lúc bắt đầu
+QHash<QString, qint64> g_launchRecent;       // máy mở phiên xong / lỗi gần đây → lúc kết thúc
+
+bool slowLaunch() { return QDateTime::currentMSecsSinceEpoch() - Adb::lastMassDropMs() < 120000; }
+
 struct LaunchSlot {
-    LaunchSlot()
+    QString serial;
+    explicit LaunchSlot(const QString &s) : serial(s)
     {
         std::unique_lock<std::mutex> l(g_launchMtx);
-        g_launchCv.wait(l, [] { return g_launching < 3; });
+        while (!g_launchCv.wait_for(l, std::chrono::milliseconds(500), [] { return g_launching < (slowLaunch() ? 1 : 3); })) {
+        }
         ++g_launching;
+        g_launchSerials[serial] = QDateTime::currentMSecsSinceEpoch();
+        if (slowLaunch()) {
+            l.unlock();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+        }
     }
     ~LaunchSlot()
     {
         {
             std::lock_guard<std::mutex> l(g_launchMtx);
             --g_launching;
+            g_launchSerials.remove(serial);
+            g_launchRecent[serial] = QDateTime::currentMSecsSinceEpoch();
         }
-        g_launchCv.notify_one();
+        g_launchCv.notify_all();
     }
 };
+
+// Báo kèm khi rớt hàng loạt: máy nào đang / vừa mở phiên (máy hay có mặt = nghi làm hub USB reset)
+const bool g_dropInfoReg = (Adb::setDropInfo([] {
+    std::lock_guard<std::mutex> l(g_launchMtx);
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    QStringList cur, rec;
+    for (auto it = g_launchSerials.begin(); it != g_launchSerials.end(); ++it)
+        cur << it.key();
+    for (auto it = g_launchRecent.begin(); it != g_launchRecent.end(); ++it)
+        if (now - it.value() < 5000 && !g_launchSerials.contains(it.key()))
+            rec << it.key();
+    cur.sort();
+    rec.sort();
+    return QString("Máy đang mở phiên lúc rớt: %1 · vừa mở xong/lỗi trong 5 giây trước: %2")
+        .arg(cur.isEmpty() ? "(không)" : cur.join(", "), rec.isEmpty() ? "(không)" : rec.join(", "));
+}), true);
 
 void sleepMs(int ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
 qint64 nowMs() { return QDateTime::currentMSecsSinceEpoch(); }
@@ -274,7 +306,7 @@ void Device::launch()
     vidH = 0;
     std::unique_ptr<LaunchSlot> slot;                   // chỉ giữ suất lúc MỞ phiên
     if (!aux)
-        slot = std::make_unique<LaunchSlot>();          // luồng khung lớn được ưu tiên: không xếp hàng sau 40 máy
+        slot = std::make_unique<LaunchSlot>(serial);          // luồng khung lớn được ưu tiên: không xếp hàng sau 40 máy
     setPhase(QStringLiteral("đang mở phiên"));
     const QString dir = QCoreApplication::applicationDirPath();
     const QString serverFile = dir + "/scrcpy-server";

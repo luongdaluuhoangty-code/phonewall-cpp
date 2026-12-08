@@ -53,6 +53,7 @@ void uiLog(const QString &msg)
 }
 
 std::atomic<qint64> g_massDropMs{0};
+const qint64 g_appStart = QDateTime::currentMSecsSinceEpoch();   // lúc mở PhoneWall
 int g_lastCount = 0;
 
 // Ghi các adb.exe đang chạy (đường dẫn, lúc bật, lệnh) + các python đang chạy → biết tool nào bật lại / tắt adb.
@@ -63,11 +64,17 @@ void logProcesses()
         QProcess p;
         Adb::hideWindow(p);
         p.start("powershell", {"-NoProfile", "-Command",
-                               "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'adb.exe' -or $_.Name -like 'python*' -or $_.Name -eq 'py.exe' } | "
-                               "ForEach-Object { $_.Name + ' PID ' + $_.ProcessId + ' bật lúc ' + $_.CreationDate.ToString('HH:mm:ss') + ': ' + $_.ExecutablePath + '  [' + $_.CommandLine + ']' }"});
+                               // adb mọi tên (HD-Adb, nox_adb, adb của phần mềm khác...), python, scrcpy, phần mềm điện thoại
+                               // + tiến trình đang NGHE cổng 5030-5070 (adb server lạ) → tìm ai giành máy USB
+                               "$l = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -ge 5030 -and $_.LocalPort -le 5070 });"
+                               "$lp = @($l | ForEach-Object { $_.OwningProcess });"
+                               "Get-CimInstance Win32_Process | Where-Object { $_.Name -match 'adb|python|^py\\.exe|scrcpy|vysor|sidesync|smartswitch|xiaowei|toolclick|coord|airdroid|mobizen|apowersoft|wondershare|droid' -or ($lp -contains $_.ProcessId -and $_.Name -ne 'svchost.exe') } | "
+                               "ForEach-Object { $id = $_.ProcessId; $ports = ($l | Where-Object { $_.OwningProcess -eq $id } | ForEach-Object { $_.LocalPort }) -join ',';"
+                               " $_.Name + ' PID ' + $id + ' bật lúc ' + $(if ($_.CreationDate) { $_.CreationDate.ToString('HH:mm:ss') } else { '?' }) + $(if ($ports) { ' NGHE cổng ' + $ports } else { '' }) + ': ' + $_.ExecutablePath + '  [' + $_.CommandLine + ']' }"});
         if (p.waitForFinished(15000)) {
             const QString o = QString::fromLocal8Bit(p.readAllStandardOutput()).trimmed();
-            uiLog("Tiến trình adb/python đang chạy trên PC (adb server = dòng có 'fork-server', giờ bật = lúc server khởi động lại):\n" +
+            uiLog("Tiến trình adb/python/phần mềm điện thoại đang chạy trên PC (adb server = dòng có 'fork-server'; "
+                  "chương trình nào khác cũng có adb / NGHE cổng 50xx = đang GIÀNH máy USB với PhoneWall → tắt nó):\n" +
                   (o.isEmpty() ? QString("(không có)") : o) +
                   "\nPhoneWall dùng: " + Adb::exe() + " — mọi tool phải dùng CÙNG 1 file adb.exe và KHÔNG được kill-server / taskkill adb");
         }
@@ -96,6 +103,10 @@ void checkServerRestart(const QByteArray &outErr)
     for (const QString &l : t.split('\n'))
         if (l.contains("match") || l.contains("daemon") || l.contains("killing"))
             line += l.trimmed() + " | ";
+    if (!mismatch && now - g_appStart < 30000) {   // vừa mở PhoneWall, chưa có server → tự bật: bình thường
+        uiLog("adb server chưa chạy → PhoneWall đã bật adb server (máy sẽ hiện dần trong ~30-60 giây)");
+        return;
+    }
     uiLog(mismatch ? "⚠ ADB KHÁC PHIÊN BẢN đang tranh server 5037 (tool khác dùng adb.exe khác) → mọi máy rớt: " + line
                    : "⚠ adb server 5037 vừa bị TẮT rồi bật lại (có tool khác kill-server / dùng adb khác phiên bản) → mọi máy rớt: " + line);
     logProcesses();

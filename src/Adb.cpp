@@ -11,6 +11,7 @@
 #include <QMap>
 #include <QMutex>
 #include <QProcess>
+#include <QRegularExpression>
 
 #include <atomic>
 #include <thread>
@@ -213,6 +214,8 @@ QString shell(const QString &serial, const QString &cmd, int timeoutMs)
 QStringList listDevices()
 {
     QStringList out;
+    bool answered = false;
+    QString raw;
     for (int port : kScanPorts) {
         if (port != 5037 && !Net::isAdbServer(port))
             continue;                                   // không tự bật server mới tranh máy
@@ -221,6 +224,11 @@ QStringList listDevices()
             logAdbError(QString("adb -P %1 devices lỗi: %2 → thử lại").arg(port).arg(r.text().left(300)));
             r = run(QString(), {"-P", QString::number(port), "devices"}, 15000);   // server đang khởi động lại
         }
+        if (QString::fromUtf8(r.out).contains("List of devices"))
+            answered = true;
+        else if (port == 5037)
+            logAdbError(QString("adb devices vẫn lỗi sau khi thử lại: %1 → giữ danh sách cũ").arg(r.text().left(300)));
+        raw += QString::fromUtf8(r.out + r.err).trimmed();
         const QStringList lines = QString::fromUtf8(r.out).split('\n');
         for (int i = 1; i < lines.size(); ++i) {
             const QStringList parts = lines[i].simplified().split(' ');
@@ -230,6 +238,23 @@ QStringList listDevices()
                 g_ports[parts[0]] = port;
             }
         }
+    }
+    if (!answered) {
+        // adb treo / lỗi: KHÔNG coi là 0 máy (nếu không mọi máy tưởng bị rút cáp) → giữ danh sách cũ
+        const qint64 now = QDateTime::currentMSecsSinceEpoch();
+        bool warn = false;
+        {
+            QMutexLocker l(&g_loggerMutex);
+            if (now - g_lastWarn >= 20000) {
+                g_lastWarn = now;
+                warn = true;
+            }
+        }
+        if (warn)
+            uiLog("⚠ adb server 5037 KHÔNG TRẢ LỜI (treo > 20 giây) → giữ danh sách máy cũ, không báo rút cáp. Lỗi: " + raw.left(200));
+        QMutexLocker lock(&g_cacheMutex);
+        g_cacheTime = now;                              // không hỏi dồn dập khi adb đang treo
+        return g_cache;
     }
     {
         QMutexLocker l(&g_loggerMutex);
@@ -241,8 +266,12 @@ QStringList listDevices()
             if (now - g_lastWarn >= 20000) {
                 g_lastWarn = now;
                 l.unlock();
-                uiLog(QString("⚠ adb server 5037 vừa khởi động lại / bị tắt: mất %1 → %2 máy CÙNG LÚC (không phải rút cáp). "
-                              "PhoneWall tự nối lại khi máy hiện lại.").arg(before).arg(out.size()));
+                QString lst = raw;
+                lst.replace(QRegularExpression("\\s*\\n\\s*"), " | ");
+                uiLog(QString("⚠ adb báo mất %1 → %2 máy CÙNG LÚC. Nếu dòng 'fork-server' bên dưới bật từ trước → adb server KHÔNG bị tắt, "
+                              "mà USB ngắt hết máy cùng lúc (hub mất nguồn / Windows tắt USB tiết kiệm điện) hoặc máy chuyển 'offline'. "
+                              "PhoneWall tự nối lại khi máy hiện lại. adb devices: %3")
+                          .arg(before).arg(out.size()).arg(lst.left(1500)));
                 logProcesses();
             }
         }

@@ -612,6 +612,17 @@ class Relay:
         self._cfg_mtime = None
 
     async def connect_via(self, host, port, proxy):
+        """Như _connect_via_once; proxy báo lỗi tạm (502/503/504 — proxy chưa tới được đích) → thử lại tối đa 2 lần."""
+        for attempt in range(3):
+            try:
+                return await self._connect_via_once(host, port, proxy)
+            except ProxyError as e:
+                if attempt < 2 and any(c in str(e) for c in (" 502", " 503", " 504")):
+                    await asyncio.sleep(0.5 + attempt)
+                    continue
+                raise
+
+    async def _connect_via_once(self, host, port, proxy):
         """Kết nối qua proxy; tự nhận proxy là HTTP hay SOCKS5 (nhớ lại cho lần sau)."""
         if not proxy:
             return await open_upstream(host, port, None)

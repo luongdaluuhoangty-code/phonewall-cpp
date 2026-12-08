@@ -96,6 +96,7 @@ void logProcesses()
         QProcess p;
         Adb::hideWindow(p);
         p.start("powershell", {"-NoProfile", "-Command",
+                               "[Console]::OutputEncoding = [Text.Encoding]::UTF8;"
                                // adb mọi tên (HD-Adb, nox_adb, adb của phần mềm khác...), python, scrcpy, phần mềm điện thoại
                                // + tiến trình đang NGHE cổng 5030-5070 (adb server lạ) → tìm ai giành máy USB
                                "$l = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue | Where-Object { $_.LocalPort -ge 5030 -and $_.LocalPort -le 5070 });"
@@ -104,11 +105,38 @@ void logProcesses()
                                "ForEach-Object { $id = $_.ProcessId; $ports = ($l | Where-Object { $_.OwningProcess -eq $id } | ForEach-Object { $_.LocalPort }) -join ',';"
                                " $_.Name + ' PID ' + $id + ' bật lúc ' + $(if ($_.CreationDate) { $_.CreationDate.ToString('HH:mm:ss') } else { '?' }) + $(if ($ports) { ' NGHE cổng ' + $ports } else { '' }) + ': ' + $_.ExecutablePath + '  [' + $_.CommandLine + ']' }"});
         if (p.waitForFinished(15000)) {
-            const QString o = QString::fromLocal8Bit(p.readAllStandardOutput()).trimmed();
+            const QString o = QString::fromUtf8(p.readAllStandardOutput()).trimmed();
             uiLog("Tiến trình adb/python/phần mềm điện thoại đang chạy trên PC (adb server = dòng có 'fork-server'; "
                   "chương trình nào khác cũng có adb / NGHE cổng 50xx = đang GIÀNH máy USB với PhoneWall → tắt nó):\n" +
                   (o.isEmpty() ? QString("(không có)") : o) +
                   "\nPhoneWall dùng: " + Adb::exe() + " — mọi tool phải dùng CÙNG 1 file adb.exe và KHÔNG được kill-server / taskkill adb");
+        }
+#endif
+    }).detach();
+}
+
+// Lúc rớt hàng loạt: Windows còn thấy điện thoại không + sự kiện cắm/rút thiết bị 2 phút gần đây.
+// Windows cũng mất máy / có sự kiện cắm lại USB = USB reset (hub, cổng, nguồn, driver USB).
+// Windows vẫn thấy máy mà adb không = lỗi driver ADB / adb.
+void logUsbState()
+{
+    std::thread([] {
+#ifdef _WIN32
+        QProcess p;
+        Adb::hideWindow(p);
+        p.start("powershell", {"-NoProfile", "-Command",
+                               "[Console]::OutputEncoding = [Text.Encoding]::UTF8;"
+            "$d = @(Get-PnpDevice -PresentOnly -ErrorAction SilentlyContinue | Where-Object { $_.FriendlyName -match 'ADB|Android|SAMSUNG Mobile|Galaxy|SC-02K|SCV38|SM-G' });"
+            "'Windows đang thấy ' + $d.Count + ' thiết bị điện thoại/ADB (' + (($d | Group-Object Status | ForEach-Object { $_.Name + ':' + $_.Count }) -join ', ') + ')';"
+            "$e = @(Get-WinEvent -FilterHashtable @{LogName='Microsoft-Windows-Kernel-PnP/Configuration'; StartTime=(Get-Date).AddMinutes(-2)} -ErrorAction SilentlyContinue);"
+            "'Sự kiện thiết bị Windows 2 phút qua: ' + $e.Count;"
+            "$e | Select-Object -First 12 | ForEach-Object { '  ' + $_.TimeCreated.ToString('HH:mm:ss') + ' #' + $_.Id + ' ' + (($_.Message -split [char]10)[0]).Trim() + ' ' + $(if ($_.Properties.Count) { $_.Properties[0].Value } else { '' }) };"
+            "$u = @(Get-WinEvent -FilterHashtable @{LogName='System'; StartTime=(Get-Date).AddMinutes(-2)} -ErrorAction SilentlyContinue | Where-Object { $_.ProviderName -match 'USB|Kernel-PnP|Kernel-Power' });"
+            "$u | Select-Object -First 8 | ForEach-Object { '  System ' + $_.TimeCreated.ToString('HH:mm:ss') + ' ' + $_.ProviderName + ' #' + $_.Id + ': ' + (($_.Message -split [char]10)[0]).Trim() }"});
+        if (p.waitForFinished(25000)) {
+            const QString o = QString::fromUtf8(p.readAllStandardOutput()).trimmed();
+            uiLog("USB phía Windows lúc rớt (có sự kiện 'USB\\VID_04E8...' = Windows thấy máy bị rút/cắm lại = USB reset, không phải adb):\n" +
+                  (o.isEmpty() ? QString("(không đọc được)") : o));
         }
 #endif
     }).detach();
@@ -321,6 +349,7 @@ QStringList listDevices()
                 if (dropInfo())
                     uiLog(dropInfo()() + " → 2 phút tới mở phiên TỪNG MÁY (chậm) để tránh rớt lặp lại");
                 const QString dis = recentDisrupts(30000);
+                logUsbState();
                 uiLog("Lệnh adb gây ngắt do PhoneWall chạy trong 30 giây trước: " +
                       (dis.isEmpty() ? QString("(không có → KHÔNG phải do PhoneWall; tắt thử toolclick / Coord / tool Python xem còn rớt không)") : dis));
                 logProcesses();

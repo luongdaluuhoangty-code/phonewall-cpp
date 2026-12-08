@@ -611,6 +611,16 @@ MainWindow::MainWindow()
     m_netAuto = QSettings("PhoneWall", "PhoneWall").value("net_auto_reconnect", "true").toString() == "true";
     buildUi();
     m_net = new UsbNet([this](const QString &m) { logAsync(m); });
+    {
+        QPointer<MainWindow> self(this);
+        Adb::setLogger([self](const QString &m) {
+            QMetaObject::invokeMethod(qApp, [self, m] { if (self) self->log(m); }, Qt::QueuedConnection);
+        });
+        std::thread([self] {                            // ghi rõ adb.exe + phiên bản đang dùng
+            const QString v = Adb::versionInfo();
+            QMetaObject::invokeMethod(qApp, [self, v] { if (self) self->log("adb: " + v); }, Qt::QueuedConnection);
+        }).detach();
+    }
     m_groups = Groups::load();
     reloadGroupCombo();
 

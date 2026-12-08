@@ -3,6 +3,7 @@
 #include <QByteArray>
 #include <QString>
 #include <QStringList>
+#include <functional>
 
 class QProcess;
 
@@ -23,5 +24,7 @@ QString shell(const QString &serial, const QString &cmd, int timeoutMs = 20000);
 QStringList listDevices();                        // quét server chung 5037 (một adb server duy nhất)
 QStringList listDevicesCached(int maxAgeMs = 1500);
 int portOf(const QString &serial);
+void setLogger(std::function<void(const QString &)> fn);   // báo lên khung log của PhoneWall
+QString versionInfo();                            // "đường dẫn · Version x.y.z"
 
 } // namespace Adb

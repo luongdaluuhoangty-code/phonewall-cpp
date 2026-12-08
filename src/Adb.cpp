@@ -12,6 +12,9 @@
 #include <QMutex>
 #include <QProcess>
 
+#include <atomic>
+#include <thread>
+
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -36,9 +39,75 @@ void logAdbError(const QString &msg)
     if (f.open(QIODevice::Append | QIODevice::Text))
         f.write((QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss ") + msg + "\n").toUtf8());
 }
+std::function<void(const QString &)> g_logger;
+QMutex g_loggerMutex;
+qint64 g_lastWarn = 0;
+
+void uiLog(const QString &msg)
+{
+    logAdbError(msg);
+    QMutexLocker l(&g_loggerMutex);
+    if (g_logger)
+        g_logger(msg);
+}
+
+// adb server 5037 bị tắt/bật lại → mọi máy rớt cùng lúc. Ghi rõ lý do + các adb.exe đang chạy (đường dẫn)
+// để biết tool nào dùng adb khác phiên bản / kill-server.
+void checkServerRestart(const QByteArray &outErr)
+{
+    const QString t = QString::fromUtf8(outErr);
+    const bool mismatch = t.contains("doesn't match this client") || t.contains("does not match this client");
+    const bool restarted = t.contains("daemon not running") || t.contains("daemon started successfully") ||
+                           t.contains("starting now at");
+    if (!mismatch && !restarted)
+        return;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    {
+        QMutexLocker l(&g_loggerMutex);
+        if (now - g_lastWarn < 20000)
+            return;
+        g_lastWarn = now;
+    }
+    QString line;
+    for (const QString &l : t.split('\n'))
+        if (l.contains("match") || l.contains("daemon") || l.contains("killing"))
+            line += l.trimmed() + " | ";
+    uiLog(mismatch ? "⚠ ADB KHÁC PHIÊN BẢN đang tranh server 5037 (tool khác dùng adb.exe khác) → mọi máy rớt: " + line
+                   : "⚠ adb server 5037 vừa bị TẮT rồi bật lại (có tool khác kill-server / dùng adb khác phiên bản) → mọi máy rớt: " + line);
+    std::thread([] {
+#ifdef _WIN32
+        QProcess p;
+        Adb::hideWindow(p);
+        p.start("powershell", {"-NoProfile", "-Command",
+                               "Get-CimInstance Win32_Process -Filter \"name='adb.exe'\" | "
+                               "ForEach-Object { 'PID ' + $_.ProcessId + ': ' + $_.ExecutablePath + '  [' + $_.CommandLine + ']' }"});
+        if (p.waitForFinished(15000)) {
+            const QString o = QString::fromLocal8Bit(p.readAllStandardOutput()).trimmed();
+            uiLog("adb.exe đang chạy trên PC:\n" + (o.isEmpty() ? QString("(không có)") : o) +
+                  "\nPhoneWall dùng: " + Adb::exe() + " — mọi tool phải dùng CÙNG 1 file adb.exe (C:/platform-tools/adb.exe)");
+        }
+#endif
+    }).detach();
+}
 } // namespace
 
 namespace Adb {
+
+void setLogger(std::function<void(const QString &)> fn)
+{
+    QMutexLocker l(&g_loggerMutex);
+    g_logger = std::move(fn);
+}
+
+QString versionInfo()
+{
+    Result r = run(QString(), {"version"}, 10000);
+    QString v;
+    for (const QString &l : r.text().split('\n'))
+        if (l.startsWith("Android Debug Bridge") || l.startsWith("Version") || l.startsWith("Installed as"))
+            v += " · " + l.trimmed();
+    return exe() + (v.isEmpty() ? " · (không đọc được phiên bản: " + r.text().left(120) + ")" : v);
+}
 
 QString exe()
 {
@@ -120,6 +189,7 @@ Result run(const QString &serial, const QStringList &args, int timeoutMs)
     r.code = p.exitCode();
     r.out = p.readAllStandardOutput();
     r.err = p.readAllStandardError();
+    checkServerRestart(r.err + r.out);
     return r;
 }
 

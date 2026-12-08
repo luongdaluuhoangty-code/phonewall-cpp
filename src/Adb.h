@@ -25,6 +25,7 @@ QStringList listDevices();                        // quét server chung 5037 (m�
 QStringList listDevicesCached(int maxAgeMs = 1500);
 int portOf(const QString &serial);
 void setLogger(std::function<void(const QString &)> fn);   // báo lên khung log của PhoneWall
+qint64 lastMassDropMs();                          // lúc gần nhất mất hết máy cùng lúc (adb server khởi động lại)
 QString versionInfo();                            // "đường dẫn · Version x.y.z"
 
 } // namespace Adb

@@ -1113,7 +1113,12 @@ void MainWindow::applyScan(const QStringList &rawSerials)
             log(QString("Copy từ %1: %2").arg(label(d), text.left(40)));
         });
         connect(d, &Device::inputDropped, this, [this, d](const QString &r) { onInputDropped(d, r); });
-        connect(d, &Device::logLine, this, [this, d](const QString &t) { log(label(d) + ": " + t); });
+        connect(d, &Device::logLine, this, [this, d](const QString &t) {
+            // adb server khởi động lại → đã báo 1 dòng chung, không in lại cho từng máy
+            if (t.startsWith(QStringLiteral("adb không thấy máy")) && nowMs() - Adb::lastMassDropMs() < 60000)
+                return;
+            log(label(d) + ": " + t);
+        });
         m_devices[s] = d;
         auto *t = new Tile(d, this);
         t->view->setFixedWidthMode(m_size->value());

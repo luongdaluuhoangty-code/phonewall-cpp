@@ -51,6 +51,29 @@ void uiLog(const QString &msg)
         g_logger(msg);
 }
 
+std::atomic<qint64> g_massDropMs{0};
+int g_lastCount = 0;
+
+// Ghi các adb.exe đang chạy (đường dẫn, lúc bật, lệnh) + các python đang chạy → biết tool nào bật lại / tắt adb.
+void logProcesses()
+{
+    std::thread([] {
+#ifdef _WIN32
+        QProcess p;
+        Adb::hideWindow(p);
+        p.start("powershell", {"-NoProfile", "-Command",
+                               "Get-CimInstance Win32_Process | Where-Object { $_.Name -eq 'adb.exe' -or $_.Name -like 'python*' -or $_.Name -eq 'py.exe' } | "
+                               "ForEach-Object { $_.Name + ' PID ' + $_.ProcessId + ' bật lúc ' + $_.CreationDate.ToString('HH:mm:ss') + ': ' + $_.ExecutablePath + '  [' + $_.CommandLine + ']' }"});
+        if (p.waitForFinished(15000)) {
+            const QString o = QString::fromLocal8Bit(p.readAllStandardOutput()).trimmed();
+            uiLog("Tiến trình adb/python đang chạy trên PC (adb server = dòng có 'fork-server', giờ bật = lúc server khởi động lại):\n" +
+                  (o.isEmpty() ? QString("(không có)") : o) +
+                  "\nPhoneWall dùng: " + Adb::exe() + " — mọi tool phải dùng CÙNG 1 file adb.exe và KHÔNG được kill-server / taskkill adb");
+        }
+#endif
+    }).detach();
+}
+
 // adb server 5037 bị tắt/bật lại → mọi máy rớt cùng lúc. Ghi rõ lý do + các adb.exe đang chạy (đường dẫn)
 // để biết tool nào dùng adb khác phiên bản / kill-server.
 void checkServerRestart(const QByteArray &outErr)
@@ -74,20 +97,7 @@ void checkServerRestart(const QByteArray &outErr)
             line += l.trimmed() + " | ";
     uiLog(mismatch ? "⚠ ADB KHÁC PHIÊN BẢN đang tranh server 5037 (tool khác dùng adb.exe khác) → mọi máy rớt: " + line
                    : "⚠ adb server 5037 vừa bị TẮT rồi bật lại (có tool khác kill-server / dùng adb khác phiên bản) → mọi máy rớt: " + line);
-    std::thread([] {
-#ifdef _WIN32
-        QProcess p;
-        Adb::hideWindow(p);
-        p.start("powershell", {"-NoProfile", "-Command",
-                               "Get-CimInstance Win32_Process -Filter \"name='adb.exe'\" | "
-                               "ForEach-Object { 'PID ' + $_.ProcessId + ': ' + $_.ExecutablePath + '  [' + $_.CommandLine + ']' }"});
-        if (p.waitForFinished(15000)) {
-            const QString o = QString::fromLocal8Bit(p.readAllStandardOutput()).trimmed();
-            uiLog("adb.exe đang chạy trên PC:\n" + (o.isEmpty() ? QString("(không có)") : o) +
-                  "\nPhoneWall dùng: " + Adb::exe() + " — mọi tool phải dùng CÙNG 1 file adb.exe (C:/platform-tools/adb.exe)");
-        }
-#endif
-    }).detach();
+    logProcesses();
 }
 } // namespace
 
@@ -98,6 +108,8 @@ void setLogger(std::function<void(const QString &)> fn)
     QMutexLocker l(&g_loggerMutex);
     g_logger = std::move(fn);
 }
+
+qint64 lastMassDropMs() { return g_massDropMs; }
 
 QString versionInfo()
 {
@@ -216,6 +228,22 @@ QStringList listDevices()
                 out << parts[0];
                 QMutexLocker lock(&g_mutex);
                 g_ports[parts[0]] = port;
+            }
+        }
+    }
+    {
+        QMutexLocker l(&g_loggerMutex);
+        const int before = g_lastCount;
+        g_lastCount = out.size();
+        if (before >= 3 && out.size() <= before / 4) {
+            const qint64 now = QDateTime::currentMSecsSinceEpoch();
+            g_massDropMs = now;
+            if (now - g_lastWarn >= 20000) {
+                g_lastWarn = now;
+                l.unlock();
+                uiLog(QString("⚠ adb server 5037 vừa khởi động lại / bị tắt: mất %1 → %2 máy CÙNG LÚC (không phải rút cáp). "
+                              "PhoneWall tự nối lại khi máy hiện lại.").arg(before).arg(out.size()));
+                logProcesses();
             }
         }
     }

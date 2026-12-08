@@ -170,7 +170,7 @@ QString freeRelayPorts(int first, int last)
         tl.start("tasklist", {"/FI", QString("PID eq %1").arg(pid), "/FO", "CSV", "/NH"});
         tl.waitForFinished(5000);
         const QString name = QString::fromLocal8Bit(tl.readAllStandardOutput()).section(',', 0, 0).remove('"').trimmed();
-        if (name.toLower().startsWith("python") || name.toLower() == "py.exe" || name.isEmpty()) {
+        if (name.toLower().startsWith("python") || name.toLower() == "py.exe") {   // không rõ tên → KHÔNG tắt
             QProcess k;
             Adb::hideWindow(k);
             k.start("taskkill", {"/PID", QString::number(pid), "/T", "/F"});
@@ -595,6 +595,15 @@ void UsbNet::stopRelays()
         if (!st.isEmpty() && st.value("pid").toDouble() > 0)
             pids.insert(qint64(st.value("pid").toDouble()));
         for (qint64 pid : pids) {
+            // PID cũ trong file trạng thái có thể đã bị Windows cấp cho tiến trình khác (vd. adb server)
+            // → chỉ tắt khi đúng là python, không thì tắt nhầm adb = mọi máy rớt.
+            QProcess tl;
+            Adb::hideWindow(tl);
+            tl.start("tasklist", {"/FI", QString("PID eq %1").arg(pid), "/FO", "CSV", "/NH"});
+            tl.waitForFinished(5000);
+            const QString name = QString::fromLocal8Bit(tl.readAllStandardOutput()).section(',', 0, 0).remove('"').trimmed().toLower();
+            if (!(name.startsWith("python") || name == "py.exe"))
+                continue;
             QProcess k;
             Adb::hideWindow(k);
             k.start("taskkill", {"/PID", QString::number(pid), "/T", "/F"});

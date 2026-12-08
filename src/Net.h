@@ -110,14 +110,22 @@ inline bool sendAll(sock_t s, const char *buf, int n)
     return true;
 }
 
-// Cổng có adb server đang nghe không (không tự bật server mới).
+// Cổng có adb server đang nghe không (hỏi host:version, chờ tối đa 600ms; không tự bật server mới).
+// Chỉ kết nối thôi chưa đủ: cổng có thể bị chương trình khác chiếm (vd. svchost ở 5040) → treo.
 inline bool portOpen(int port)
 {
     sock_t s = connectLocal(port);
     if (s == SOCK_INVALID)
         return false;
+    setRecvTimeout(s, 600);
+    const char req[] = "000chost:version";
+    bool ok = false;
+    if (sendAll(s, req, 16)) {
+        char buf[4];
+        ok = recvAll(s, buf, 4) && std::memcmp(buf, "OKAY", 4) == 0;
+    }
     closeSock(s);
-    return true;
+    return ok;
 }
 
 // Cổng có đúng là adb server không? (Windows có dịch vụ CDPSvc chiếm cổng 5040 → không phải adb)

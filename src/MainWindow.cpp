@@ -2421,7 +2421,9 @@ void MainWindow::netStartup()
             UsbNet *net = m_net;
             QPointer<MainWindow> self(this);
             std::thread([net, s, self] {
-                Outcome r = net->connect(s, true, false, [](const QString &) {});
+                Outcome r = net->quickRestore(s);       // thử nhanh: chỉ đặt lại adb reverse
+                if (!r.first)
+                    r = net->connect(s, true, false, [](const QString &) {});   // không được → cấp lại đầy đủ
                 if (self)
                     self->logAsync(QString("🌐 %1: %2 %3").arg(Names::get(s).isEmpty() ? s : Names::get(s), r.first ? "✔" : "✘", r.second));
             }).detach();

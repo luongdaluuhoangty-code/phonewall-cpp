@@ -860,6 +860,36 @@ Outcome UsbNet::connect(const QString &serial, bool autoVpn, bool testAfter, con
     return done({t.first, (t.first ? "có mạng · " : "đã cấp mạng, nhưng ") + t.second});
 }
 
+// Máy đã cấp rồi mà relay báo mất kết nối (thường do adb server khởi động lại → mất reverse):
+// chỉ cần đặt lại adb reverse, app VPN trên máy tự nối lại. Không cài lại / không bật lại VPN.
+Outcome UsbNet::quickRestore(const QString &serial)
+{
+    if (!wanted(serial))
+        return {false, "máy chưa cấp"};
+    {
+        QMutexLocker l(&m_mtx);
+        if (m_busy.contains(serial))
+            return {false, "đang cấp rồi"};
+        m_busy.insert(serial);
+    }
+    auto done = [&](Outcome r) {
+        QMutexLocker l(&m_mtx);
+        m_busy.remove(serial);
+        return r;
+    };
+    const int port = kBasePort + slot(serial);
+    Adb::Result rr = Adb::run(serial, {"reverse", "localabstract:gnirehtet", QString("tcp:%1").arg(port)}, 15000);
+    if (rr.code != 0)
+        return done({false, "adb reverse lỗi: " + rr.text().left(100)});
+    const double tEnd = nowS() + 10;
+    while (nowS() < tEnd) {
+        if (portStatus(serial).value("connected").toBool())
+            return done({true, QString("đã nối lại (adb reverse cổng %1)").arg(port)});
+        sleepS(0.8);
+    }
+    return done({false, "adb reverse xong nhưng app chưa nối lại relay"});
+}
+
 Outcome UsbNet::disconnect(const QString &serial)
 {
     {

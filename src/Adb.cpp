@@ -53,6 +53,33 @@ void uiLog(const QString &msg)
 }
 
 std::atomic<qint64> g_massDropMs{0};
+// lệnh adb làm máy ngắt kết nối (PhoneWall chạy) — in ra khi rớt hàng loạt để biết có phải do chính PhoneWall
+struct Disrupt { qint64 t; QString serial, cmd; };
+QList<Disrupt> g_disrupts;
+QMutex g_disruptMutex;
+
+void noteDisrupt(const QString &serial, const QStringList &args)
+{
+    static const QStringList kCmds = {"tcpip", "usb", "reconnect", "disconnect", "kill-server", "start-server", "reboot", "root", "unroot"};
+    if (args.isEmpty() || !kCmds.contains(args.first()))
+        return;
+    QMutexLocker l(&g_disruptMutex);
+    g_disrupts.append({QDateTime::currentMSecsSinceEpoch(), serial, args.join(' ')});
+    while (g_disrupts.size() > 50)
+        g_disrupts.removeFirst();
+}
+
+QString recentDisrupts(qint64 withinMs)
+{
+    QMutexLocker l(&g_disruptMutex);
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    QStringList out;
+    for (const Disrupt &d : g_disrupts)
+        if (now - d.t < withinMs)
+            out << QString("%1s trước: adb %2%3").arg((now - d.t) / 1000).arg(d.serial.isEmpty() ? QString() : "-s " + d.serial + " ").arg(d.cmd);
+    return out.join("; ");
+}
+
 std::function<QString()> &dropInfo()      // hàm-static: an toàn khi file khác đăng ký lúc khởi tạo tĩnh
 {
     static std::function<QString()> f;
@@ -204,6 +231,7 @@ void hideWindow(QProcess &p)
 Result run(const QString &serial, const QStringList &args, int timeoutMs)
 {
     Result r;
+    noteDisrupt(serial, args);
     QProcess p;
     hideWindow(p);
     p.start(exe(), base(serial) + args);
@@ -292,6 +320,9 @@ QStringList listDevices()
                           .arg(before).arg(out.size()).arg(lst.left(1500)));
                 if (dropInfo())
                     uiLog(dropInfo()() + " → 2 phút tới mở phiên TỪNG MÁY (chậm) để tránh rớt lặp lại");
+                const QString dis = recentDisrupts(30000);
+                uiLog("Lệnh adb gây ngắt do PhoneWall chạy trong 30 giây trước: " +
+                      (dis.isEmpty() ? QString("(không có → KHÔNG phải do PhoneWall; tắt thử toolclick / Coord / tool Python xem còn rớt không)") : dis));
                 logProcesses();
             }
         }

@@ -41,6 +41,7 @@ public:
     bool wanted(const QString &serial);
     QStringList wantedList();
     Outcome connect(const QString &serial, bool autoVpn, bool testAfter, const LogFn &step);
+    Outcome quickRestore(const QString &serial);  // chỉ chạy lại adb reverse, chờ ≤10s app tự nối lại
     Outcome disconnect(const QString &serial);
     Outcome testNet(const QString &serial);
     QString model(const QString &serial);

@@ -1,4 +1,4 @@
-// Adb.h — gọi adb.exe (cùng adb với toolclick/bản Python), quét máy trên nhiều cổng adb server.
+// Adb.h — gọi adb.exe (cùng adb với toolclick/bản Python), dùng MỘT adb server chung ở cổng 5037.
 #pragma once
 #include <QByteArray>
 #include <QString>
@@ -20,7 +20,7 @@ QStringList base(const QString &serial);          // [-P cổng] -s serial
 void hideWindow(QProcess &p);                     // không bật cửa sổ đen
 Result run(const QString &serial, const QStringList &args, int timeoutMs = 20000);
 QString shell(const QString &serial, const QString &cmd, int timeoutMs = 20000);
-QStringList listDevices();                        // quét 5037 + 5039..5043 (chỉ cổng đang có server)
+QStringList listDevices();                        // quét server chung 5037 (một adb server duy nhất)
 QStringList listDevicesCached(int maxAgeMs = 1500);
 int portOf(const QString &serial);
 

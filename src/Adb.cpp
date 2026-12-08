@@ -22,7 +22,7 @@ QMap<QString, int> g_ports;           // serial -> cổng adb server giữ máy 
 QStringList g_cache;
 qint64 g_cacheTime = 0;
 QMutex g_cacheMutex;
-const int kScanPorts[] = {5037, 5039, 5040, 5041, 5042, 5043};
+const int kScanPorts[] = {5037};   // MỘT adb server chung cho mọi tool (không dùng 5038..5043)
 } // namespace
 
 namespace {
@@ -63,10 +63,10 @@ QString exe()
                 return cached = p;
         }
     }
-    // 2) XiaoWei (nếu còn)  3) adb.exe cạnh PhoneWall.exe  4) adb trong PATH
-    const QString xw = "C:/Program Files (x86)/xiaowei_android/tools/adb.exe";
-    if (QFileInfo::exists(xw))
-        return cached = xw;
+    // 2) C:/platform-tools/adb.exe  3) adb.exe cạnh PhoneWall.exe  4) adb trong PATH
+    const QString pt = "C:/platform-tools/adb.exe";
+    if (QFileInfo::exists(pt))
+        return cached = pt;
     if (QFileInfo::exists(here + "/adb.exe"))
         return cached = here + "/adb.exe";
     return cached = "adb";

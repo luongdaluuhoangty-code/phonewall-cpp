@@ -553,13 +553,16 @@ void Device::touch(int action, double nx, double ny)
 void Device::key(int keycode, int meta)
 {
     lastInputMs = QDateTime::currentMSecsSinceEpoch();
+    bool ready;
     {
         std::lock_guard<std::mutex> l(m_mtx);
-        if (m_ctrl == SOCK_INVALID) {
-            if (!queueInput({1, 0, keycode, meta, 0, 0, lastInputMs}))
-                emit inputDropped(QStringLiteral("chưa kết nối xong (%1)").arg(phase()));
-            return;
-        }
+        ready = m_ctrl != SOCK_INVALID;
+    }
+    // Không giữ m_mtx khi gọi phase()/emit: slot (MainWindow) gọi lại model() → khoá m_mtx lần 2 → crash.
+    if (!ready) {
+        if (!queueInput({1, 0, keycode, meta, 0, 0, lastInputMs}))
+            emit inputDropped(QStringLiteral("chưa kết nối xong (%1)").arg(phase()));
+        return;
     }
     for (int action : {ACTION_DOWN, ACTION_UP}) {
         std::string m;

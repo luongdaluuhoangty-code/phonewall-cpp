@@ -50,6 +50,7 @@ public:
 private:
     void load();
     void save();
+    QString proxyBackupPath() const;           // proxy lưu riêng (usbnet_proxies_pw.json)
     void writeRelayCfg();
     int slot(const QString &serial);
     int shardOfSlot(int slot) { return slot / perRelay(); }

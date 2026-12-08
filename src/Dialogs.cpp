@@ -50,6 +50,8 @@ Android chỉ cho 1 VPN chạy.</p>
 <li><b>Nhập proxy</b> → mỗi dòng 1 proxy: <code>ip:port</code>, <code>ip:port:user:pass</code>, <code>user:pass@ip:port</code>,
 <code>user:pass:ip:port</code>, ghi loại đầu dòng nếu biết: <code>http://</code> <code>socks5://</code> <code>socks4://</code>.
 Mỗi máy 1 proxy: proxy trùng tự bỏ qua, không quay vòng.
+Dán lại cả danh sách cũng được: proxy đã cấp cho máy tự bỏ, proxy còn lại cấp cho máy lỗi (chưa có proxy / proxy die / trùng),
+rồi tự Cấp mạng cho máy đó. Proxy dư được lưu, lần sau mở Nhập proxy là có sẵn. Proxy của máy được lưu thêm ở <code>usbnet_proxies_pw.json</code>.
 Ô Proxy tô đỏ = 2 máy dùng chung 1 proxy → bấm <b>Bỏ proxy trùng</b>. Sửa 1 máy: bấm đúp ô Proxy.</li>
 <li>Đổi proxy khi máy đang có mạng: áp dụng ngay, không cần cấp lại.</li>
 <li><b>Check proxy</b> → xem IP + tốc độ, tự nhận HTTP / SOCKS5 / SOCKS4. <b>Xoá proxy die</b> để bỏ proxy chết.
@@ -420,6 +422,12 @@ void NetWindow::importProxy()
                              "Ghi loại ở đầu dòng nếu biết: http://...  socks5://...  socks4://...\n"
                              "và dòng cách nhau bằng dấu cách / tab / | (copy từ Excel)");
     v->addWidget(edit, 1);
+    const QString poolPath = m_net->dir() + "/proxy_list_pw.txt";   // proxy dư (chưa gán máy nào) lần trước
+    {
+        QFile pf(poolPath);
+        if (pf.open(QIODevice::ReadOnly))
+            edit->setPlainText(QString::fromUtf8(pf.readAll()).trimmed());
+    }
     auto *h = new QHBoxLayout;
     auto *bfile = new QPushButton("Mở file .txt...");
     h->addWidget(bfile);
@@ -432,10 +440,17 @@ void NetWindow::importProxy()
     ptype->setToolTip("Dòng có ghi sẵn http:// socks5:// socks4:// thì theo dòng đó.\n"
                       "Không biết loại: để Tự nhận rồi bấm Check proxy — tool tự thử HTTP / SOCKS5 / SOCKS4 và ghi lại loại đúng.");
     h->addWidget(ptype);
-    auto *onlyEmpty = new QCheckBox("Chỉ điền máy chưa có proxy");
-    h->addWidget(onlyEmpty);
     h->addStretch(1);
     v->addLayout(h);
+    auto *onlyErr = new QCheckBox("Chỉ cấp cho máy lỗi: bỏ proxy đã cấp, máy chưa có proxy / proxy die / proxy trùng mới nhận proxy mới");
+    onlyErr->setChecked(true);
+    onlyErr->setToolTip("Dán lại cả danh sách cũng được: proxy nào đã gán cho máy thì tự bỏ, proxy còn lại cấp cho máy lỗi.\n"
+                        "Proxy die = bấm Check proxy trước để biết.\n"
+                        "Bỏ tick = điền lại tất cả máy theo thứ tự (thay proxy cũ).");
+    v->addWidget(onlyErr);
+    auto *autoCap = new QCheckBox("Cấp mạng luôn cho máy vừa nhận proxy (máy chưa cấp)");
+    autoCap->setChecked(true);
+    v->addWidget(autoCap);
     const int nSel = m_table->selectionModel()->selectedRows().size();
     v->addWidget(new QLabel(nSel ? QString("Áp cho: %1 máy đang chọn").arg(nSel) : QString("Áp cho: TẤT CẢ %1 máy").arg(m_serials.size())));
     auto *info = new QLabel;
@@ -451,6 +466,7 @@ void NetWindow::importProxy()
         }
         info->setText(QString("%1 proxy hợp lệ").arg(good) + (bad ? QString(", %1 dòng sai (bỏ qua)").arg(bad) : QString()));
     });
+    emit edit->textChanged();                                   // đếm luôn danh sách lưu sẵn
     connect(bfile, &QPushButton::clicked, &dlg, [&dlg, edit] {
         const QString path = QFileDialog::getOpenFileName(&dlg, "Chọn file proxy", "", "Text (*.txt);;Tất cả (*.*)");
         QFile f(path);
@@ -472,21 +488,40 @@ void NetWindow::importProxy()
     if (proxies.isEmpty())
         return;
     QStringList targets = selected();
-    if (onlyEmpty->isChecked()) {
+    auto isDead = [this](const QString &s) { return m_checks.contains(s) && !m_checks[s].first; };
+    // proxy đang dùng (máy có proxy, không die) và proxy đã biết là die
+    QSet<QString> inUse, deadKeys;
+    QHash<QString, QString> owner;                              // key → máy đầu tiên dùng
+    for (const QString &s : m_serials) {
+        const QString k = proxyKey(m_net->proxyRaw(s));
+        if (k.isEmpty())
+            continue;
+        if (isDead(s)) {
+            deadKeys.insert(k);
+            continue;
+        }
+        inUse.insert(k);
+        if (!owner.contains(k))
+            owner[k] = s;
+    }
+    if (onlyErr->isChecked()) {
+        // máy lỗi = chưa có proxy / proxy die / proxy trùng với máy đứng trước
         QStringList t2;
-        for (const QString &s : targets)
-            if (m_net->proxyRaw(s).isEmpty())
+        for (const QString &s : targets) {
+            const QString k = proxyKey(m_net->proxyRaw(s));
+            if (k.isEmpty() || isDead(s) || owner.value(k) != s)
                 t2 << s;
+        }
         targets = t2;
     }
-    // bỏ proxy trùng: trùng trong danh sách dán vào, hoặc đang gán cho máy KHÁC (không nằm trong nhóm được điền)
-    QSet<QString> usedByOthers, seen;
+    // proxy mới: bỏ trùng trong danh sách, bỏ proxy die, bỏ proxy đang gán cho máy (không nằm trong nhóm được điền)
+    QSet<QString> blocked = deadKeys, seen;
     for (const QString &s : m_serials)
-        if (!targets.contains(s))
-            if (const QString k = proxyKey(m_net->proxyRaw(s)); !k.isEmpty())
-                usedByOthers.insert(k);
+        if (!targets.contains(s) || onlyErr->isChecked())
+            if (const QString k = proxyKey(m_net->proxyRaw(s)); !k.isEmpty() && !isDead(s))
+                blocked.insert(k);
     QList<Tools::Proxy> fresh;
-    int dupList = 0, dupOther = 0;
+    int dupList = 0, dupUsed = 0, dupDead = 0;
     for (const Tools::Proxy &p : proxies) {
         const QString k = proxyKey(p.raw);
         if (seen.contains(k)) {
@@ -494,17 +529,23 @@ void NetWindow::importProxy()
             continue;
         }
         seen.insert(k);
-        if (usedByOthers.contains(k)) {
-            ++dupOther;
+        if (deadKeys.contains(k)) {
+            ++dupDead;
+            continue;
+        }
+        if (blocked.contains(k)) {
+            ++dupUsed;
             continue;
         }
         fresh << p;
     }
     // mỗi máy 1 proxy, KHÔNG quay vòng (quay vòng = 1 proxy cho 2 máy)
     const int n = std::min(fresh.size(), targets.size());
+    QStringList got;
     for (int i = 0; i < n; ++i) {
         m_net->setProxy(targets[i], fresh[i].raw);
         m_checks.remove(targets[i]);
+        got << targets[i];
     }
     // máy còn lại không có proxy mới: proxy cũ trùng với proxy vừa điền thì bỏ
     QSet<QString> assigned;
@@ -517,16 +558,37 @@ void NetWindow::importProxy()
             m_checks.remove(targets[i]);
             ++cleared;
         }
+    // lưu proxy dư (chưa gán máy nào) → lần sau mở Nhập proxy là có sẵn
+    QStringList left;
+    for (int i = n; i < fresh.size(); ++i)
+        left << fresh[i].raw;
+    {
+        QFile pf(poolPath);
+        if (pf.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            pf.write((left.join('\n') + (left.isEmpty() ? "" : "\n")).toUtf8());
+    }
     reload();
-    QString msg = QString("🌐 Đã điền %1 proxy cho %1 máy").arg(n);
+    QString msg = QString("🌐 Đã cấp %1 proxy mới cho %1 máy").arg(n);
+    if (dupUsed)
+        msg += QString(" · bỏ %1 proxy đã cấp cho máy").arg(dupUsed);
+    if (dupDead)
+        msg += QString(" · bỏ %1 proxy die").arg(dupDead);
     if (dupList)
-        msg += QString(" · bỏ %1 dòng trùng trong danh sách").arg(dupList);
-    if (dupOther)
-        msg += QString(" · bỏ %1 proxy máy khác đang dùng").arg(dupOther);
+        msg += QString(" · bỏ %1 dòng trùng").arg(dupList);
     if (targets.size() > n)
-        msg += QString(" · %1 máy THIẾU proxy (giữ proxy cũ%2)").arg(targets.size() - n)
-                   .arg(cleared ? QString(", %1 máy bị bỏ vì trùng").arg(cleared) : QString());
+        msg += QString(" · %1 máy vẫn THIẾU proxy%2").arg(targets.size() - n)
+                   .arg(cleared ? QString(" (%1 máy bị bỏ proxy trùng)").arg(cleared) : QString());
+    if (!left.isEmpty())
+        msg += QString(" · còn dư %1 proxy (đã lưu, lần sau Nhập proxy có sẵn)").arg(left.size());
     m_wall->log(msg + ". Máy đang có mạng được áp proxy mới ngay.");
+    if (autoCap->isChecked()) {
+        QStringList toCap;
+        for (const QString &s : got)
+            if (!m_net->wanted(s))
+                toCap << s;
+        if (!toCap.isEmpty())
+            batch("Cấp mạng", toCap, [this](const QString &x) { return connectJob(x); });
+    }
 }
 
 Outcome NetWindow::checkJob(const QString &s)

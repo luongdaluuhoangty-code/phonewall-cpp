@@ -222,12 +222,31 @@ void UsbNet::load()
         m_state["slots"] = fixed;
         save();
     }
+    // proxy lưu thêm ở file riêng của PhoneWall: bản Python ghi đè usbnet.json có thể làm mất proxy → lấy lại
+    QFile bf(proxyBackupPath());
+    if (bf.open(QIODevice::ReadOnly)) {
+        const QJsonObject bak = QJsonDocument::fromJson(bf.readAll()).object().value("proxies").toObject();
+        QJsonObject proxies = m_state.value("proxies").toObject();
+        int restored = 0;
+        for (auto it = bak.begin(); it != bak.end(); ++it)
+            if (proxies.value(it.key()).toString().isEmpty() && !it.value().toString().isEmpty()) {
+                proxies[it.key()] = it.value();
+                ++restored;
+            }
+        if (restored) {
+            m_state["proxies"] = proxies;
+            save();
+        }
+    }
 }
+
+QString UsbNet::proxyBackupPath() const { return dir() + "/usbnet_proxies_pw.json"; }
 
 void UsbNet::save()
 {
     QMutexLocker l(&m_mtx);
     writeJson(dir() + "/usbnet.json", m_state, true);
+    writeJson(proxyBackupPath(), QJsonObject{{"proxies", m_state.value("proxies").toObject()}}, true);
 }
 
 int UsbNet::perRelay()

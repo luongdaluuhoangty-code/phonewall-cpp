@@ -71,26 +71,13 @@ const Tier kTiers[] = {
 };
 const Quality kIdle = {320, 250000, 3};      // máy khuất > 15 giây: gần như nghỉ
 
+// Tự động = GIỮ CỐ ĐỊNH 720p 25 hình/s cho mọi máy (ô nhỏ, ô to, máy khuất đều như nhau).
+// Không đổi nét qua lại theo cỡ ô: mỗi lần đổi phải mở lại phiên → giật, mất nét, mất điều khiển 1-2 giây.
 Quality autoTier(int longSide, int nDevices)
 {
-    if (longSide <= 0)
-        return kIdle;
-    Quality q = kTiers[3].q;
-    for (const Tier &t : kTiers)
-        if (longSide <= t.limit) {
-            q = t.q;
-            break;
-        }
-    if (q.maxSize <= 480) {                       // càng nhiều máy, ô nhỏ càng ít hình/giây
-        if (nDevices > 60) {
-            q.fps = std::min(q.fps, 10);
-            q.bitrate = int(q.bitrate * 0.7);
-        } else if (nDevices > 30) {
-            q.fps = std::min(q.fps, 12);
-            q.bitrate = int(q.bitrate * 0.8);
-        }
-    }
-    return q;
+    Q_UNUSED(longSide);
+    Q_UNUSED(nDevices);
+    return kTiers[2].q;                           // 720p, 2 Mbps, 25 hình/s
 }
 
 qint64 nowMs() { return QDateTime::currentMSecsSinceEpoch(); }
@@ -710,7 +697,7 @@ void MainWindow::buildUi()
     const QString savedQ = st.value("quality", kAuto).toString();
     if (m_quality->findText(savedQ) >= 0)
         m_quality->setCurrentText(savedQ);
-    m_quality->setToolTip("Tự động: ô nhỏ nét thấp + ít hình/giây (càng nhiều máy càng nhẹ), máy hiện to 1080p.");
+    m_quality->setToolTip("Tự động: giữ cố định 720p 25 hình/s cho mọi máy, không đổi nét qua lại.");
     connect(m_quality, &QComboBox::currentTextChanged, this, [this](const QString &name) {
         QSettings("PhoneWall", "PhoneWall").setValue("quality", name);
         for (const Preset &p : kPresets)

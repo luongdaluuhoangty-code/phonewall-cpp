@@ -357,6 +357,8 @@ Tile::Tile(Device *d, MainWindow *w) : device(d), m_wall(w)
             m.addAction("🔌 Về lại cắm cáp (máy này)", this, [this] { m_wall->wifiDisableOn({device}); });
         else
             m.addAction("📶 Chuyển máy này sang WiFi", this, [this] { m_wall->wifiEnableOn({device}); });
+        m.addSeparator();
+        m_wall->addVideoFixActions(&m, device);
         m.exec(title->mapToGlobal(pos));
     });
     head->addWidget(check);
@@ -490,9 +492,14 @@ FocusPanel::FocusPanel(MainWindow *w) : m_wall(w)
     m_title->setStyleSheet("font-size:13px; font-weight:bold; color:#1a73e8; border:none");
     m_title->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
     m_title->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(m_title, &QLabel::customContextMenuRequested, this, [this] {
-        if (m_dev)
-            m_wall->renameDevice(m_dev);
+    connect(m_title, &QLabel::customContextMenuRequested, this, [this](const QPoint &pos) {
+        if (!m_dev)
+            return;
+        QMenu m(this);
+        m.addAction("✏️ Đặt tên máy...", this, [this] { m_wall->renameDevice(m_dev); });
+        m.addSeparator();
+        m_wall->addVideoFixActions(&m, m_dev);
+        m.exec(m_title->mapToGlobal(pos));
     });
     lay->addWidget(m_title);
     m_holder = new QVBoxLayout;
@@ -1170,6 +1177,29 @@ void MainWindow::checkAll(bool v)
 {
     for (Tile *t : m_tiles)
         t->check->setChecked(v);
+}
+
+// Menu chuột phải: sửa hình trên PhoneWall sai khác điện thoại (kẹt khung cũ / nhấp nháy / chỉ thấy hình nền)
+void MainWindow::addVideoFixActions(QMenu *m, Device *d)
+{
+    QPointer<Device> dp(d);
+    m->addAction("🔄 Mở lại luồng hình (hình kẹt / nhấp nháy / khác điện thoại)", this, [this, dp] {
+        if (!dp)
+            return;
+        dp->restart(dp->quality());
+        log(label(dp) + ": mở lại luồng hình");
+    });
+    QAction *a = m->addAction("🧪 Bộ mã hoá phần mềm cho máy này (sửa hình nhấp nháy / chỉ thấy hình nền khi chạy game)");
+    a->setCheckable(true);
+    a->setChecked(Device::swEncoderOn(d->serial));
+    connect(a, &QAction::toggled, this, [this, dp](bool on) {
+        if (!dp)
+            return;
+        Device::setSwEncoder(dp->serial, on);
+        dp->restart(dp->quality());
+        log(label(dp) + (on ? ": dùng bộ mã hoá PHẦN MỀM (máy tốn CPU hơn một chút) — mở lại luồng hình"
+                            : ": về bộ mã hoá phần cứng — mở lại luồng hình"));
+    });
 }
 
 bool MainWindow::tileTouchOn() const

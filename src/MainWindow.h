@@ -28,6 +28,7 @@ class QAction;
 class MainWindow;
 class QGridLayout;
 class UsbNet;
+class QMenu;
 class NetWindow;
 
 // Vẽ màn hình 1 máy + nhận chuột/bàn phím
@@ -163,7 +164,8 @@ public:
     Device *device(const QString &serial) const { return m_devices.value(serial); }
     QStringList serials() const;
     bool isTicked(const QString &serial) const;
-    bool tileTouchOn() const;                     // ô nhỏ có gửi chạm xuống máy không (tắt = bấm ô chỉ để chọn máy)
+    bool tileTouchOn() const;
+    void addVideoFixActions(QMenu *m, Device *d);   // menu chuột phải: mở lại luồng hình / bộ mã hoá phần mềm                     // ô nhỏ có gửi chạm xuống máy không (tắt = bấm ô chỉ để chọn máy)
     UsbNet *usbNet() const { return m_net; }
     bool netAuto() const { return m_netAuto; }
     void setNetAuto(bool on);

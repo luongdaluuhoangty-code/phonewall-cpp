@@ -10,6 +10,7 @@
 #include <QHash>
 #include <QProcess>
 #include <QRandomGenerator>
+#include <QSettings>
 
 #include <algorithm>
 #include <chrono>
@@ -129,6 +130,21 @@ Device::~Device()
     m_redrawSws = nullptr;
 }
 
+bool Device::swEncoderOn(const QString &serial)
+{
+    return QSettings("PhoneWall", "PhoneWall").value("sw_encoder/" + QString(serial).replace(':', '_'), false).toBool();
+}
+
+void Device::setSwEncoder(const QString &serial, bool on)
+{
+    QSettings st("PhoneWall", "PhoneWall");
+    const QString k = "sw_encoder/" + QString(serial).replace(':', '_');
+    if (on)
+        st.setValue(k, true);
+    else
+        st.remove(k);
+}
+
 void Device::redrawSharper()
 {
     const int dw = dispW, dh = dispH;
@@ -239,12 +255,23 @@ void Device::mainLoopInner()
 {
     while (m_wanted) {
         QString lastErr;
+        const long long dec0 = nDecoded;
+        const bool sw = !aux && swEncoderOn(serial);
         try {
             launch();                                   // mở phiên + chạy tới khi rớt / đổi độ nét
         } catch (const std::exception &e) {
             lastErr = QString::fromStdString(e.what());
             if (m_wanted && !m_restarting)
                 emit status(QStringLiteral("Lỗi: ") + lastErr);
+        }
+        if (sw) {
+            if (nDecoded > dec0) {
+                m_swFails = 0;
+            } else if (m_wanted && !m_restarting && ++m_swFails >= 2) {
+                setSwEncoder(serial, false);            // máy không có bộ mã hoá phần mềm → về lại phần cứng
+                m_swFails = 0;
+                emit logLine(QStringLiteral("bộ mã hoá phần mềm không chạy được trên máy này → tự về lại bộ mã hoá phần cứng"));
+            }
         }
         cleanup();
         Adb::run(serial, {"forward", "--remove", QString("tcp:%1").arg(m_localPort)}, 5000);
@@ -361,6 +388,12 @@ void Device::launch()
          << "audio=false" << "control=true" << "video_codec=h264" << QString("max_size=%1").arg(q.maxSize)
          << QString("video_bit_rate=%1").arg(q.bitrate) << QString("max_fps=%1").arg(q.fps) << "stay_awake=true"
          << "cleanup=true" << "log_level=info";
+    if (!aux && swEncoderOn(serial)) {
+        if (!m_sdk)
+            m_sdk = Adb::shell(serial, "getprop ro.build.version.sdk", 8000).trimmed().toInt();
+        // Android 10+ có c2.android.avc.encoder; máy cũ hơn dùng OMX.google.h264.encoder (đều là mã hoá bằng CPU)
+        args << QString("video_encoder=%1").arg(m_sdk >= 29 ? "c2.android.avc.encoder" : "OMX.google.h264.encoder");
+    }
     if (aux)
         args << "clipboard_autosync=false" << "power_on=false";   // không bật màn hình đang tắt (🌙), không đồng bộ clipboard
     else

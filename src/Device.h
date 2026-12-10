@@ -79,6 +79,10 @@ public:
     // Giao diện vừa phóng to ô của máy (lên khung lớn): vẽ lại NGAY khung gốc cuối cùng ở cỡ mới.
     // Màn hình điện thoại đứng yên thì scrcpy không gửi khung mới → không vẽ lại thì khung lớn bị mờ (ảnh ô nhỏ phóng to).
     void redrawSharper();
+    // Bộ mã hoá hình PHẦN MỀM cho riêng máy này (máy Samsung chạy game: bộ mã hoá phần cứng gửi khung cũ /
+    // nhấp nháy / chỉ thấy hình nền). Lưu theo máy; bật/tắt có hiệu lực khi mở lại phiên.
+    static bool swEncoderOn(const QString &serial);
+    static void setSwEncoder(const QString &serial, bool on);
 
 signals:
     void frame(const QImage &img);
@@ -104,6 +108,8 @@ private:
     struct AVFrame *m_last = nullptr;
     struct SwsContext *m_redrawSws = nullptr;
     std::atomic<int> m_emitW{0}, m_emitH{0};     // cỡ đã dùng để thu nhỏ khung vừa vẽ
+    int m_swFails = 0;                           // bộ mã hoá phần mềm mở không ra hình (máy không có) → tự tắt
+    int m_sdk = 0;
     int m_localPort;
     mutable std::mutex m_mtx;                    // bảo vệ m_quality, m_model, socket
     Quality m_quality;

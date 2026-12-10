@@ -279,6 +279,10 @@ void ScreenView::mousePressEvent(QMouseEvent *e)
 {
     setFocus();
     m_wall->setActive(m_dev);
+    // ô nhỏ tắt cảm ứng: bấm chỉ để chọn máy lên khung lớn, KHÔNG chạm xuống điện thoại (không làm lệch script)
+    m_noTouch = m_fixedW > 0 && !m_wall->tileTouchOn();
+    if (m_noTouch)
+        return;
     double nx, ny;
     if (e->button() == Qt::LeftButton && norm(e->position(), nx, ny))
         m_wall->dispatchTouch(m_dev, ACTION_DOWN, nx, ny);
@@ -288,6 +292,8 @@ void ScreenView::mousePressEvent(QMouseEvent *e)
 
 void ScreenView::mouseMoveEvent(QMouseEvent *e)
 {
+    if (m_noTouch)
+        return;
     double nx, ny;
     if ((e->buttons() & Qt::LeftButton) && norm(e->position(), nx, ny))
         m_wall->dispatchTouch(m_dev, ACTION_MOVE, nx, ny);
@@ -295,6 +301,10 @@ void ScreenView::mouseMoveEvent(QMouseEvent *e)
 
 void ScreenView::mouseReleaseEvent(QMouseEvent *e)
 {
+    if (m_noTouch) {
+        m_noTouch = false;
+        return;
+    }
     double nx, ny;
     if (e->button() == Qt::LeftButton && norm(e->position(), nx, ny))
         m_wall->dispatchTouch(m_dev, ACTION_UP, nx, ny);
@@ -902,6 +912,16 @@ void MainWindow::buildUi()
     gb->addSeparator();
     m_focusOn = new QCheckBox("🔍 Máy chọn hiện to");
     gb->addWidget(m_focusOn);
+    m_tileTouch = new QCheckBox("👆 Chạm ô nhỏ");
+    m_tileTouch->setChecked(st.value("tile_touch", "true").toString() == "true");
+    m_tileTouch->setToolTip("Bật: bấm vào ô nhỏ = chạm luôn xuống điện thoại.\n"
+                            "Tắt: bấm ô nhỏ CHỈ để chọn máy lên khung lớn, không chạm xuống máy (không làm lệch script đang chạy).\n"
+                            "Khung lớn vẫn chạm/điều khiển bình thường.");
+    connect(m_tileTouch, &QCheckBox::toggled, this, [this](bool on) {
+        QSettings("PhoneWall", "PhoneWall").setValue("tile_touch", on ? "true" : "false");
+        log(on ? "👆 Ô nhỏ: BẬT cảm ứng (bấm ô = chạm xuống máy)" : "👆 Ô nhỏ: TẮT cảm ứng (bấm ô chỉ để chọn máy)");
+    });
+    gb->addWidget(m_tileTouch);
     gb->addSeparator();
     gb->addWidget(new QLabel(" Nét: "));
     m_quality = new QComboBox;
@@ -1150,6 +1170,11 @@ void MainWindow::checkAll(bool v)
 {
     for (Tile *t : m_tiles)
         t->check->setChecked(v);
+}
+
+bool MainWindow::tileTouchOn() const
+{
+    return !m_tileTouch || m_tileTouch->isChecked();
 }
 
 void MainWindow::setActive(Device *d)

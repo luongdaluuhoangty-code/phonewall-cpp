@@ -65,6 +65,7 @@ private:
     QImage m_img;
     int m_fixedW = 0;
     double m_ratio = 0;
+    bool m_noTouch = false;                      // lần bấm này chỉ để chọn máy (ô nhỏ tắt cảm ứng)
 };
 
 class Tile : public QFrame
@@ -162,6 +163,7 @@ public:
     Device *device(const QString &serial) const { return m_devices.value(serial); }
     QStringList serials() const;
     bool isTicked(const QString &serial) const;
+    bool tileTouchOn() const;                     // ô nhỏ có gửi chạm xuống máy không (tắt = bấm ô chỉ để chọn máy)
     UsbNet *usbNet() const { return m_net; }
     bool netAuto() const { return m_netAuto; }
     void setNetAuto(bool on);
@@ -264,7 +266,7 @@ private:
     Device *m_active = nullptr;
     Groups::List m_groups;
 
-    QCheckBox *m_sync, *m_onlyGroup, *m_focusOn;
+    QCheckBox *m_sync, *m_onlyGroup, *m_focusOn, *m_tileTouch;
     QComboBox *m_quality, *m_groupCombo;
     QSlider *m_size;
     QSpinBox *m_cols;

@@ -123,6 +123,31 @@ Device::~Device()
     m_qcv.notify_all();
     if (m_sendThread.joinable())
         m_sendThread.join();
+    std::lock_guard<std::mutex> l(m_lastMtx);
+    av_frame_free(&m_last);
+    sws_freeContext(m_redrawSws);
+    m_redrawSws = nullptr;
+}
+
+void Device::redrawSharper()
+{
+    const int dw = dispW, dh = dispH;
+    if (dw <= 0 || dh <= 0)
+        return;
+    const int ew = m_emitW, eh = m_emitH;
+    if (ew > 0 && dw <= ew * 1.15 && dh <= eh * 1.15)
+        return;                                         // khung đang vẽ đã đủ nét cho cỡ này
+    std::lock_guard<std::mutex> l(m_lastMtx);
+    if (!m_last || !m_last->width)
+        return;
+    if (ew > 0 && std::min(double(ew) / m_last->width, double(eh) / m_last->height) >= 1.0)
+        return;                                         // khung trước đã là cỡ gốc rồi
+    QImage img = VideoDecoder::scale(m_redrawSws, m_last, dw, dh);
+    if (img.isNull())
+        return;
+    m_emitW = dw;
+    m_emitH = dh;
+    emit frame(img);
 }
 
 QString Device::model() const
@@ -429,6 +454,15 @@ void Device::videoLoop()
             ++nDecoded;
             frameW = f->width;
             frameH = f->height;
+            {
+                std::lock_guard<std::mutex> l(m_lastMtx);       // giữ khung gốc (chỉ tăng tham chiếu, không chép)
+                if (!m_last)
+                    m_last = av_frame_alloc();
+                if (m_last) {
+                    av_frame_unref(m_last);
+                    av_frame_ref(m_last, f);
+                }
+            }
             const int dw = dispW, dh = dispH;
             if (dw <= 0 || dh <= 0)
                 return;                                 // máy đang ẩn: chỉ giải mã
@@ -443,6 +477,8 @@ void Device::videoLoop()
             frameBusy = true;
             lastEmit = t;
             ++nShown;
+            m_emitW = dw;
+            m_emitH = dh;
             emit frame(img);
         });
         if (!ok && dec.usingHw()) {                     // GPU lỗi → tắt GPU, mở lại phiên bằng CPU

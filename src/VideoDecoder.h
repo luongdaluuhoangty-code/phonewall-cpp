@@ -23,6 +23,8 @@ public:
     bool decode(const uint8_t *data, int size, const std::function<void(AVFrame *)> &cb);
     // Thu nhỏ khung hình vừa khung maxW x maxH (giữ tỉ lệ), trả về ảnh RGB32.
     QImage toImage(AVFrame *f, int maxW, int maxH);
+    // Như toImage nhưng dùng bộ chuyển đổi riêng (gọi được từ luồng khác, vd. vẽ lại khung cũ cho nét)
+    static QImage scale(SwsContext *&sws, AVFrame *f, int maxW, int maxH);
 
 private:
     static enum AVPixelFormat pickHwFormat(AVCodecContext *ctx, const enum AVPixelFormat *fmts);

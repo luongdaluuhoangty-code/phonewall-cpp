@@ -1162,6 +1162,9 @@ void MainWindow::setActive(Device *d)
         m_focus->setDevice(d, m_tiles.contains(d->serial) ? m_tiles[d->serial]->view->image() : QImage());
         if (changed || !m_focusAux || m_focusAux->serial != d->serial)
             setFocusAux(d);                             // luồng nét riêng cho khung lớn: máy chính KHÔNG phải mở lại
+        // cập nhật cỡ vẽ ngay (không chờ 0.4 giây) → khung lớn vẽ lại khung gốc cho nét
+        QTimer::singleShot(0, this, &MainWindow::updateDisplaySizes);
+        QTimer::singleShot(150, this, &MainWindow::updateDisplaySizes);
     }
 }
 
@@ -1301,6 +1304,8 @@ void MainWindow::updateDisplaySizes()
         if ((nw == 0) != (ow == 0) || !ow || std::abs(nw - ow) > ow * 0.15 || std::abs(nh - oh) > oh * 0.15) {
             d->dispW = nw;                          // chỉ đổi khi khác hẳn → khung hình giữ cỡ ổn định
             d->dispH = nh;
+            if (nw > ow || nh > oh)
+                d->redrawSharper();                 // lên khung lớn: vẽ lại ngay cho nét, không chờ máy gửi hình mới
         }
         if (!autoMode || !d->wanted())
             continue;

@@ -76,6 +76,10 @@ public:
     std::atomic<int> frameW{0}, frameH{0};
     std::atomic<long long> lastInputMs{0};       // lần cuối được chạm/bấm (để không đổi nét giữa lúc đang thao tác)
 
+    // Giao diện vừa phóng to ô của máy (lên khung lớn): vẽ lại NGAY khung gốc cuối cùng ở cỡ mới.
+    // Màn hình điện thoại đứng yên thì scrcpy không gửi khung mới → không vẽ lại thì khung lớn bị mờ (ảnh ô nhỏ phóng to).
+    void redrawSharper();
+
 signals:
     void frame(const QImage &img);
     void status(const QString &text);
@@ -96,6 +100,10 @@ private:
     void send(std::string data, bool droppable = false);
     sock_t connectServer(bool first, class QProcess *proc);
 
+    std::mutex m_lastMtx;                        // khung gốc cuối cùng (chưa thu nhỏ) để vẽ lại khi phóng to
+    struct AVFrame *m_last = nullptr;
+    struct SwsContext *m_redrawSws = nullptr;
+    std::atomic<int> m_emitW{0}, m_emitH{0};     // cỡ đã dùng để thu nhỏ khung vừa vẽ
     int m_localPort;
     mutable std::mutex m_mtx;                    // bảo vệ m_quality, m_model, socket
     Quality m_quality;

@@ -110,6 +110,11 @@ bool VideoDecoder::decode(const uint8_t *data, int size, const std::function<voi
 
 QImage VideoDecoder::toImage(AVFrame *f, int maxW, int maxH)
 {
+    return scale(m_sws, f, maxW, maxH);
+}
+
+QImage VideoDecoder::scale(SwsContext *&m_sws, AVFrame *f, int maxW, int maxH)
+{
     double scale = std::min({double(maxW) / f->width, double(maxH) / f->height, 1.0});
     int w = std::max(2, int(f->width * scale) & ~1);
     int h = std::max(2, int(f->height * scale) & ~1);

@@ -771,6 +771,45 @@ QList<Proxy> loadProxyFile(const QString &path, int *bad)
     return good;
 }
 
+// Điền xong 1 máy → xoá đúng dòng proxy đó khỏi file, chép sang <tên>_dadung.txt (kèm máy + giờ) để không mất.
+// Lần sau mở lại, file chỉ còn proxy chưa dùng → máy tiếp theo lấy dòng đầu.
+bool consumeProxyLine(const QString &path, const Proxy &p, const QString &name)
+{
+    static QMutex m;                                  // nhiều máy điền song song → ghi file lần lượt
+    QMutexLocker l(&m);
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly))
+        return false;
+    QStringList lines = QString::fromUtf8(f.readAll()).split('\n');
+    f.close();
+    int hit = -1;
+    for (int i = 0; i < lines.size() && hit < 0; ++i) {
+        QString t = lines[i].trimmed();
+        if (t.startsWith(QChar(0xFEFF)))
+            t = t.mid(1);
+        if (t.isEmpty() || t.startsWith('#'))
+            continue;
+        if (auto q = parseProxy(t); q && q->raw == p.raw)
+            hit = i;
+    }
+    if (hit < 0)
+        return false;
+    const QString used = lines.takeAt(hit).trimmed();
+    while (!lines.isEmpty() && lines.last().trimmed().isEmpty())
+        lines.removeLast();
+    QSaveFile out(path);
+    if (!out.open(QIODevice::WriteOnly))
+        return false;
+    out.write((lines.join('\n') + (lines.isEmpty() ? "" : "\n")).toUtf8());
+    if (!out.commit())
+        return false;
+    QFileInfo fi(path);
+    QFile log(fi.dir().filePath(fi.completeBaseName() + "_dadung.txt"));
+    if (log.open(QIODevice::Append | QIODevice::Text))
+        log.write(QString("%1\t%2\t%3\n").arg(used, name, QDateTime::currentDateTime().toString("yyyy-MM-dd HH:mm:ss")).toUtf8());
+    return true;
+}
+
 void saveProxyAssignment(const QString &serial, const QString &name, const Proxy &p)
 {
     static QMutex m;

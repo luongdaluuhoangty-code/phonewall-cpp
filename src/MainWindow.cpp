@@ -2201,7 +2201,8 @@ void MainWindow::proxyDialog()
     if (dlg.exec() != QDialog::Accepted)
         return;
     const auto plan = dlg.plan();
-    const bool start = dlg.autoStart(), pause = dlg.pauseVideo();
+    const bool start = dlg.autoStart(), pause = dlg.pauseVideo(), delUsed = dlg.deleteUsed();
+    const QString file = dlg.filePath();
     QHash<QString, Tools::Proxy> bySerial;
     QList<Device *> devs;
     for (const auto &pp : plan)
@@ -2215,7 +2216,7 @@ void MainWindow::proxyDialog()
     for (Device *d : devs)
         names[d->serial] = label(d);
     QPointer<MainWindow> self(this);
-    runBatch("Điền proxy SocksDroid", devs, [self, bySerial, names, start, pause](Device *d) -> Outcome {
+    runBatch("Điền proxy SocksDroid", devs, [self, bySerial, names, start, pause, delUsed, file](Device *d) -> Outcome {
         const Tools::Proxy p = bySerial.value(d->serial);
         const QString name = names.value(d->serial);
         const bool wasRunning = d->wanted();
@@ -2229,8 +2230,11 @@ void MainWindow::proxyDialog()
         });
         if (pause && wasRunning)
             d->start();
-        if (r.first)
+        if (r.first) {
             Tools::saveProxyAssignment(d->serial, name, p);
+            if (delUsed && Tools::consumeProxyLine(file, p, name))
+                r.second += " · đã xoá dòng khỏi file";
+        }
         return r;
     }, dlg.parallel());
 }

@@ -818,7 +818,7 @@ ProxyDialog::ProxyDialog(MainWindow *w) : QDialog(w), m_wall(w)
     fr->addWidget(m_path, 1);
     fr->addWidget(b);
     lay->addLayout(fr);
-    m_info = new QLabel("Định dạng: ip:port:user:pass  ·  ip:port (không mật khẩu)  ·  user:pass@ip:port");
+    m_info = new QLabel("Định dạng: ip:port:user:pass (vd 23.95.45.17:11421:hoang123:hoang123)  ·  ip:port  ·  user:pass@ip:port");
     m_info->setStyleSheet("color:#666");
     lay->addWidget(m_info);
 
@@ -869,6 +869,11 @@ ProxyDialog::ProxyDialog(MainWindow *w) : QDialog(w), m_wall(w)
     m_autoStart = new QCheckBox("Bật kết nối (ON) sau khi điền  — mặc định TẮT: điền xong để bạn kiểm tra rồi tự bật");
     m_autoStart->setChecked(st.value("proxy_autostart_v2", "false").toString() == "true");
     lay->addWidget(m_autoStart);
+    m_delUsed = new QCheckBox("Điền xong máy nào thì XOÁ dòng proxy đó khỏi file (chép sang ..._dadung.txt) → lần sau máy khác lấy dòng tiếp theo");
+    m_delUsed->setChecked(st.value("proxy_delused", "true").toString() == "true");
+    m_delUsed->setToolTip("Máy điền lỗi thì dòng proxy vẫn giữ trong file, lần sau dùng cho máy khác.");
+    connect(m_delUsed, &QCheckBox::toggled, this, [this](bool on) { if (on) m_start->setValue(1); });
+    lay->addWidget(m_delUsed);
     m_pause = new QCheckBox("Tạm dừng hình máy đang điền (máy đỡ lag, điền chính xác hơn)");
     m_pause->setChecked(st.value("proxy_pause", "true").toString() == "true");
     lay->addWidget(m_pause);
@@ -890,7 +895,8 @@ ProxyDialog::ProxyDialog(MainWindow *w) : QDialog(w), m_wall(w)
     const QString last = st.value("proxy_file").toString();
     if (!last.isEmpty() && QFileInfo::exists(last)) {
         load(last);
-        m_start->setValue(std::max(1, st.value("proxy_next", 1).toInt()));
+        // chế độ xoá dòng: file chỉ còn proxy chưa dùng → luôn bắt đầu từ dòng 1
+        m_start->setValue(m_delUsed->isChecked() ? 1 : std::max(1, st.value("proxy_next", 1).toInt()));
     }
     assign();
 }
@@ -990,6 +996,7 @@ void ProxyDialog::ok()
     st.setValue("proxy_pause", m_pause->isChecked() ? "true" : "false");
     st.setValue("proxy_autostart_v2", m_autoStart->isChecked() ? "true" : "false");
     st.setValue("proxy_parallel", m_par->value());
-    st.setValue("proxy_next", m_start->value() + p.size() + missing);
+    st.setValue("proxy_delused", m_delUsed->isChecked() ? "true" : "false");
+    st.setValue("proxy_next", m_delUsed->isChecked() ? 1 : m_start->value() + p.size() + missing);
     accept();
 }

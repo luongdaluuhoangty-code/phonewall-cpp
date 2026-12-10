@@ -72,6 +72,8 @@ public:
     bool autoStart() const { return m_autoStart->isChecked(); }
     bool pauseVideo() const { return m_pause->isChecked(); }
     int parallel() const { return m_par->value(); }
+    bool deleteUsed() const { return m_delUsed->isChecked(); }
+    QString filePath() const { return m_path->text(); }
 
 private:
     void choose();
@@ -88,5 +90,5 @@ private:
     QLabel *m_info;
     QSpinBox *m_start, *m_par;
     QTableWidget *m_table;
-    QCheckBox *m_autoStart, *m_pause;
+    QCheckBox *m_autoStart, *m_pause, *m_delUsed;
 };

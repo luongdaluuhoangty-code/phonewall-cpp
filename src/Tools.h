@@ -73,6 +73,7 @@ std::optional<Proxy> parseProxy(const QString &line, const QString &defaultType 
 QString proxyRawAs(const Proxy &p, const QString &type);   // cùng proxy, đổi loại (http / socks5 / socks4)
 QList<Proxy> loadProxyFile(const QString &path, int *bad = nullptr);
 void saveProxyAssignment(const QString &serial, const QString &name, const Proxy &p);
+bool consumeProxyLine(const QString &path, const Proxy &p, const QString &name);   // xoá dòng proxy đã điền khỏi file (chép sang *_dadung.txt)
 
 // ---------------------------------------------------------------- đọc màn hình bằng uiautomator
 struct UiNode {

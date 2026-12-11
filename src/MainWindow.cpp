@@ -358,6 +358,9 @@ Tile::Tile(Device *d, MainWindow *w) : device(d), m_wall(w)
         else
             m.addAction("📶 Chuyển máy này sang WiFi", this, [this] { m_wall->wifiEnableOn({device}); });
         m.addSeparator();
+        m.addAction("🔦 Bật đèn pin (máy này)", this, [this] { m_wall->torchOn({device}, true); });
+        m.addAction("⚫ Tắt đèn pin (máy này)", this, [this] { m_wall->torchOn({device}, false); });
+        m.addSeparator();
         m_wall->addVideoFixActions(&m, device);
         m.exec(title->mapToGlobal(pos));
     });
@@ -497,6 +500,9 @@ FocusPanel::FocusPanel(MainWindow *w) : m_wall(w)
             return;
         QMenu m(this);
         m.addAction("✏️ Đặt tên máy...", this, [this] { m_wall->renameDevice(m_dev); });
+        m.addSeparator();
+        m.addAction("🔦 Bật đèn pin (máy này)", this, [this] { m_wall->torchOn({m_dev}, true); });
+        m.addAction("⚫ Tắt đèn pin (máy này)", this, [this] { m_wall->torchOn({m_dev}, false); });
         m.addSeparator();
         m_wall->addVideoFixActions(&m, m_dev);
         m.exec(m_title->mapToGlobal(pos));
@@ -885,6 +891,28 @@ void MainWindow::buildUi()
     });
     pwrBtn->setMenu(pmenu);
     tb->addWidget(pwrBtn);
+    auto *torchBtn = new QToolButton;
+    torchBtn->setText("🔦 Đèn pin");
+    torchBtn->setToolTip("Bật / tắt đèn pin điện thoại");
+    torchBtn->setPopupMode(QToolButton::InstantPopup);
+    auto *tmenu = new QMenu(torchBtn);
+    tmenu->addAction("🔦 Bật đèn pin — máy đang chọn (máy hiện to)", this, [this] {
+        if (m_active)
+            torchOn({m_active}, true);
+        else
+            log("Hãy click chọn 1 máy trước");
+    });
+    tmenu->addAction("⚫ Tắt đèn pin — máy đang chọn (máy hiện to)", this, [this] {
+        if (m_active)
+            torchOn({m_active}, false);
+        else
+            log("Hãy click chọn 1 máy trước");
+    });
+    tmenu->addSeparator();
+    tmenu->addAction("🔦 Bật đèn pin — TẤT CẢ máy đang tick", this, [this] { torchOn(tickedDevices(), true); });
+    tmenu->addAction("⚫ Tắt đèn pin — TẤT CẢ máy đang tick", this, [this] { torchOn(tickedDevices(), false); });
+    torchBtn->setMenu(tmenu);
+    tb->addWidget(torchBtn);
     auto *diagBtn = new QToolButton;
     diagBtn->setText("🩺 Kiểm tra");
     diagBtn->setPopupMode(QToolButton::InstantPopup);
@@ -1181,6 +1209,16 @@ void MainWindow::checkAll(bool v)
 }
 
 // Bảng độ trễ: so các máy với nhau, máy chậm hơn hẳn (so với trung vị) tô đỏ. Cập nhật mỗi giây.
+void MainWindow::torchOn(const QList<Device *> &devs, bool on)
+{
+    if (devs.isEmpty()) {
+        log("Chưa tick máy nào");
+        return;
+    }
+    runBatch(on ? "🔦 Bật đèn pin" : "⚫ Tắt đèn pin", devs,
+             [on](Device *d) { return Tools::torch(d->serial, on); }, 10);
+}
+
 void MainWindow::latencyDialog()
 {
     auto *dlg = new QDialog(this);

@@ -34,6 +34,7 @@ struct DiagInfo {
 };
 DiagInfo diagnose(const QString &serial);
 Outcome wake(const QString &serial);
+Outcome torch(const QString &serial, bool on);      // bật/tắt đèn pin qua ô cài đặt nhanh
 // Khởi động lại 1 máy (thử nhiều cách), đợi lên lại. step() báo tiến trình.
 Outcome reboot(const QString &serial, const LogFn &step);
 bool waitBoot(const QString &serial, int timeoutSec);

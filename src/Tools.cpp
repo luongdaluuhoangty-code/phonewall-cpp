@@ -1348,4 +1348,129 @@ Outcome fillSocksDroid(const QString &serial, const Proxy &p, bool start, const 
     }
 }
 
+
+// ---- Đèn pin ----
+// Android không có lệnh adb bật đèn pin → mở bảng cài đặt nhanh, tìm ô "Đèn pin" bằng uiautomator rồi bấm vào.
+namespace {
+struct TorchTile { bool found = false; int x = 0, y = 0; int state = -1; };   // state: 1 bật, 0 tắt, -1 không rõ
+
+TorchTile findTorchTile(const QString &xml)
+{
+    static const QStringList kNames = {"flashlight", "torch", "đèn pin", "den pin", "ライト", "懐中電灯", "フラッシュ", "手電筒", "손전등"};
+    static const QStringList kOn = {"on", "bật", "オン", "켜짐", "開啟"};
+    static const QStringList kOff = {"off", "tắt", "オフ", "꺼짐", "關閉"};
+    struct Node { QString desc; QRect r; bool clickable = false, checkable = false, checked = false; };
+    QXmlStreamReader rd(xml);
+    QList<Node> stack;
+    TorchTile best;
+    int bestScore = -1;
+    auto parseBounds = [](const QString &b) {
+        QRegularExpressionMatch m = QRegularExpression("\\[(\\d+),(\\d+)\\]\\[(\\d+),(\\d+)\\]").match(b);
+        return m.hasMatch() ? QRect(QPoint(m.captured(1).toInt(), m.captured(2).toInt()),
+                                    QPoint(m.captured(3).toInt() - 1, m.captured(4).toInt() - 1))
+                            : QRect();
+    };
+    auto stateOf = [](const QString &desc) {
+        const QStringList parts = desc.toLower().split(QRegularExpression("[,，、:;\\s]+"), Qt::SkipEmptyParts);
+        for (const QString &p : parts) {
+            if (kOn.contains(p))
+                return 1;
+            if (kOff.contains(p))
+                return 0;
+        }
+        return -1;
+    };
+    while (!rd.atEnd()) {
+        rd.readNext();
+        if (rd.isStartElement() && rd.name() == QLatin1String("node")) {
+            const auto a = rd.attributes();
+            Node n;
+            n.desc = (a.value("content-desc").toString() + " " + a.value("text").toString()).trimmed();
+            n.r = parseBounds(a.value("bounds").toString());
+            n.clickable = a.value("clickable") == QLatin1String("true");
+            n.checkable = a.value("checkable") == QLatin1String("true");
+            n.checked = a.value("checked") == QLatin1String("true");
+            stack << n;
+            const QString low = n.desc.toLower();
+            bool match = false;
+            for (const QString &k : kNames)
+                match = match || low.contains(k.toLower());
+            if (!match || n.r.isEmpty())
+                continue;
+            // ô bấm được gần nhất (chính nó hoặc cha) → bấm vào giữa ô đó
+            Node target = n;
+            for (int i = stack.size() - 1; i >= 0; --i)
+                if (stack[i].clickable && !stack[i].r.isEmpty()) {
+                    target = stack[i];
+                    break;
+                }
+            if (target.r.width() > 600 && target.r.height() > 600)
+                target = n;                                   // cha là cả bảng → bấm vào chữ
+            int st = stateOf(n.desc);
+            if (st < 0)
+                st = stateOf(target.desc);
+            if (st < 0 && (target.checkable || n.checkable))
+                st = (target.checked || n.checked) ? 1 : 0;
+            const int score = (target.clickable ? 2 : 0) + (st >= 0 ? 1 : 0);
+            if (score > bestScore) {
+                bestScore = score;
+                best = {true, target.r.center().x(), target.r.center().y(), st};
+            }
+        } else if (rd.isEndElement() && rd.name() == QLatin1String("node") && !stack.isEmpty()) {
+            stack.removeLast();
+        }
+    }
+    return best;
+}
+
+QString dumpUi(const QString &serial)
+{
+    for (int i = 0; i < 2; ++i) {
+        const QString out = Adb::shell(serial, "uiautomator dump /sdcard/pw_torch.xml >/dev/null 2>&1; cat /sdcard/pw_torch.xml; rm -f /sdcard/pw_torch.xml", 20000);
+        const int at = out.indexOf("<?xml");
+        if (at >= 0)
+            return out.mid(at);
+        sleepS(0.8);
+    }
+    return QString();
+}
+}   // namespace
+
+Outcome torch(const QString &serial, bool on)
+{
+    Adb::shell(serial, "input keyevent 224; cmd statusbar expand-settings", 10000);
+    sleepS(1.2);
+    QString xml = dumpUi(serial);
+    TorchTile t = findTorchTile(xml);
+    if (!t.found) {                                        // có máy lần đầu chỉ mở nửa bảng → mở lại lần nữa
+        Adb::shell(serial, "cmd statusbar expand-settings", 10000);
+        sleepS(1.0);
+        xml = dumpUi(serial);
+        t = findTorchTile(xml);
+    }
+    auto closePanel = [&] { Adb::shell(serial, "cmd statusbar collapse", 10000); };
+    if (xml.isEmpty()) {
+        closePanel();
+        return {false, "không đọc được màn hình (uiautomator lỗi) — thử lại"};
+    }
+    if (!t.found) {
+        closePanel();
+        return {false, "không thấy ô Đèn pin trong bảng cài đặt nhanh — kéo ô Đèn pin lên trang đầu"};
+    }
+    if (t.state == (on ? 1 : 0)) {
+        closePanel();
+        return {true, on ? "đèn pin đã bật sẵn" : "đèn pin đã tắt sẵn"};
+    }
+    Adb::shell(serial, QString("input tap %1 %2").arg(t.x).arg(t.y), 10000);
+    sleepS(1.0);
+    const TorchTile after = findTorchTile(dumpUi(serial));
+    closePanel();
+    if (after.found && after.state >= 0) {
+        if (after.state == (on ? 1 : 0))
+            return {true, on ? "đã bật đèn pin" : "đã tắt đèn pin"};
+        return {false, on ? "bấm rồi nhưng đèn pin vẫn tắt (camera đang bị app khác dùng?)" : "bấm rồi nhưng đèn pin vẫn bật"};
+    }
+    return {true, on ? "đã bấm bật đèn pin (không đọc được trạng thái)" : "đã bấm tắt đèn pin (không đọc được trạng thái)"};
+}
+
 } // namespace Tools

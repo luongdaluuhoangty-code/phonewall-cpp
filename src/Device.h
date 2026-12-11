@@ -74,7 +74,13 @@ public:
     std::atomic<bool> gpu{false};
     std::atomic<int> vidW{0}, vidH{0};           // kích thước server báo (bắt buộc dùng khi gửi chạm)
     std::atomic<int> frameW{0}, frameH{0};
-    std::atomic<long long> lastInputMs{0};       // lần cuối được chạm/bấm (để không đổi nét giữa lúc đang thao tác)
+    std::atomic<long long> lastInputMs{0};
+    // Đo độ trễ (bảng "📊 Độ trễ các máy"); -1 = chưa có số đo
+    std::atomic<int> sendLagMs{-1};              // bấm trên PC → lệnh ra khỏi PC (dồn hàng / USB chậm)
+    std::atomic<int> videoLagMs{-1};             // hình đang chậm hơn mức nhanh nhất của chính máy này bao nhiêu
+    std::atomic<int> respMs{-1};                 // nhả chạm → khung hình mới đầu tiên về tới PC
+    std::atomic<long long> tapSentMs{0};
+    void resetLatency() { sendLagMs = -1; videoLagMs = -1; respMs = -1; tapSentMs = 0; }       // lần cuối được chạm/bấm (để không đổi nét giữa lúc đang thao tác)
 
     // Giao diện vừa phóng to ô của máy (lên khung lớn): vẽ lại NGAY khung gốc cuối cùng ở cỡ mới.
     // Màn hình điện thoại đứng yên thì scrcpy không gửi khung mới → không vẽ lại thì khung lớn bị mờ (ảnh ô nhỏ phóng to).
@@ -101,7 +107,7 @@ private:
     void cleanup();
     void setPhase(const QString &p);
     void closeSockets();
-    void send(std::string data, bool droppable = false);
+    void send(std::string data, bool droppable = false, bool tap = false);
     sock_t connectServer(bool first, class QProcess *proc);
 
     std::mutex m_lastMtx;                        // khung gốc cuối cùng (chưa thu nhỏ) để vẽ lại khi phóng to
@@ -133,6 +139,7 @@ private:
 
     std::mutex m_qmtx;
     std::condition_variable m_qcv;
-    std::deque<std::string> m_queue;
+    struct QItem { std::string d; long long t; bool tap; };   // t = lúc xếp hàng, tap = nhả chạm / nhả phím
+    std::deque<QItem> m_queue;
     long long m_clipSeq = 0;
 };

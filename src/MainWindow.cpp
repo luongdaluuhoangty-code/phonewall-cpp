@@ -894,6 +894,7 @@ void MainWindow::buildUi()
     dmenu->addAction("🔄 Kết nối lại máy lỗi (máy đang tick)", this, &MainWindow::reconnectBad);
     dmenu->addAction("📐 Đồng bộ độ phân giải (click không lệch)...", this, &MainWindow::syncDisplayDialog);
     dmenu->addAction("🔎 So sánh màn hình các máy (tìm vì sao click lệch)...", this, &MainWindow::compareScreens);
+    dmenu->addAction("📊 Độ trễ các máy (máy nào click chậm hơn)...", this, &MainWindow::latencyDialog);
     dmenu->addAction("📧 Xuất tài khoản Gmail các máy đang tick...", this, &MainWindow::exportAccounts);
     dmenu->addSeparator();
     dmenu->addAction("🔁 Khởi động lại máy đang tick...", this, [this] { rebootDevices(tickedDevices()); });
@@ -1177,6 +1178,119 @@ void MainWindow::checkAll(bool v)
 {
     for (Tile *t : m_tiles)
         t->check->setChecked(v);
+}
+
+// Bảng độ trễ: so các máy với nhau, máy chậm hơn hẳn (so với trung vị) tô đỏ. Cập nhật mỗi giây.
+void MainWindow::latencyDialog()
+{
+    auto *dlg = new QDialog(this);
+    dlg->setAttribute(Qt::WA_DeleteOnClose);
+    dlg->setWindowTitle("📊 Độ trễ các máy — máy nào click chậm hơn");
+    dlg->resize(900, 600);
+    auto *v = new QVBoxLayout(dlg);
+    auto *note = new QLabel(
+        "<b>Gửi lệnh</b>: từ lúc bấm trên PC tới lúc lệnh ra khỏi PC (cao = USB/adb của máy đó nghẽn).<br>"
+        "<b>Hình chậm</b>: hình máy đó đang về trễ hơn bình thường bao nhiêu (cao = máy/USB quá tải → thấy click chậm).<br>"
+        "<b>Phản hồi chạm</b>: nhả chạm → khung hình mới đầu tiên (chỉ chính xác khi màn hình đứng yên, game chạy liên tục thì số nhỏ).<br>"
+        "Bấm thử vài lần ở chế độ <b>Đồng bộ</b> rồi xem: ô <span style='color:#d32f2f'><b>đỏ</b></span> = chậm hơn hẳn các máy khác.");
+    note->setWordWrap(true);
+    v->addWidget(note);
+    auto *table = new QTableWidget(0, 7);
+    table->setHorizontalHeaderLabels({"Máy", "Serial", "Gửi lệnh (ms)", "Hình chậm (ms)", "Phản hồi chạm (ms)", "Hình/giây", "Nhận xét"});
+    table->horizontalHeader()->setStretchLastSection(true);
+    table->verticalHeader()->setVisible(false);
+    table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    table->setSortingEnabled(false);
+    v->addWidget(table, 1);
+    auto *h = new QHBoxLayout;
+    auto *reset = new QPushButton("Đặt lại số đo");
+    h->addWidget(reset);
+    h->addStretch(1);
+    auto *close = new QPushButton("Đóng");
+    h->addWidget(close);
+    v->addLayout(h);
+    connect(close, &QPushButton::clicked, dlg, &QDialog::close);
+    QPointer<MainWindow> self(this);
+    connect(reset, &QPushButton::clicked, dlg, [self] {
+        if (self)
+            for (Device *d : self->m_devices)
+                d->resetLatency();
+    });
+    auto prev = std::make_shared<QHash<QString, long long>>();
+    auto prevT = std::make_shared<qint64>(nowMs());
+    auto refresh = [self, table, prev, prevT] {
+        if (!self)
+            return;
+        const qint64 now = nowMs();
+        const double dt = std::max<qint64>(1, now - *prevT) / 1000.0;
+        *prevT = now;
+        QStringList keys = self->serials();
+        struct Row { QString name, serial; int send, video, resp; double fps; };
+        QList<Row> rows;
+        for (const QString &k : keys) {
+            Device *d = self->m_devices.value(k);
+            if (!d)
+                continue;
+            const long long n = d->nDecoded;
+            const double fps = prev->contains(k) ? std::max(0.0, (n - prev->value(k)) / dt) : -1;
+            (*prev)[k] = n;
+            rows << Row{self->label(d), k, d->sendLagMs, d->videoLagMs, d->respMs, fps};
+        }
+        auto median = [&](auto get) {
+            QList<int> v;
+            for (const Row &r : rows)
+                if (get(r) >= 0)
+                    v << get(r);
+            if (v.isEmpty())
+                return -1;
+            std::sort(v.begin(), v.end());
+            return v[v.size() / 2];
+        };
+        const int mSend = median([](const Row &r) { return r.send; });
+        const int mVideo = median([](const Row &r) { return r.video; });
+        const int mResp = median([](const Row &r) { return r.resp; });
+        auto slow = [](int val, int med, int extra) { return val >= 0 && med >= 0 && val > med * 2 && val > med + extra; };
+        table->setRowCount(rows.size());
+        for (int i = 0; i < rows.size(); ++i) {
+            const Row &r = rows[i];
+            const bool sS = slow(r.send, mSend, 50), sV = slow(r.video, mVideo, 150), sR = slow(r.resp, mResp, 200);
+            QStringList why;
+            if (sS)
+                why << "gửi lệnh chậm (USB/adb nghẽn)";
+            if (sV)
+                why << "hình về chậm (máy/USB quá tải)";
+            if (sR)
+                why << "phản hồi chạm chậm";
+            if (r.send < 0 && r.resp < 0)
+                why << "chưa bấm lần nào";
+            auto cell = [&](int col, const QString &t, bool red) {
+                auto *it = table->item(i, col);
+                if (!it) {
+                    it = new QTableWidgetItem;
+                    table->setItem(i, col, it);
+                }
+                it->setText(t);
+                it->setForeground(QColor(red ? "#d32f2f" : "#000"));
+                QFont f = it->font();
+                f.setBold(red);
+                it->setFont(f);
+            };
+            auto num = [](int x) { return x < 0 ? QString("—") : QString::number(x); };
+            cell(0, r.name, sS || sV || sR);
+            cell(1, r.serial, false);
+            cell(2, num(r.send), sS);
+            cell(3, num(r.video), sV);
+            cell(4, num(r.resp), sR);
+            cell(5, r.fps < 0 ? QString("—") : QString::number(r.fps, 'f', 1), false);
+            cell(6, why.isEmpty() ? QString("bình thường") : why.join(" · "), sS || sV || sR);
+        }
+        table->resizeColumnsToContents();
+    };
+    auto *timer = new QTimer(dlg);
+    connect(timer, &QTimer::timeout, dlg, refresh);
+    timer->start(1000);
+    refresh();
+    dlg->show();
 }
 
 // Menu chuột phải: sửa hình trên PhoneWall sai khác điện thoại (kẹt khung cũ / nhấp nháy / chỉ thấy hình nền)

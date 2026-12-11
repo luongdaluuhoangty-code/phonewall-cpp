@@ -13,6 +13,7 @@
 #include <QSettings>
 
 #include <algorithm>
+#include <climits>
 #include <chrono>
 #include <cstring>
 #include <memory>
@@ -452,6 +453,8 @@ void Device::videoLoop()
 
     std::string config, buf;
     qint64 lastEmit = 0;
+    // độ trễ hình: (lúc nhận − giờ chụp của máy); phần cố định (lệch đồng hồ) bỏ đi bằng mức thấp nhất 30 giây gần đây
+    qint64 minOff = LLONG_MAX, winMin = LLONG_MAX, winStart = nowMs();
     char hdr[12];
     while (m_wanted && !m_restarting) {
         if (!Net::recvAll(video, hdr, 12))
@@ -459,6 +462,7 @@ void Device::videoLoop()
         const quint64 ptsFlags = be64(hdr);
         const quint32 size = be32(hdr + 8);
         if (ptsFlags & kFlagSession) {                  // kích thước màn hình mới (xoay máy...)
+            minOff = winMin = LLONG_MAX;                // phiên mã hoá mới → mốc giờ mới
             vidW = int(be32(hdr + 4));
             vidH = int(be32(hdr + 8));
             setPhase(QStringLiteral("đang chạy"));
@@ -478,6 +482,28 @@ void Device::videoLoop()
         if (ptsFlags & kFlagConfig) {                   // SPS/PPS
             config = buf;
             continue;
+        }
+        {
+            const qint64 now = nowMs();
+            const qint64 off = now - qint64((ptsFlags & (kFlagConfig - 1)) / 1000);
+            winMin = std::min(winMin, off);
+            minOff = std::min(minOff, off);
+            if (now - winStart > 30000) {               // mốc trượt theo 30 giây (đồng hồ máy/PC lệch dần)
+                minOff = winMin;
+                winMin = LLONG_MAX;
+                winStart = now;
+            }
+            const int lag = int(std::clamp<qint64>(off - minOff, 0, 60000));
+            const int old = videoLagMs;
+            videoLagMs = old < 0 ? lag : (old * 8 + lag * 2) / 10;
+            const long long tap = tapSentMs;
+            if (tap > 0) {                              // khung đầu tiên sau khi nhả chạm
+                tapSentMs = 0;
+                if (now - tap < 5000) {
+                    const int r = int(now - tap), o = respMs;
+                    respMs = o < 0 ? r : (o * 6 + r * 4) / 10;
+                }
+            }
         }
         if (!config.empty()) {
             buf.insert(0, config);
@@ -576,13 +602,13 @@ void Device::ctrlReadLoop(sock_t s)
 void Device::senderLoop()
 {
     while (true) {
-        std::string data;
+        QItem it;
         {
             std::unique_lock<std::mutex> l(m_qmtx);
             m_qcv.wait(l, [this] { return m_quit || !m_queue.empty(); });
             if (m_quit)
                 return;
-            data = std::move(m_queue.front());
+            it = std::move(m_queue.front());
             m_queue.pop_front();
         }
         sock_t s;
@@ -590,17 +616,27 @@ void Device::senderLoop()
             std::lock_guard<std::mutex> l(m_mtx);
             s = m_ctrl;
         }
-        if (s != SOCK_INVALID && !Net::sendAll(s, data.data(), int(data.size())))
+        if (s == SOCK_INVALID)
+            continue;
+        if (!Net::sendAll(s, it.d.data(), int(it.d.size()))) {
             emit inputDropped(QStringLiteral("lỗi gửi lệnh - đang mất kết nối"));
+            continue;
+        }
+        const long long now = nowMs();
+        const int lag = int(std::min<long long>(now - it.t, 60000));
+        const int old = sendLagMs;
+        sendLagMs = old < 0 ? lag : (old * 7 + lag * 3) / 10;      // trung bình trượt
+        if (it.tap)
+            tapSentMs = now;
     }
 }
 
-void Device::send(std::string data, bool droppable)
+void Device::send(std::string data, bool droppable, bool tap)
 {
     std::lock_guard<std::mutex> l(m_qmtx);
     if (droppable && m_queue.size() > 30)
         return;                                         // máy chậm: bỏ bớt điểm kéo, giữ chạm/nhả
-    m_queue.push_back(std::move(data));
+    m_queue.push_back({std::move(data), nowMs(), tap});
     m_qcv.notify_one();
 }
 
@@ -675,7 +711,7 @@ void Device::touch(int action, double nx, double ny)
     put16(m, action == ACTION_UP ? 0 : 0xFFFF);
     put32(m, 0);
     put32(m, 0);
-    send(std::move(m), action == ACTION_MOVE);
+    send(std::move(m), action == ACTION_MOVE, action == ACTION_UP);
 }
 
 void Device::key(int keycode, int meta)
@@ -699,7 +735,7 @@ void Device::key(int keycode, int meta)
         put32(m, keycode);
         put32(m, 0);
         put32(m, meta);
-        send(std::move(m));
+        send(std::move(m), false, action == ACTION_UP);
     }
 }
 

@@ -89,6 +89,10 @@ public:
     // nhấp nháy / chỉ thấy hình nền). Lưu theo máy; bật/tắt có hiệu lực khi mở lại phiên.
     static bool swEncoderOn(const QString &serial);
     static void setSwEncoder(const QString &serial, bool on);
+    // tắt lớp phủ phần cứng (HW overlays): sửa hình chớp đen / chỉ thấy hình nền khi chơi game. Mất khi khởi động lại máy → áp lại mỗi lần mở luồng
+    static bool hwOverlaysOffOn(const QString &serial);
+    static void setHwOverlaysOff(const QString &serial, bool on);
+    static QString applyHwOverlays(const QString &serial, bool off);   // chạy ngay trên máy, trả về trạng thái đọc lại
 
 signals:
     void frame(const QImage &img);

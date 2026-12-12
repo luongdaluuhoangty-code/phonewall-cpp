@@ -136,6 +136,29 @@ bool Device::swEncoderOn(const QString &serial)
     return QSettings("PhoneWall", "PhoneWall").value("sw_encoder/" + QString(serial).replace(':', '_'), false).toBool();
 }
 
+bool Device::hwOverlaysOffOn(const QString &serial)
+{
+    return QSettings("PhoneWall", "PhoneWall").value("hw_overlays_off/" + QString(serial).replace(':', '_'), false).toBool();
+}
+
+void Device::setHwOverlaysOff(const QString &serial, bool on)
+{
+    QSettings st("PhoneWall", "PhoneWall");
+    const QString k = "hw_overlays_off/" + QString(serial).replace(':', '_');
+    if (on)
+        st.setValue(k, true);
+    else
+        st.remove(k);
+}
+
+QString Device::applyHwOverlays(const QString &serial, bool off)
+{
+    // giống bật "Tắt lớp phủ HW" trong Tùy chọn nhà phát triển (SurfaceFlinger 1008: 1 = tắt, 0 = bật lại)
+    const QString out = Adb::shell(serial, QString("service call SurfaceFlinger 1008 i32 %1 >/dev/null 2>&1; "
+                                                   "dumpsys SurfaceFlinger | grep -im1 'h/w composer'").arg(off ? 1 : 0), 15000);
+    return out.trimmed().left(120);
+}
+
 void Device::setSwEncoder(const QString &serial, bool on)
 {
     QSettings st("PhoneWall", "PhoneWall");
@@ -389,6 +412,8 @@ void Device::launch()
          << "audio=false" << "control=true" << "video_codec=h264" << QString("max_size=%1").arg(q.maxSize)
          << QString("video_bit_rate=%1").arg(q.bitrate) << QString("max_fps=%1").arg(q.fps) << "stay_awake=true"
          << "cleanup=true" << "log_level=info";
+    if (!aux && hwOverlaysOffOn(serial))
+        applyHwOverlays(serial, true);                 // mất sau khi khởi động lại máy → áp lại trước mỗi lần mở luồng
     if (!aux && swEncoderOn(serial)) {
         if (!m_sdk)
             m_sdk = Adb::shell(serial, "getprop ro.build.version.sdk", 8000).trimmed().toInt();

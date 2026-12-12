@@ -923,6 +923,8 @@ void MainWindow::buildUi()
     dmenu->addAction("📐 Đồng bộ độ phân giải (click không lệch)...", this, &MainWindow::syncDisplayDialog);
     dmenu->addAction("🔎 So sánh màn hình các máy (tìm vì sao click lệch)...", this, &MainWindow::compareScreens);
     dmenu->addAction("📊 Độ trễ các máy (máy nào click chậm hơn)...", this, &MainWindow::latencyDialog);
+    dmenu->addAction("🎮 Tắt lớp phủ HW (sửa hình chớp đen khi chơi game) — máy đang tick", this, [this] { hwOverlays(tickedDevices(), true); });
+    dmenu->addAction("🎮 Bật lại lớp phủ HW — máy đang tick", this, [this] { hwOverlays(tickedDevices(), false); });
     dmenu->addAction("📧 Xuất tài khoản Gmail các máy đang tick...", this, &MainWindow::exportAccounts);
     dmenu->addSeparator();
     dmenu->addAction("🔁 Khởi động lại máy đang tick...", this, [this] { rebootDevices(tickedDevices()); });
@@ -1352,6 +1354,28 @@ void MainWindow::addVideoFixActions(QMenu *m, Device *d)
         log(label(dp) + (on ? ": dùng bộ mã hoá PHẦN MỀM (máy tốn CPU hơn một chút) — mở lại luồng hình"
                             : ": về bộ mã hoá phần cứng — mở lại luồng hình"));
     });
+    QAction *b = m->addAction("🎮 Tắt lớp phủ HW cho máy này (sửa hình CHỚP ĐEN khi chơi game)");
+    b->setCheckable(true);
+    b->setChecked(Device::hwOverlaysOffOn(d->serial));
+    connect(b, &QAction::toggled, this, [this, dp](bool on) {
+        if (dp)
+            hwOverlays({dp.data()}, on);
+    });
+}
+
+void MainWindow::hwOverlays(const QList<Device *> &devs, bool off)
+{
+    if (devs.isEmpty()) {
+        log("Chưa tick máy nào");
+        return;
+    }
+    for (Device *d : devs)
+        Device::setHwOverlaysOff(d->serial, off);
+    runBatch(off ? "🎮 Tắt lớp phủ HW" : "🎮 Bật lại lớp phủ HW", devs, [off](Device *d) {
+        const QString st = Device::applyHwOverlays(d->serial, off);
+        return Outcome{true, (off ? "đã tắt lớp phủ HW (tự áp lại mỗi lần kết nối)" : "đã bật lại lớp phủ HW")
+                                 + (st.isEmpty() ? QString() : " · " + st)};
+    }, 10);
 }
 
 bool MainWindow::tileTouchOn() const

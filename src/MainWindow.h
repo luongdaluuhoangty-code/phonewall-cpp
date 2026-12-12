@@ -167,7 +167,8 @@ public:
     bool tileTouchOn() const;
     void addVideoFixActions(QMenu *m, Device *d);
     void latencyDialog();
-    void torchOn(const QList<Device *> &devs, bool on);   // bật/tắt đèn pin                         // bảng độ trễ: máy nào click chậm hơn
+    void torchOn(const QList<Device *> &devs, bool on);
+    void hwOverlays(const QList<Device *> &devs, bool off);   // tắt/bật lớp phủ HW (sửa chớp đen khi chơi game)   // bật/tắt đèn pin                         // bảng độ trễ: máy nào click chậm hơn
     UsbNet *usbNet() const { return m_net; }
     bool netAuto() const { return m_netAuto; }
     void setNetAuto(bool on);

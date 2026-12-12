@@ -1654,12 +1654,66 @@ void MainWindow::logTouch(Device *src, int action, double nx, double ny)
     f.write(QJsonDocument(o).toJson(QJsonDocument::Compact) + "\n");
 }
 
+// Sau 1 cú bấm đồng bộ: máy chính đổi hình mà máy khác đứng yên → hỏi máy đó đang hiện gì, ghi lý do vào log
+void MainWindow::checkSyncResponse(Device *src, const QList<Device *> &devs)
+{
+    struct Snap { QPointer<Device> d; long long n; };
+    QList<Snap> snaps;
+    for (Device *d : devs)
+        snaps << Snap{d, d->nDecoded};
+    QPointer<Device> sp(src);
+    const long long srcN = src->nDecoded;
+    QPointer<MainWindow> self(this);
+    QTimer::singleShot(1800, this, [self, sp, srcN, snaps] {
+        if (!self || !sp || sp->nDecoded <= srcN)
+            return;                                     // máy chính không đổi hình → không so được
+        const qint64 now = nowMs();
+        for (const Snap &s : snaps) {
+            if (!s.d || s.d == sp || !s.d->wanted() || s.d->nDecoded > s.n)
+                continue;
+            if (now - self->m_syncWarned.value(s.d->serial, 0) < 15000)
+                continue;
+            self->m_syncWarned[s.d->serial] = now;
+            if (self->m_tiles.contains(s.d->serial))
+                self->m_tiles[s.d->serial]->flashWarn();
+            const QString serial = s.d->serial, name = self->label(s.d);
+            std::thread([self, serial, name] {
+                const QString out = Adb::shell(serial,
+                    "dumpsys power | grep -m1 -E 'mWakefulness='; dumpsys window | grep -m1 -E 'mCurrentFocus='; "
+                    "dumpsys window | grep -m1 -E 'isStatusBarKeyguard=|mShowingLockscreen=|KeyguardController'", 10000);
+                const QString o = out.toLower();
+                QString why;
+                if (out.trimmed().isEmpty())
+                    why = "adb không trả lời (máy đang rớt kết nối?)";
+                else if (o.contains("wakefulness=asleep") || o.contains("wakefulness=dozing"))
+                    why = "màn hình máy đang NGỦ (tắt hẳn) → bấm ☀ Bật màn hình + mở khóa";
+                else if (o.contains("gametools") || o.contains("game.gos"))
+                    why = "đang bật KHÓA CHẠM của Game Booster → kéo ổ khóa, tắt 'Khóa màn hình tự động' trong Cài đặt Game Booster";
+                else if (o.contains("application not responding") || o.contains("application error"))
+                    why = "game bị TREO (hộp thoại 'không phản hồi')";
+                else if (o.contains("keyguard") && o.contains("mcurrentfocus") && (o.contains("statusbar") || o.contains("notificationshade")))
+                    why = "đang ở MÀN HÌNH KHÓA hoặc thanh thông báo đang kéo xuống";
+                else {
+                    QRegularExpressionMatch m = QRegularExpression("mCurrentFocus=Window\\{\\S+ u\\d+ ([^}\\s]+)").match(out);
+                    const QString win = m.hasMatch() ? m.captured(1).remove('}') : QString("?");
+                    why = "hình không đổi sau cú bấm (cửa sổ đang mở: " + win.left(80) +
+                          ") — máy chậm/khác màn hình với máy chính, hoặc cú bấm rơi vào chỗ trống";
+                }
+                if (self)
+                    self->logAsync(QString("⚠ %1 không phản ứng khi bấm đồng bộ: %2").arg(name, why));
+            }).detach();
+        }
+    });
+}
+
 void MainWindow::dispatchTouch(Device *src, int action, double nx, double ny)
 {
     logTouch(src, action, nx, ny);
     if (!m_sync->isChecked())
         Device::markHot(src, 2000);                     // đang bấm 1 máy → các ô khác vẽ thưa 2 giây
     const QList<Device *> ts = targets(src);
+    if (action == ACTION_UP && ts.size() > 1 && ts.contains(src))
+        checkSyncResponse(src, ts);
     if (!m_smart || !m_smart->isChecked() || ts.size() < 2) {
         for (Device *d : ts)
             d->touch(action, nx, ny);

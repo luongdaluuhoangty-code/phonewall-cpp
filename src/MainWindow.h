@@ -168,7 +168,8 @@ public:
     void addVideoFixActions(QMenu *m, Device *d);
     void latencyDialog();
     void torchOn(const QList<Device *> &devs, bool on);
-    void hwOverlays(const QList<Device *> &devs, bool off);   // tắt/bật lớp phủ HW (sửa chớp đen khi chơi game)   // bật/tắt đèn pin                         // bảng độ trễ: máy nào click chậm hơn
+    void hwOverlays(const QList<Device *> &devs, bool off);
+    void checkSyncResponse(Device *src, const QList<Device *> &devs);   // tắt/bật lớp phủ HW (sửa chớp đen khi chơi game)   // bật/tắt đèn pin                         // bảng độ trễ: máy nào click chậm hơn
     UsbNet *usbNet() const { return m_net; }
     bool netAuto() const { return m_netAuto; }
     void setNetAuto(bool on);
@@ -287,6 +288,7 @@ private:
 
     QHash<QString, QPair<Quality, qint64>> m_autoSince;
     QHash<QString, qint64> m_dropWarned;
+    QHash<QString, qint64> m_syncWarned;             // đã cảnh báo 'không phản ứng khi bấm đồng bộ'
     qint64 m_statsT = 0;
     long long m_statsDec = 0, m_statsShown = 0;
 

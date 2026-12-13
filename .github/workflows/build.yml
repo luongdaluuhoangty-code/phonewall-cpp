@@ -2,6 +2,9 @@ name: build-windows
 
 on:
   push:
+    paths-ignore:
+      - 'tools/**'
+      - '.github/workflows/remote-apk.yml'
   workflow_dispatch:
 
 jobs:

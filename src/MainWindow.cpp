@@ -804,6 +804,7 @@ void MainWindow::buildUi()
             pushPaths(m_active, {d});
     });
     amenu->addSeparator();
+    amenu->addAction("📤 Xuất app từ máy đang chọn (ra file / cài sang máy khác)...", this, &MainWindow::exportAppDialog);
     amenu->addAction("🗑 Gỡ app...", this, &MainWindow::uninstallDialog);
     amenu->addSeparator();
     amenu->addAction("🧦 Điền proxy vào SocksDroid (app đã mở sẵn)...", this, &MainWindow::proxyDialog);
@@ -2479,6 +2480,54 @@ void MainWindow::uninstallDialog()
     if (devs.isEmpty())
         return;
     runBatch("Gỡ " + pkg, devs, [pkg](Device *d) { return Tools::uninstall(d->serial, pkg); }, 4);
+}
+
+void MainWindow::exportAppDialog()
+{
+    if (!m_active) {
+        log("Hãy click chọn 1 máy trước (máy có app cần lấy)");
+        return;
+    }
+    Device *src = m_active;
+    const QStringList pkgs = Tools::userPackages(src->serial);
+    if (pkgs.isEmpty()) {
+        log("Máy không có app nào do người dùng cài");
+        return;
+    }
+    bool ok = false;
+    const QString pkg = QInputDialog::getItem(this, "Xuất app", QString("Chọn app trên %1 (gõ để tìm):").arg(label(src)),
+                                              pkgs, 0, true, &ok).trimmed();
+    if (!ok || pkg.isEmpty())
+        return;
+    QSettings st("PhoneWall", "PhoneWall");
+    QString dir = st.value("export_apk_dir", QDir::homePath() + "/Documents/PhoneWall_APK").toString();
+    dir = QFileDialog::getExistingDirectory(this, "Lưu file app vào thư mục", dir);
+    if (dir.isEmpty())
+        return;
+    st.setValue("export_apk_dir", dir);
+    log(QString("📤 Đang lấy %1 từ %2 (game to + OBB có thể mất vài phút)...").arg(pkg, label(src)));
+    QPointer<MainWindow> self(this);
+    runBatch("Xuất app " + pkg, {src}, [pkg, dir](Device *d) { return Tools::exportApp(d->serial, pkg, dir); }, 1,
+             [self, src](Device *, Outcome r) {
+                 if (!self || !r.first)
+                     return;
+                 const QString path = r.second.section(" (", 0, 0);
+                 self->log("📤 Đã lưu: " + path + "  → chép file này sang PC khác, hoặc kéo thả vào ô máy để cài");
+                 QList<Device *> targets;
+                 for (const QString &s : self->serials())
+                     if (self->isTicked(s) && self->m_devices.value(s) && self->m_devices.value(s) != src)
+                         targets << self->m_devices.value(s);
+                 if (!QFileInfo(path).isFile())
+                     return;
+                 if (!targets.isEmpty()) {
+                     if (QMessageBox::question(self, "Cài sang máy khác",
+                                               QString("Đã lưu %1.\n\nCài luôn cho %2 máy đang tick?")
+                                                   .arg(QFileInfo(path).fileName()).arg(targets.size())) == QMessageBox::Yes)
+                         self->installApksOn(targets, {path});
+                 } else {
+                     self->log("   (muốn cài sang máy khác: tick các máy đó rồi 📦 → ✅ Cài APK cho TẤT CẢ máy đang tick → chọn file trên)");
+                 }
+             });
 }
 
 void MainWindow::proxyDialog()

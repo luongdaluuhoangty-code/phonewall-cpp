@@ -333,6 +333,90 @@ QStringList userPackages(const QString &serial)
     return pkgs;
 }
 
+Outcome exportApp(const QString &serial, const QString &pkg, const QString &outDir)
+{
+    QStringList remotes;
+    for (const QString &l : Adb::shell(serial, "pm path " + shQuote(pkg), 30000).split('\n'))
+        if (l.trimmed().startsWith("package:"))
+            remotes << l.trimmed().mid(8);
+    if (remotes.isEmpty())
+        return {false, "máy không có app " + pkg};
+    QString ver = QRegularExpression("versionName=(\\S+)")
+                      .match(Adb::shell(serial, "dumpsys package " + shQuote(pkg) + " | grep versionName", 30000))
+                      .captured(1);
+    QString name = pkg + (ver.isEmpty() ? QString() : "_" + ver);
+    name.replace(QRegularExpression("[^A-Za-z0-9._-]"), "_");
+    const QString obbRemote = "/sdcard/Android/obb/" + pkg;
+    const bool hasObb = !Adb::shell(serial, "ls " + shQuote(obbRemote) + " 2>/dev/null").trimmed().isEmpty();
+
+    // kéo về thư mục tạm (đường dẫn không dấu) rồi mới chép sang thư mục người dùng chọn
+    QTemporaryDir tmp(QDir::tempPath() + "/pw_export_XXXXXX");
+    if (!tmp.isValid())
+        return {false, "không tạo được thư mục tạm trên PC"};
+    QStringList entries;
+    for (int i = 0; i < remotes.size(); ++i) {
+        QString fn = QFileInfo(remotes[i]).fileName();
+        if (fn.isEmpty() || entries.contains(fn))
+            fn = QString("part%1.apk").arg(i);
+        Adb::Result r = Adb::run(serial, {"pull", remotes[i], QDir::toNativeSeparators(tmp.path() + "/" + fn)}, 3600000);
+        if (r.code != 0 || !QFileInfo::exists(tmp.path() + "/" + fn))
+            return {false, "không lấy được " + fn + ": " + r.text().right(120)};
+        entries << fn;
+    }
+    if (hasObb) {
+        QDir().mkpath(tmp.path() + "/Android/obb");
+        Adb::Result r = Adb::run(serial, {"pull", obbRemote, QDir::toNativeSeparators(tmp.path() + "/Android/obb/")}, 3 * 3600000);
+        if (r.code != 0)
+            return {false, "không lấy được dữ liệu OBB: " + r.text().right(120)};
+        entries << "Android";
+    }
+    qint64 total = 0;
+    for (const QString &e : entries)
+        total += sizeOf(tmp.path() + "/" + e);
+    QDir().mkpath(outDir);
+    const qint64 freeB = QStorageInfo(outDir).bytesAvailable();
+    if (freeB > 0 && freeB < total + 200LL * 1048576)
+        return {false, QString("ổ đĩa lưu thiếu chỗ: cần ~%1, còn %2").arg(gb(total), gb(freeB))};
+
+    if (entries.size() == 1) {                       // app 1 file, không OBB → .apk thường
+        const QString dst = QDir(outDir).filePath(name + ".apk");
+        QFile::remove(dst);
+        if (!QFile::copy(tmp.path() + "/" + entries[0], dst))
+            return {false, "không ghi được " + dst};
+        return {true, QDir::toNativeSeparators(dst)};
+    }
+    // nhiều mảnh apk (+ OBB) → gói .apks (zip): PhoneWall / SAI cài lại đủ cả mảnh và OBB
+    const QString zipTmp = tmp.path() + "/../" + QFileInfo(tmp.path()).fileName() + ".apks";
+    QProcess p;
+    Adb::hideWindow(p);
+    p.start("tar", QStringList{"--format=zip", "-cf", QDir::toNativeSeparators(zipTmp), "-C",
+                               QDir::toNativeSeparators(tmp.path())} + entries);
+    const bool zipped = p.waitForStarted(5000) && p.waitForFinished(3 * 3600000) && p.exitCode() == 0
+                        && QFileInfo(zipTmp).size() > 0;
+    if (zipped) {
+        const QString dst = QDir(outDir).filePath(name + ".apks");
+        QFile::remove(dst);
+        const bool ok = QFile::rename(zipTmp, dst) || QFile::copy(zipTmp, dst);
+        QFile::remove(zipTmp);
+        if (!ok)
+            return {false, "không ghi được " + dst};
+        return {true, QDir::toNativeSeparators(dst)};
+    }
+    QFile::remove(zipTmp);
+    // không nén được → để nguyên thư mục: khi cài chọn HẾT các file .apk trong đó (và chép thư mục Android/obb)
+    const QString dstDir = QDir(outDir).filePath(name);
+    QDir(dstDir).removeRecursively();
+    QDirIterator it(tmp.path(), QDir::Files, QDirIterator::Subdirectories);
+    while (it.hasNext()) {
+        const QString f = it.next();
+        const QString dst = dstDir + "/" + QDir(tmp.path()).relativeFilePath(f);
+        QDir().mkpath(QFileInfo(dst).path());
+        if (!QFile::copy(f, dst))
+            return {false, "không ghi được " + dst};
+    }
+    return {true, QDir::toNativeSeparators(dstDir) + " (thư mục - khi cài chọn hết các file .apk trong đó)"};
+}
+
 Outcome uninstall(const QString &serial, const QString &pkg)
 {
     const QString out = Adb::run(serial, {"uninstall", pkg}, 120000).text();

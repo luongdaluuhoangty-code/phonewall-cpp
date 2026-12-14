@@ -219,6 +219,7 @@ private:
     void pushPaths(Device *source, const QStringList &paths);
     QString askRemoteDir(const QStringList &paths);
     void uninstallDialog();
+    void exportAppDialog();
     void proxyDialog();
     void checkDevices();
     void wakeDevices();

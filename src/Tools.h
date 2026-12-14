@@ -26,6 +26,9 @@ Outcome installSplit(const QString &serial, const QStringList &apks);   // các 
 Outcome pushPath(const QString &serial, const QString &local, QString remoteDir);
 Outcome uninstall(const QString &serial, const QString &pkg);
 QStringList userPackages(const QString &serial);
+// Lấy app đã cài trên máy ra PC: 1 file .apk, hoặc .apks (zip gồm các mảnh apk + thư mục OBB) để cài sang máy khác.
+// Thành công: second = đường dẫn file đã lưu.
+Outcome exportApp(const QString &serial, const QString &pkg, const QString &outDir);
 
 struct DiagInfo {
     int awake = -1;            // -1 không rõ, 0 tắt, 1 bật

@@ -2597,16 +2597,34 @@ class RecorderApp(tk.Tk):
     def _add_action(self, act, refresh=True):
         if act.get("type") in COORD_TYPES and "res" not in act:
             act["res"] = [self.screen_w, self.screen_h]
-        self.actions.append(act)
+        # Đang chọn 1 dòng (và không đang ghi) → chèn NGAY DƯỚI dòng đó; không chọn gì → thêm cuối danh sách
+        at = len(self.actions)
+        chain = getattr(self, "_chain_at", None)
+        if chain is not None and chain <= len(self.actions):
+            at = chain                                     # nhiều lệnh thêm liền nhau → giữ đúng thứ tự
+        elif not self._recording:
+            try:
+                sel = self._sel_actions()
+            except Exception:
+                sel = []
+            if sel:
+                at = max(sel) + 1
+        new = [act]
         c = getattr(self, "_rs_auto", None)
         if c is None:
             cf = load_config()
             c = self._rs_auto = (bool(cf.get("rs_auto", False)), float(cf.get("rs_ins_a", 0.5)), float(cf.get("rs_ins_b", 2.0)))
         if act.get("type") == "sleep" and c[0]:      # tự thêm chờ ngẫu nhiên ngay dưới SLEEP mới
-            self.actions.append({"type": "wait_r", "min": c[1], "max": c[2]})
+            new.append({"type": "wait_r", "min": c[1], "max": c[2]})
+        self.actions[at:at] = new
+        self._chain_at = None if refresh else at + len(new)
         if refresh:
-            self._refresh_list()
-            self.actions_list.see("end")
+            if at < len(self.actions) - len(new):
+                self._refresh_list(select=[at + len(new) - 1])      # chọn dòng mới → thêm tiếp sẽ nối ngay sau
+                self.info_label.config(text=f"Đã chèn vào dòng #{at + 1}")
+            else:
+                self._refresh_list()
+                self.actions_list.see("end")
 
     def _sel_actions(self):
         return [self._view_map[i] for i in self.actions_list.curselection() if i < len(self._view_map)]
@@ -2641,6 +2659,7 @@ class RecorderApp(tk.Tk):
         return head + describe_action(a) + res_str + note_str
 
     def _refresh_list(self, select=None):
+        self._chain_at = None
         lb = self.actions_list
         kw = self.search_var.get().strip().lower()
         top = lb.yview()[0]

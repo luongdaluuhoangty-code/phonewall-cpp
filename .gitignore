@@ -1,3 +1,4 @@
 build/
 ffmpeg/
 dist/
+__pycache__/

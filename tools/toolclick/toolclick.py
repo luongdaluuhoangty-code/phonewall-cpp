@@ -4125,6 +4125,22 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
             else:
                 msg = (f"WAIT_TAP_IF: đợi {timeout:g}s không thấy {name} quanh ({a['x']},{a['y']}) — "
                        f"điểm cao nhất {best:.3f}")
+                try:                                   # ảnh có nằm chỗ khác trên màn hình không? (bản đồ bị kéo lệch...)
+                    old_r = _SEARCH_REGION.pop(serial, None)
+                    try:
+                        gx, gy, gs, _, _ = find_template_on_screen(serial, a["tpl"], a["min_score"], 1.0, 1.0, 1,
+                                                                   base_dir=base_dir)
+                    finally:
+                        if old_r is not None:
+                            _SEARCH_REGION[serial] = old_r
+                    if gx is not None:
+                        d = int(((gx - dx) ** 2 + (gy - dy) ** 2) ** 0.5)
+                        msg += (f" — ảnh CÓ trên màn hình ở ({gx},{gy}), lệch {d}px khỏi điểm lệnh "
+                                f"→ tăng bán kính r lên ~{d + 40} (Coord: Sửa dòng này)")
+                    else:
+                        msg += " — cả màn hình cũng không thấy (chưa tới màn này / ảnh mẫu dính hình động)"
+                except Exception:
+                    pass
                 fail = a["files"][0] if a["files"] else None
                 if fail:
                     if log_fn: log_fn(serial, msg + f" → chạy {os.path.basename(fail)}")

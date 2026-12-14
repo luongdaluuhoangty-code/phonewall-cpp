@@ -2563,6 +2563,11 @@ class RecorderApp(tk.Tk):
         s = json.dumps(self.actions, ensure_ascii=False)
         if s == self._history[self._hist_pos]:
             return
+        try:                                   # thêm / xoá / dời dòng → màu chạy thử cũ không còn đúng dòng
+            if len(json.loads(self._history[self._hist_pos])) != len(self.actions) and self._run_marks:
+                self._run_marks = {}
+        except Exception:
+            pass
         del self._history[self._hist_pos + 1:]
         self._history.append(s)
         if len(self._history) > 200:

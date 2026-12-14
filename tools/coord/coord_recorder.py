@@ -730,6 +730,9 @@ def parse_line(line):
             for tk_ in parts[4:]:
                 if tk_.upper() == "XY":
                     a["exact"] = True
+                elif tk_.upper().startswith("OFF="):        # ảnh mẫu nằm lệch khỏi điểm chạm (né hình động)
+                    ox, oy = tk_[4:].split(",")
+                    a["off"] = [int(float(ox)), int(float(oy))]
                 elif tk_.lower().endswith(".txt"):
                     files.append(tk_)
                 else:
@@ -953,6 +956,10 @@ def action_lines(a, ctx):
         tpl = copy_template(a.get("path", ""), ctx, a.get("tpl_res") or res)
         sc = a.get("min_score", 0.75)
         xy = " XY" if a.get("exact") else ""
+        if a.get("off"):
+            ox_, oy_ = S(a["x"] + a["off"][0], a["y"] + a["off"][1])
+            if (ox_ - x, oy_ - y) != (0, 0):
+                xy += f" OFF={ox_ - x},{oy_ - y}"
         ctx["needs"].add("TAP_IF / WAIT_TAP_IF / IF_IMG_AT (toolclick v2.5 trở lên)")
         if t == "tap_if":
             return [f"TAP_IF {tpl} {x} {y} {r} {sc}{xy}"]
@@ -1028,6 +1035,48 @@ def build_export_lines(actions, ctx):
     return out
 
 
+def pick_stable_box(frames, x, y, box, sw, sh, reach=None):
+    """Tìm ô ảnh mẫu ĐỨNG YÊN gần điểm chạm, dựa trên vài khung hình liên tiếp trước lúc chạm.
+    Trả về (độ động tại điểm chạm, (dx, dy, độ động ô chọn) hoặc None). Độ động: 0 = đứng yên."""
+    from PIL import ImageChops, ImageStat
+    if len(frames) < 2:
+        return None
+    q = 4
+    size = (max(1, sw // q), max(1, sh // q))
+    small = [f.convert("L").resize(size) for f in frames]
+    motion = ImageChops.difference(small[0], small[1])
+    for i in range(1, len(small) - 1):
+        motion = ImageChops.lighter(motion, ImageChops.difference(small[i], small[i + 1]))
+    gray = small[-1]
+    b = max(8, box // q)
+    hb = b // 2
+    r_ = max(2 * box, 200) if reach is None else reach
+    R = max(b, r_ // q)
+    cx0, cy0 = x // q, y // q
+    step = max(2, b // 4)
+
+    def stats(cx, cy):
+        bx = (cx - hb, cy - hb, cx - hb + b, cy - hb + b)
+        if bx[0] < 0 or bx[1] < 0 or bx[2] > size[0] or bx[3] > size[1]:
+            return None
+        return ImageStat.Stat(motion.crop(bx)).mean[0], ImageStat.Stat(gray.crop(bx)).stddev[0]
+
+    here = stats(cx0, cy0)
+    best = None
+    for dy in range(-R, R + 1, step):
+        for dx in range(-R, R + 1, step):
+            if dx * dx + dy * dy > R * R:
+                continue
+            st = stats(cx0 + dx, cy0 + dy)
+            if not st or st[1] < 12:              # vùng trơn (1 màu) không làm ảnh mẫu được
+                continue
+            d = (dx * dx + dy * dy) ** 0.5
+            cost = st[0] * 4 + d * 0.15           # ưu tiên đứng yên, rồi tới gần điểm chạm
+            if best is None or cost < best[0]:
+                best = (cost, dx * q, dy * q, st[0])
+    return (here[0] if here else 99.0), (best[1:] if best else None)
+
+
 def describe_action(a):
     t = a.get("type")
     b = os.path.basename
@@ -1038,6 +1087,8 @@ def describe_action(a):
             s += f" ⏱{float(a.get('timeout', 10)):g}s" + (f" | không thấy → {b(a['fail'])}" if a.get("fail") else "")
         if t == "if_img_at":
             s += f" → {b(a.get('then', ''))}" + (f" | ELSE → {b(a['else'])}" if a.get("else") else "")
+        if a.get("off"):
+            s += f" ⊕ảnh lệch {a['off'][0]},{a['off'][1]}"
         return s + (" XY" if a.get("exact") else "")
     if t == "tap":
         return f"TAP {a.get('x')} {a.get('y')}"
@@ -1833,7 +1884,24 @@ class RecorderApp(tk.Tk):
         if frame.size != (sw, sh):
             frame = frame.resize((sw, sh), RS_LANCZOS)
         x, y, h = int(a["x"]), int(a["y"]), box // 2
-        x1, y1, x2, y2 = max(0, x - h), max(0, y - h), min(sw, x + h), min(sh, y + h)
+        tx, ty = x, y                                    # tâm ảnh mẫu (mặc định = điểm chạm)
+        moving_note = ""
+        try:
+            if tp is None:
+                tp = time.time()
+            fr = [f[2] for f in list(self._frames) if f[1] == self.serial and tp - 4.0 <= f[0] <= tp - 0.25]
+            res_ = pick_stable_box(fr[-5:], x, y, min(box, 90), sw, sh) if len(fr) >= 2 else None
+            if res_:
+                here_m, best = res_
+                if here_m > 3.0 and best and best[2] < min(3.0, here_m * 0.5):
+                    h = min(box, 90) // 2                # điểm chạm đang có hình động → lấy ô đứng yên gần đó
+                    tx, ty = x + best[0], y + best[1]
+                    moving_note = f" (né hình động: ảnh lệch {best[0]},{best[1]})"
+                elif here_m > 3.0:
+                    moving_note = " (⚠ quanh điểm chạm toàn hình động)"
+        except Exception as e:
+            print(f"[STABLE] {e}")
+        x1, y1, x2, y2 = max(0, tx - h), max(0, ty - h), min(sw, tx + h), min(sh, ty + h)
         if x2 - x1 < 30 or y2 - y1 < 30:
             return a
         crop = frame.crop((x1, y1, x2, y2))
@@ -1851,7 +1919,9 @@ class RecorderApp(tk.Tk):
         except Exception:
             return a
         new = {"type": kind, "path": os.path.abspath(path), "x": x, "y": y, "radius": 60,
-               "min_score": 0.75, "exact": False, "note": "rec+ảnh"}
+               "min_score": 0.75, "exact": False, "note": "rec+ảnh" + moving_note}
+        if (tx, ty) != (x, y):
+            new["off"] = [tx - x, ty - y]
         if kind == "wait_tap_if":
             new.update(timeout=self._int(self.rec_wait_var, 10), fail="")
         return new
@@ -3433,7 +3503,10 @@ class RecorderApp(tk.Tk):
         if real and screen and tuple(real) != tuple(screen):
             self._log(f"Màn hình máy đang {real[0]}x{real[1]} (khác {screen[0]}x{screen[1]} lúc bắt đầu) → dùng số mới")
             screen = real
-        x, y = to_device(a, a["x"], a["y"], screen, serial, self._calib_on)
+        off = a.get("off") or [0, 0]
+        x0, y0 = to_device(a, a["x"], a["y"], screen, serial, self._calib_on)          # điểm chạm
+        x, y = to_device(a, a["x"] + off[0], a["y"] + off[1], screen, serial, self._calib_on)   # tâm ảnh mẫu
+        odx, ody = x - x0, y - y0
         act_res = a.get("res") or screen
         tpl_res = a.get("tpl_res") or act_res
         t0 = time.time()
@@ -3481,7 +3554,7 @@ class RecorderApp(tk.Tk):
                         best = max(best, sc)
                         fx, fy = bx1 + mx + mw / 2.0, by1 + my + mh / 2.0
                         if sc >= float(a.get("min_score", 0.75)) and abs(fx - cx) <= rr + 2 and abs(fy - cy) <= rr + 2:
-                            return int(fx / k), int(fy / k), sc
+                            return int(fx / k) - odx, int(fy / k) - ody, sc
                         reason = ""
             if timeout <= 0 or time.time() - t0 > timeout:
                 break
@@ -3901,6 +3974,7 @@ class RecorderApp(tk.Tk):
                 return
             a["path"] = os.path.abspath(path)
             a["tpl_res"] = [sw, sh]
+            a.pop("off", None)
             done += 1
         self._refresh_list(select=idx)
         self.info_label.config(text=f"Đã lấy lại ảnh mẫu cho {done} dòng (cỡ {box}px). Bấm ▶ Mục chọn để thử.")

@@ -3901,11 +3901,14 @@ def _parse_at_tokens(tokens):
     """TAP_IF tpl x y [r] [score] [XY] | WAIT_TAP_IF tpl x y [timeout] [r] [score] [XY] [fail.txt]
     | IF_IMG_AT tpl x y [r] [score] [XY] then.txt [else.txt]  (đúng định dạng Coord Recorder xuất)."""
     op = tokens[0].upper()
-    a = {"tpl": tokens[1], "x": int(float(tokens[2])), "y": int(float(tokens[3])), "exact": False}
+    a = {"tpl": tokens[1], "x": int(float(tokens[2])), "y": int(float(tokens[3])), "exact": False, "off": (0, 0)}
     nums, files = [], []
     for t in tokens[4:]:
         if t.upper() == "XY":
             a["exact"] = True
+        elif t.upper().startswith("OFF="):           # ảnh mẫu nằm lệch khỏi điểm chạm (Coord né hình động)
+            ox, oy = t[4:].split(",")
+            a["off"] = (int(float(ox)), int(float(oy)))
         elif t.lower().endswith(".txt"):
             files.append(t)
         else:
@@ -4093,12 +4096,15 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
             # Ảnh phải hiện ĐÚNG chỗ (quanh x,y trong bán kính r) mới bấm — lệnh do Coord Recorder xuất
             a = _parse_at_tokens(tokens)
             name = os.path.basename(a["tpl"])
+            ox, oy = a["off"]
+            px, py = _adapt_xy(serial, a["x"], a["y"])          # điểm chạm trên máy
+            sx_, sy_ = a["x"] + ox, a["y"] + oy                 # tâm ảnh mẫu (toạ độ script)
             timeout = a.get("timeout", 0) if op == "WAIT_TAP_IF" else 0
             start = time.time()
             best = 0.0
             hit = None
             while True:
-                dx, dy, fx, fy, score = find_template_at(serial, a["tpl"], a["x"], a["y"], a["radius"],
+                dx, dy, fx, fy, score = find_template_at(serial, a["tpl"], sx_, sy_, a["radius"],
                                                          a["min_score"], base_dir=base_dir)
                 best = max(best, score or 0.0)
                 if fx is not None:
@@ -4116,7 +4122,7 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
                     _run_script_file(serial, _resolve_script(target, base_dir), delay_mul, global_rand, log_fn)
             elif hit:
                 dx, dy, fx, fy, score = hit
-                tx, ty = (dx, dy) if a["exact"] else (fx, fy)
+                tx, ty = (px, py) if a["exact"] else (fx - (dx - px), fy - (dy - py))
                 human_tap(serial, tx, ty, log_fn)
                 if log_fn: log_fn(serial, f"{op}: thấy {name} điểm {score:.3f} → chạm ({tx},{ty})")
                 log_ok(f"({tx},{ty}) score={score:.3f}")

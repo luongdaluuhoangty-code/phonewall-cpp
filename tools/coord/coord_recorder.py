@@ -3004,10 +3004,16 @@ class RecorderApp(tk.Tk):
             end = (st["x"], st["y"])
             start = st["start"] or end
             acts = []
-            if st["last_up"] is not None:
+            # khoảng chờ tính từ lần bấm TRƯỚC (tay hay chuột PhoneWall đều được) → trộn 2 kiểu ghi vẫn đúng SLEEP
+            last_pc = getattr(self, "_ctl_last", None)
+            if last_pc is not None and st.get("pc_down"):
+                gap = int((st["pc_down"] - last_pc) * 1000)
+            elif st["last_up"] is not None:
                 gap = int((st["t_down"] - st["last_up"]) * 1000)
-                if 50 < gap < 120000:
-                    acts.append({"type": "sleep", "ms": round(gap / 10) * 10})
+            else:
+                gap = 0
+            if 50 < gap < 120000:
+                acts.append({"type": "sleep", "ms": round(gap / 10) * 10})
             self._ctl_last = time.time()
             dur = int((ts - st["t_down"]) * 1000)
             dist = ((end[0] - start[0]) ** 2 + (end[1] - start[1]) ** 2) ** 0.5

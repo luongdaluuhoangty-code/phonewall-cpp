@@ -1494,6 +1494,7 @@ class RecorderApp(tk.Tk):
         # Menu chuột phải
         self.ctx_menu = tk.Menu(self, tearoff=0)
         self.ctx_menu.add_command(label="▶ Chạy thử dòng này", command=self.test_selected)
+        self.ctx_menu.add_command(label="▶▶ Chạy từ dòng này đến hết", command=self.test_from_selected)
         self.ctx_menu.add_command(label="🔍 Thử template", command=self.test_template)
         self.ctx_menu.add_command(label="🔍 Thử template trên TẤT CẢ máy", command=self.test_template_all)
         self.ctx_menu.add_separator()

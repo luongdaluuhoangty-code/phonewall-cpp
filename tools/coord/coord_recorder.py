@@ -1600,6 +1600,9 @@ class RecorderApp(tk.Tk):
         self.ctx_menu.add_command(label="▶ Chạy thử dòng này", command=self.test_selected)
         self.ctx_menu.add_command(label="▶▶ Chạy từ dòng này đến hết", command=self.test_from_selected)
         self.ctx_menu.add_command(label="🔁 Đổi vuốt (SWIPE/CURVE) → TAP", command=self.swipe_to_tap)
+        self.ctx_menu.add_command(label="🖼 Xem ảnh mẫu của dòng này", command=self.view_template)
+        self.ctx_menu.add_command(label="🎯 Bỏ ảnh → TAP thường tại toạ độ này (chỗ hình động, ảnh mẫu không khớp)",
+                                  command=self.image_to_tap)
         self.ctx_menu.add_command(label="📷 Lấy lại ảnh mẫu tại điểm này (từ màn hình đang hiện)",
                                   command=self.recapture_template)
         self.ctx_menu.add_command(label="🔍 Thử template", command=self.test_template)
@@ -3901,6 +3904,56 @@ class RecorderApp(tk.Tk):
             done += 1
         self._refresh_list(select=idx)
         self.info_label.config(text=f"Đã lấy lại ảnh mẫu cho {done} dòng (cỡ {box}px). Bấm ▶ Mục chọn để thử.")
+
+    def view_template(self):
+        idx = [i for i in self._sel_actions() if self.actions[i].get("path")]
+        if not idx:
+            self.info_label.config(text="Chọn dòng có ảnh mẫu (WAIT_TAP_IF / TAP_IF / FIND_TAP...).")
+            return
+        a = self.actions[idx[0]]
+        path = a.get("path", "")
+        try:
+            img = Image.open(path).convert("RGB")
+        except Exception as e:
+            messagebox.showerror("Ảnh mẫu", f"Không mở được {path}\n{e}")
+            return
+        win = tk.Toplevel(self)
+        win.title(f"Ảnh mẫu dòng {idx[0] + 1}: {os.path.basename(path)}")
+        k = max(1, min(4, 320 // max(img.size)))
+        big = img.resize((img.size[0] * k, img.size[1] * k), RS_NEAREST)
+        ph = ImageTk.PhotoImage(big)
+        lab = tk.Label(win, image=ph)
+        lab.image = ph
+        lab.pack(padx=8, pady=8)
+        ttk.Label(win, text=f"{img.size[0]}x{img.size[1]}px · {path}\n"
+                            "Ảnh phải giống phần màn hình NGAY TRƯỚC lúc bấm. Nếu thấy màn hình khác, "
+                            "lính / hiệu ứng chuyển động → chuột phải: 📷 Lấy lại ảnh mẫu (cỡ 60) "
+                            "hoặc 🎯 Bỏ ảnh → TAP thường.", wraplength=420).pack(padx=8, pady=(0, 8))
+
+    def image_to_tap(self):
+        """Lệnh ảnh + toạ độ ở chỗ hình động (không khớp được) → TAP thường đúng toạ độ đó."""
+        idx = [i for i in self._sel_actions() if self.actions[i].get("type") in AT_TYPES + ("find_tap", "wait_tap")
+               and "x" in self.actions[i]]
+        if not idx:
+            self.info_label.config(text="Chọn dòng WAIT_TAP_IF / TAP_IF có toạ độ muốn đổi thành TAP.")
+            return
+        added = 0
+        for i in sorted(idx, reverse=True):
+            a = self.actions[i]
+            new = {"type": "tap", "x": a["x"], "y": a["y"], "note": "từ ảnh"}
+            if a.get("res"):
+                new["res"] = a["res"]
+            self.actions[i] = new
+            prev = self.actions[i - 1] if i > 0 else None
+            # lệnh ảnh tự chờ; TAP thường thì cần chờ màn hình hiện ra
+            if a.get("type") == "wait_tap_if" and not (prev and prev.get("type") in ("sleep", "wait_r")
+                                                       and (prev.get("ms", 0) >= 1500 or prev.get("type") == "wait_r")):
+                self.actions.insert(i, {"type": "sleep", "ms": 2000})
+                added += 1
+        self._refresh_list()
+        self.info_label.config(text=f"Đã đổi {len(idx)} lệnh ảnh thành TAP"
+                                    + (f", thêm {added} SLEEP 2000ms để chờ màn hình" if added else "")
+                                    + " (↶ Hoàn tác nếu nhầm).")
 
     def swipe_to_tap(self):
         """Chạm tay bị ghi nhầm thành vuốt (ngón tay xê dịch) → đổi thành TAP tại điểm nhấc tay."""

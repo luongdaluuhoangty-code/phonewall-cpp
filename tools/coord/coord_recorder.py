@@ -1641,6 +1641,16 @@ class RecorderApp(tk.Tk):
 
         ttk.Button(export_frame, text="Xuất .txt (cho toolclick)", command=self.export_txt).pack(fill="x", pady=1)
         ttk.Button(export_frame, text="Xuất nhanh → thư mục toolclick", command=self.quick_export).pack(fill="x", pady=1)
+        self.auto_sync_var = tk.BooleanVar(value=load_config().get("auto_sync", True))
+
+        def _save_auto_sync():
+            c = load_config()
+            c["auto_sync"] = self.auto_sync_var.get()
+            save_config(c)
+            if self.auto_sync_var.get():
+                self._schedule_auto_sync()
+        ttk.Checkbutton(export_frame, text="🔄 Tự cập nhật file .txt đã xuất mỗi khi sửa (toolclick luôn chạy bản mới)",
+                        variable=self.auto_sync_var, command=_save_auto_sync).pack(anchor="w")
         two = ttk.Frame(export_frame)
         two.pack(fill="x", pady=1)
         ttk.Button(two, text="Mở .txt để chỉnh", command=self.open_txt_edit).pack(side="left", fill="x", expand=True)
@@ -2568,6 +2578,7 @@ class RecorderApp(tk.Tk):
                 self._run_marks = {}
         except Exception:
             pass
+        self._schedule_auto_sync()
         del self._history[self._hist_pos + 1:]
         self._history.append(s)
         if len(self._history) > 200:
@@ -4233,6 +4244,40 @@ class RecorderApp(tk.Tk):
         if ctx["needs"]:
             warns.insert(0, "Các lệnh sau cần toolclick hỗ trợ: " + ", ".join(sorted(ctx["needs"])))
         return lines, warns
+
+    def _schedule_auto_sync(self):
+        """Sửa xong 1.5 giây → ghi lại file .txt đã xuất cho toolclick (không hỏi, không bật hộp thoại)."""
+        if not getattr(self, "auto_sync_var", None) or not self.auto_sync_var.get():
+            return
+        if not self.current_file or not str(self.current_file).lower().endswith(".txt"):
+            return
+        if getattr(self, "_sync_job", None):
+            try:
+                self.after_cancel(self._sync_job)
+            except Exception:
+                pass
+        self._sync_job = self.after(1500, self._auto_sync)
+
+    def _auto_sync(self):
+        self._sync_job = None
+        path = self.current_file
+        if not path or not self.actions or not os.path.isdir(os.path.dirname(path)):
+            return
+        try:
+            lines, _warns = self._build_export(os.path.dirname(path))
+            data = "\n".join(lines) + "\n"
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    if f.read() == data:
+                        return
+            except Exception:
+                pass
+            with open(path, "w", encoding="utf-8") as f:
+                f.write(data)
+            self.info_label.config(text=f"🔄 Đã cập nhật {os.path.basename(path)} cho toolclick "
+                                        f"({time.strftime('%H:%M:%S')}, {len(self.actions)} lệnh)")
+        except Exception as e:
+            self.info_label.config(text=f"⚠ Không tự cập nhật được {os.path.basename(path)}: {e}")
 
     def _write_export(self, path):
         try:

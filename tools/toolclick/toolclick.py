@@ -4685,6 +4685,19 @@ class DeviceWorker:
         self.watch_list = []
         self._last_action_time = time.time()
         self._idle_notified = False
+        self.start_line = 1        # chạy từ lệnh số mấy (chỉ lượt đầu; Loop quay lại từ lệnh 1)
+        self.cur_line = 0          # lệnh đang chạy (đếm như danh sách lệnh của Coord: bỏ dòng trống / #)
+        self._jump = None          # đang chạy mà muốn nhảy sang lệnh khác
+
+    def start_from(self, n):
+        """Chạy script từ lệnh số n. Đang chạy thì nhảy ngay sau khi lệnh hiện tại xong."""
+        n = max(1, int(n))
+        if self.is_running():
+            self._jump = n
+            self.log(self.serial, f"⏭ Sẽ nhảy tới lệnh {n} (sau khi lệnh {self.cur_line} xong)")
+        else:
+            self.start_line = n
+            self.start()
 
     def touch_activity(self):
         """Gọi khi có thao tác click/swipe."""
@@ -4815,7 +4828,21 @@ class DeviceWorker:
                     if (min(src_res), max(src_res)) != (min(dw, dh), max(dw, dh)):
                         self.log(self.serial, f"[SCALE] Script ghi ở {src_res[0]}x{src_res[1]}, máy đang {dw}x{dh} "
                                               f"→ tự quy đổi toạ độ + ảnh mẫu")
-                for raw in lines:
+                cmds = [(i, raw) for i, raw in enumerate(lines)
+                        if raw.strip() and not raw.strip().startswith("#")]
+                k = 0
+                if self.start_line > 1 and cmds:
+                    k = min(self.start_line, len(cmds)) - 1
+                    self.log(self.serial, f"⏭ Bắt đầu từ lệnh {k + 1}/{len(cmds)}: {cmds[k][1].strip()[:60]}")
+                    self.start_line = 1
+                while k < len(cmds):
+                        if self._jump:
+                            k = min(self._jump, len(cmds)) - 1
+                            self._jump = None
+                            self.log(self.serial, f"⏭ Nhảy tới lệnh {k + 1}/{len(cmds)}: {cmds[k][1].strip()[:60]}")
+                        raw = cmds[k][1]
+                        k += 1
+                        self.cur_line = k
                         if self._stop.is_set():
                             break
                         # Quick check every few commands
@@ -7160,6 +7187,82 @@ class App(tk.Tk):
                          f"(lúc {time.strftime('%H:%M:%S', time.localtime(time.time() + delay_sec))}): {msg}")
         self._tick_schedules(once=True)
 
+    def run_from_line_ui(self, serial):
+        """Chọn lệnh số N trong script của máy → chạy từ đó (đang chạy thì nhảy tới)."""
+        info = self.rows.get(serial) if hasattr(self, "rows") else None
+        if not info or "worker" not in info:
+            return
+        worker = info["worker"]
+        path = worker.file_var.get().strip()
+        if not path or not os.path.isfile(path):
+            messagebox.showwarning("Chạy từ dòng", "Máy này chưa chọn file script.")
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                cmds = [ln.strip() for ln in f if ln.strip() and not ln.strip().startswith("#")]
+        except Exception as e:
+            messagebox.showerror("Chạy từ dòng", str(e))
+            return
+        win = tk.Toplevel(self)
+        win.title(f"Chạy từ dòng — {get_nickname(serial) if 'get_nickname' in globals() else serial}")
+        win.geometry("620x520")
+        ttk.Label(win, text=f"{os.path.basename(path)} — {len(cmds)} lệnh (số giống danh sách lệnh của Coord). "
+                            "Chọn 1 dòng rồi bấm ▶, hoặc nhấp đúp.", wraplength=600).pack(anchor="w", padx=8, pady=4)
+        fr = ttk.Frame(win)
+        fr.pack(fill="both", expand=True, padx=8)
+        lb = tk.Listbox(fr, font=("Consolas", 10), activestyle="none", exportselection=False)
+        sb = ttk.Scrollbar(fr, orient="vertical", command=lb.yview)
+        lb.configure(yscrollcommand=sb.set)
+        lb.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        for i, c in enumerate(cmds, 1):
+            lb.insert("end", f"{i:3d}. {c}")
+        bot = ttk.Frame(win)
+        bot.pack(fill="x", padx=8, pady=6)
+        ttk.Label(bot, text="Lệnh số:").pack(side="left")
+        num = tk.StringVar(value=str(max(1, worker.cur_line or 1)))
+        ent = ttk.Entry(bot, textvariable=num, width=6)
+        ent.pack(side="left", padx=4)
+        state = tk.StringVar()
+        ttk.Label(bot, textvariable=state, foreground="#27ae60").pack(side="right")
+
+        def pick(e=None):
+            sel = lb.curselection()
+            if sel:
+                num.set(str(sel[0] + 1))
+
+        def go(e=None):
+            pick() if e is not None else None
+            try:
+                n = int(num.get())
+            except ValueError:
+                messagebox.showwarning("Chạy từ dòng", "Nhập số lệnh (1, 2, 3...)", parent=win)
+                return
+            if not 1 <= n <= len(cmds):
+                messagebox.showwarning("Chạy từ dòng", f"Chỉ có {len(cmds)} lệnh.", parent=win)
+                return
+            worker.start_from(n)
+
+        lb.bind("<<ListboxSelect>>", pick)
+        lb.bind("<Double-Button-1>", go)
+        ent.bind("<Return>", go)
+        ttk.Button(bot, text="▶ Chạy từ lệnh này", command=go).pack(side="left", padx=4)
+        ttk.Button(bot, text="■ Stop", command=worker.stop).pack(side="left", padx=4)
+
+        def tick():                                    # tô dòng đang chạy
+            if not win.winfo_exists():
+                return
+            n = worker.cur_line if worker.is_running() else 0
+            state.set(f"Đang chạy lệnh {n}" if n else "Không chạy")
+            for i in range(lb.size()):
+                want = "#c8f7c5" if i + 1 == n else ""
+                if lb.itemcget(i, "background") != want:
+                    lb.itemconfig(i, background=want)
+            win.after(500, tick)
+        tick()
+        if worker.cur_line:
+            lb.see(max(0, worker.cur_line - 1))
+
     def schedule_device_ui(self, serial):
         nick = self.config_data.get("nicknames", {}).get(serial, serial)
         win = tk.Toplevel(self)
@@ -7554,6 +7657,7 @@ class App(tk.Tk):
         ttk.Button(r3, text="Hàng đợi", command=lambda: self.show_script_queue(serial)).pack(side="left", padx=2)
         ttk.Button(r3, text="🔔 Rung", command=lambda: identify_device(serial)).pack(side="left", padx=2)
         ttk.Button(r3, text="⏰ Hẹn giờ", command=lambda: self.schedule_device_ui(serial)).pack(side="left", padx=2)
+        ttk.Button(r3, text="⏭ Chạy từ dòng...", command=lambda: self.run_from_line_ui(serial)).pack(side="left", padx=2)
 
         # Ghi chú
         edit_fr = ttk.LabelFrame(win, text="Ghi chú")
@@ -8311,6 +8415,8 @@ class App(tk.Tk):
             )
             start_btn.config(command=worker.start)
             stop_btn.config(command=worker.stop)
+            # chuột phải nút ▶ = chạy từ dòng số mấy
+            start_btn.bind("<Button-3>", lambda e, s=serial: self.run_from_line_ui(s))
 
             # Bind click vào header và label để hiện chi tiết
             def on_card_click(e, s=serial):

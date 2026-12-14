@@ -1469,7 +1469,9 @@ class RecorderApp(tk.Tk):
         ttk.Button(row1, text="❚❚", width=4, command=self.pause_touch_record).pack(side="left", padx=2)
         ttk.Button(row1, text="■", width=4, command=self.stop_touch_record).pack(side="left", padx=2)
         self.rec_img_var = tk.BooleanVar(value=True)
-        ttk.Checkbutton(row1, text="📷 Kèm ảnh", variable=self.rec_img_var).pack(side="left", padx=2)
+        ttk.Checkbutton(row1, text="📷 Kèm ảnh", variable=self.rec_img_var,
+                        command=self._on_rec_img_toggle).pack(side="left", padx=2)
+        ttk.Button(row1, text="📷+ Ảnh cho TAP vừa ghi", command=self.image_for_last_tap).pack(side="left", padx=2)
         ttk.Button(row1, text="📝 Ghi chú", command=self.add_note).pack(side="left", padx=4)
 
         # ===== Hàng 2 =====
@@ -1667,7 +1669,7 @@ class RecorderApp(tk.Tk):
                                   command=self.toggle_fallback)
         self.ctx_menu.add_command(label="🎯 Bỏ ảnh → TAP thường tại toạ độ này (chỗ hình động, ảnh mẫu không khớp)",
                                   command=self.image_to_tap)
-        self.ctx_menu.add_command(label="📷 Lấy lại ảnh mẫu tại điểm này (từ màn hình đang hiện)",
+        self.ctx_menu.add_command(label="📷 Thêm / lấy lại ảnh mẫu tại điểm này (từ màn hình đang hiện)",
                                   command=self.recapture_template)
         self.ctx_menu.add_command(label="🔍 Thử template", command=self.test_template)
         self.ctx_menu.add_command(label="🔍 Thử template trên TẤT CẢ máy", command=self.test_template_all)
@@ -1953,7 +1955,9 @@ class RecorderApp(tk.Tk):
         """Ghi chạm kèm ảnh: đổi TAP đã ghi thành lệnh ảnh + toạ độ, rút SLEEP ngay trước nó."""
         if not self.rec_img_var.get():
             for a in acts:
-                a.pop("_tp", None)
+                tp = a.pop("_tp", None)
+                if a.get("type") == "tap" and str(a.get("note", "")).startswith("rec"):
+                    self._last_tap = (a, tp)          # để nút "📷+ Ảnh cho TAP vừa ghi" gắn ảnh sau
             return acts
         kind = "tap_if" if self.rec_kind_var.get() == "TAP_IF" else "wait_tap_if"
         box = max(40, self._int(self.rec_box_var, 120))
@@ -3335,8 +3339,8 @@ class RecorderApp(tk.Tk):
         self._rec_paused = False
         self._ctl_last = None
         self._frames.clear()
-        if self.rec_img_var.get() and not self.auto_var.get():
-            self.auto_var.set(True)              # ghi kèm ảnh cần màn hình cập nhật liên tục
+        if not self.auto_var.get():
+            self.auto_var.set(True)              # ghi (kể cả gắn ảnh sau) cần màn hình cập nhật liên tục
             self._toggle_auto()
         self._rec_last_up = None                 # khoảng chờ dùng chung cho mọi nguồn chạm
         self._rec_start_n = len(self.actions)
@@ -4252,11 +4256,39 @@ class RecorderApp(tk.Tk):
     # ------------------------------------------------------------------
     # Copy / Paste / Sửa / Xóa / Di chuyển
     # ------------------------------------------------------------------
+    def _on_rec_img_toggle(self):
+        """Bật 📷 Kèm ảnh giữa lúc đang ghi → cần màn hình cập nhật liên tục để có khung TRƯỚC lúc bấm."""
+        if self.rec_img_var.get() and self._recording and not self.auto_var.get():
+            self.auto_var.set(True)
+            self._toggle_auto()
+        if self._recording:
+            self.info_label.config(text="📷 Kèm ảnh: " + ("BẬT — cú bấm tiếp theo sẽ có ảnh mẫu" if self.rec_img_var.get()
+                                                         else "TẮT — cú bấm tiếp theo chỉ ghi toạ độ"))
+
+    def image_for_last_tap(self):
+        """Đang ghi không kèm ảnh → gắn ảnh mẫu cho cú TAP vừa ghi (lấy khung hình ngay trước lúc bấm)."""
+        last = getattr(self, "_last_tap", None)
+        if not last or not any(a is last[0] for a in self.actions):
+            self.info_label.config(text="Chưa có TAP nào vừa ghi (không kèm ảnh). Với dòng cũ: chuột phải → 📷 Thêm ảnh mẫu.")
+            return
+        a, tp = last
+        i = next(k for k, b in enumerate(self.actions) if b is a)
+        kind = "tap_if" if self.rec_kind_var.get() == "TAP_IF" else "wait_tap_if"
+        new = self._tap_with_image(dict(a), tp, kind, max(40, self._int(self.rec_box_var, 120)))
+        if new.get("type") == "tap":
+            self.info_label.config(text="Chỗ bấm là vùng trơn (1 màu) → không làm ảnh mẫu được, giữ TAP.")
+            return
+        new["res"] = a.get("res") or [self.screen_w, self.screen_h]
+        self.actions[i] = new
+        self._last_tap = None
+        self._refresh_list(select=[i])
+        self.info_label.config(text=f"📷 Đã gắn ảnh mẫu cho dòng {i + 1} ({describe_action(new)[:60]})")
+
     def recapture_template(self):
         """Ảnh mẫu cũ chụp nhầm khung / dính nền thay đổi → cắt lại quanh điểm bấm từ màn hình đang hiện."""
-        idx = [i for i in self._sel_actions() if self.actions[i].get("type") in AT_TYPES]
+        idx = [i for i in self._sel_actions() if self.actions[i].get("type") in AT_TYPES + ("tap",)]
         if not idx:
-            self.info_label.config(text="Chọn dòng TAP_IF / WAIT_TAP_IF / IF_IMG_AT muốn lấy lại ảnh mẫu.")
+            self.info_label.config(text="Chọn dòng TAP / TAP_IF / WAIT_TAP_IF / IF_IMG_AT muốn thêm / lấy lại ảnh mẫu.")
             return
         if self.original_img is None:
             messagebox.showinfo("Chưa có ảnh", "Chụp màn hình (hoặc bật Xem trực tiếp) trước, "
@@ -4284,6 +4316,15 @@ class RecorderApp(tk.Tk):
             except Exception as e:
                 messagebox.showerror("Lỗi", str(e))
                 return
+            if a.get("type") == "tap":                    # TAP thường → lệnh ảnh + toạ độ
+                kind = "tap_if" if self.rec_kind_var.get() == "TAP_IF" else "wait_tap_if"
+                a = {"type": kind, "x": a["x"], "y": a["y"], "res": a.get("res") or [sw, sh], "radius": 60,
+                     "min_score": 0.75, "exact": False, "note": "thêm ảnh"}
+                if kind == "wait_tap_if":
+                    a.update(timeout=self._int(self.rec_wait_var, 10), fail="")
+                if getattr(self, "rec_fb_var", None) and self.rec_fb_var.get():
+                    a["fallback"] = True
+                self.actions[i] = a
             a["path"] = os.path.abspath(path)
             a["tpl_res"] = [sw, sh]
             a.pop("off", None)

@@ -447,6 +447,7 @@ def match_template(screen_pil, tpl_path, tpl_scale=1.0):
         if tpl is None or tpl.shape[0] > scr.shape[0] or tpl.shape[1] > scr.shape[1]:
             return None
         res = cv2.matchTemplate(scr, tpl, cv2.TM_CCOEFF_NORMED)
+        res = np.nan_to_num(res, nan=0.0, posinf=0.0, neginf=0.0)     # vùng 1 màu → NaN
         _, max_val, _, max_loc = cv2.minMaxLoc(res)
         h, w = tpl.shape[:2]
         return float(max_val), (int(max_loc[0]), int(max_loc[1]), int(w), int(h))
@@ -3232,45 +3233,98 @@ class RecorderApp(tk.Tk):
         return None
 
     def _find_near(self, a, serial, screen, timeout):
-        """Tìm ảnh CHỈ quanh toạ độ của lệnh (giống TAP_IF của toolclick). Trả về (x, y, score) theo toạ độ máy."""
+        """Tìm ảnh CHỈ quanh toạ độ của lệnh (giống TAP_IF của toolclick). Trả về (x, y, score) theo toạ độ máy.
+        Không thấy → self._tls.last_best / last_reason cho biết vì sao (màn hình đen, ảnh nằm chỗ khác...)."""
         path = a.get("path", "")
+        self._tls.last_best, self._tls.last_reason = 0.0, ""
         if not CV2_AVAILABLE:
             self._log("Bỏ qua: chạy thử nhận diện ảnh cần pip install opencv-python numpy")
+            self._tls.last_reason = "chưa cài opencv-python"
             return None
         if not os.path.isfile(path):
             self._log(f"Không thấy ảnh mẫu: {path}")
+            self._tls.last_reason = "thiếu file ảnh mẫu"
             return None
         try:
             tw0, th0 = Image.open(path).size
-        except Exception:
+        except Exception as e:
+            self._tls.last_reason = f"không mở được ảnh mẫu ({e})"
             return None
+        real = get_screen_size(serial) or screen            # độ phân giải có thể vừa bị PhoneWall đổi
+        if real and screen and tuple(real) != tuple(screen):
+            self._log(f"Màn hình máy đang {real[0]}x{real[1]} (khác {screen[0]}x{screen[1]} lúc bắt đầu) → dùng số mới")
+            screen = real
         x, y = to_device(a, a["x"], a["y"], screen, serial, self._calib_on)
         act_res = a.get("res") or screen
         tpl_res = a.get("tpl_res") or act_res
         t0 = time.time()
-        best = 0.0
+        best, reason, last_img = 0.0, "", None
+        use_live = True
         while not self._test_stop.is_set():
-            img = grab_screen(serial, fast=True, live=True)
-            if img is not None and screen and screen[0]:
+            img = grab_screen(serial, fast=True, live=use_live)
+            if img is None:
+                reason = "không chụp được màn hình máy"
+            elif screen and screen[0]:
+                if (img.size[0] > img.size[1]) != (screen[0] > screen[1]):
+                    reason = f"ảnh chụp {img.size[0]}x{img.size[1]} bị xoay so với máy {screen[0]}x{screen[1]}"
+                last_img = img
                 k = img.size[0] / float(screen[0])                 # ảnh chụp có thể nhỏ hơn màn thật (scrcpy)
                 ratio = img.size[0] / float(tpl_res[0])            # thu/phóng ảnh mẫu theo máy
                 rr = float(a.get("radius", 60)) * img.size[0] / float(act_res[0])
-                tw, th = tw0 * ratio, th0 * ratio
+                tw, th = max(1, int(tw0 * ratio)), max(1, int(th0 * ratio))
                 cx, cy = x * k, y * k
                 bx1, by1 = max(0, int(cx - tw / 2 - rr)), max(0, int(cy - th / 2 - rr))
                 bx2, by2 = min(img.size[0], int(cx + tw / 2 + rr) + 1), min(img.size[1], int(cy + th / 2 + rr) + 1)
-                r = match_template(img.crop((bx1, by1, bx2, by2)), path, ratio)
-                if r:
-                    sc, (mx, my, mw, mh) = r
-                    best = max(best, sc)
-                    fx, fy = bx1 + mx + mw / 2.0, by1 + my + mh / 2.0
-                    if sc >= float(a.get("min_score", 0.75)) and abs(fx - cx) <= rr + 2 and abs(fy - cy) <= rr + 2:
-                        return int(fx / k), int(fy / k), sc
+                # vùng tìm sát mép màn hình → nới để vẫn chứa đủ ảnh mẫu
+                if bx2 - bx1 < tw + 1:
+                    bx1, bx2 = max(0, bx2 - tw - 1), min(img.size[0], bx1 + tw + 1)
+                if by2 - by1 < th + 1:
+                    by1, by2 = max(0, by2 - th - 1), min(img.size[1], by1 + th + 1)
+                crop = img.crop((bx1, by1, bx2, by2))
+                flat = False
+                try:
+                    lo, hi = crop.convert("L").getextrema()
+                    flat = hi - lo < 8
+                except Exception:
+                    pass
+                if flat:
+                    reason = "vùng quanh điểm trên ảnh chụp toàn 1 màu (màn hình đen / chưa có hình)"
+                    if use_live:
+                        use_live = False                        # khung scrcpy đen → thử chụp bằng adb
+                        continue
+                else:
+                    r = match_template(crop, path, ratio)
+                    if r is None:
+                        reason = (f"ảnh mẫu {tw}x{th} lớn hơn vùng tìm {bx2 - bx1}x{by2 - by1} "
+                                  f"(ảnh chụp {img.size[0]}x{img.size[1]})")
+                    else:
+                        sc, (mx, my, mw, mh) = r
+                        best = max(best, sc)
+                        fx, fy = bx1 + mx + mw / 2.0, by1 + my + mh / 2.0
+                        if sc >= float(a.get("min_score", 0.75)) and abs(fx - cx) <= rr + 2 and abs(fy - cy) <= rr + 2:
+                            return int(fx / k), int(fy / k), sc
+                        reason = ""
             if timeout <= 0 or time.time() - t0 > timeout:
-                self._log(f"Không thấy {os.path.basename(path)} quanh ({x},{y}) — điểm cao nhất {best:.3f}")
-                self._tls.last_best = best
-                return None
+                break
             self._sleep(0.4)
+        if self._test_stop.is_set():
+            return None
+        # Không thấy quanh điểm → dò cả màn hình để biết ảnh có nằm chỗ khác không
+        if not reason and last_img is not None and screen and screen[0]:
+            k = last_img.size[0] / float(screen[0])
+            r = match_template(last_img, path, last_img.size[0] / float(tpl_res[0]))
+            if r:
+                sc, (mx, my, mw, mh) = r
+                gx, gy = int((mx + mw / 2.0) / k), int((my + mh / 2.0) / k)
+                if sc >= float(a.get("min_score", 0.75)):
+                    d = int(((gx - x) ** 2 + (gy - y) ** 2) ** 0.5)
+                    reason = (f"ảnh có trên màn hình nhưng ở ({gx},{gy}), lệch {d}px khỏi điểm lệnh ({x},{y}) "
+                              f"→ Sửa toạ độ hoặc tăng bán kính r")
+                else:
+                    reason = f"cả màn hình cũng không giống (cao nhất {sc:.2f}) → màn hình chưa tới bước này hoặc ảnh mẫu cũ"
+        self._log(f"Không thấy {os.path.basename(path)} quanh ({x},{y}) — điểm cao nhất {best:.3f}"
+                  + (f" — {reason}" if reason else ""))
+        self._tls.last_best, self._tls.last_reason = best, reason
         return None
 
     def _run_script(self, path, serial, screen, depth):
@@ -3349,8 +3403,10 @@ class RecorderApp(tk.Tk):
                     self._run_script(a["fail"], serial, screen, depth)
                 elif t == "wait_tap_if" and not self._test_stop.is_set():
                     best = getattr(self._tls, "last_best", 0.0)
+                    why = getattr(self._tls, "last_reason", "")
                     return (f"chờ {float(a.get('timeout', 10)):g}s không thấy {name} (khớp cao nhất {best:.2f} < "
-                            f"{float(a.get('min_score', 0.75)):.2f}) → chuột phải dòng này: 📷 Lấy lại ảnh mẫu")
+                            f"{float(a.get('min_score', 0.75)):.2f})"
+                            + (f": {why}" if why else " → chuột phải dòng này: 📷 Lấy lại ảnh mẫu"))
                 else:
                     return f"~không thấy {name} (bỏ qua)"
         elif t in ("find_tap", "wait_tap"):

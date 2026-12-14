@@ -552,6 +552,11 @@ META_PREFIX = "#@acts "
 HEADER_PREFIXES = ("# Auto-generated", "# Screen:", "# Device:")
 
 
+def tap_slop(sw, sh):
+    """Ngón tay xê dịch dưới mức này vẫn tính là CHẠM (không phải vuốt): ~6% cạnh ngắn (65px ở máy 1080)."""
+    return max(30, 0.06 * min(sw or 1080, sh or 1920))
+
+
 def scale_xy(res, target, x, y):
     """Đổi tọa độ từ độ phân giải res sang target (nếu khác), rồi kẹp trong màn hình."""
     x, y = float(x), float(y)
@@ -1495,6 +1500,7 @@ class RecorderApp(tk.Tk):
         self.ctx_menu = tk.Menu(self, tearoff=0)
         self.ctx_menu.add_command(label="▶ Chạy thử dòng này", command=self.test_selected)
         self.ctx_menu.add_command(label="▶▶ Chạy từ dòng này đến hết", command=self.test_from_selected)
+        self.ctx_menu.add_command(label="🔁 Đổi vuốt (SWIPE/CURVE) → TAP", command=self.swipe_to_tap)
         self.ctx_menu.add_command(label="🔍 Thử template", command=self.test_template)
         self.ctx_menu.add_command(label="🔍 Thử template trên TẤT CẢ máy", command=self.test_template_all)
         self.ctx_menu.add_separator()
@@ -2904,7 +2910,7 @@ class RecorderApp(tk.Tk):
                     continue
                 (x1, y1, t1), down = down, None
                 dur = int((t - t1) * 1000)
-                if abs(x - x1) + abs(y - y1) > 30:
+                if ((x - x1) ** 2 + (y - y1) ** 2) ** 0.5 > tap_slop(sw, sh):
                     act = {"type": "swipe", "x1": x1, "y1": y1, "x2": x, "y2": y,
                            "dur": max(80, min(5000, dur)), "curve": curve}
                 elif dur >= 500:
@@ -2999,8 +3005,8 @@ class RecorderApp(tk.Tk):
                     acts.append({"type": "sleep", "ms": round(gap / 10) * 10})
             self._ctl_last = time.time()
             dur = int((ts - st["t_down"]) * 1000)
-            dist = abs(end[0] - start[0]) + abs(end[1] - start[1])
-            if dist > 30:
+            dist = ((end[0] - start[0]) ** 2 + (end[1] - start[1]) ** 2) ** 0.5
+            if dist > tap_slop(sw, sh):
                 acts.append({"type": "swipe", "x1": start[0], "y1": start[1], "x2": end[0], "y2": end[1],
                              "dur": max(80, min(5000, dur)), "curve": curve})
             elif dur >= 500:
@@ -3621,6 +3627,21 @@ class RecorderApp(tk.Tk):
     # ------------------------------------------------------------------
     # Copy / Paste / Sửa / Xóa / Di chuyển
     # ------------------------------------------------------------------
+    def swipe_to_tap(self):
+        """Chạm tay bị ghi nhầm thành vuốt (ngón tay xê dịch) → đổi thành TAP tại điểm nhấc tay."""
+        idx = [i for i in self._sel_actions() if self.actions[i].get("type") == "swipe"]
+        if not idx:
+            self.info_label.config(text="Chọn dòng SWIPE / CURVE muốn đổi thành TAP.")
+            return
+        for i in idx:
+            a = self.actions[i]
+            new = {"type": "tap", "x": a["x2"], "y": a["y2"], "note": "từ vuốt"}
+            if a.get("res"):
+                new["res"] = a["res"]
+            self.actions[i] = new
+        self._refresh_list(select=idx)
+        self.info_label.config(text=f"Đã đổi {len(idx)} lệnh vuốt thành TAP (↶ Hoàn tác nếu nhầm).")
+
     def _show_context_menu(self, event):
         lb = self.actions_list
         idx = lb.nearest(event.y)

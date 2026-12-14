@@ -1480,7 +1480,7 @@ class RecorderApp(tk.Tk):
         for text, cmd in (("SLEEP", self.add_sleep), ("WAIT random", self.add_wait_r), ("KEY", self.add_key),
                           ("KEY ESC", self.add_key_esc), ("TEXT", self.add_sample_text),
                           ("TAP thủ công", self.add_tap_manual), ("Hẹn Telegram", self.add_notify_after),
-                          ("Nhân bản", self.repeat_selected)):
+                          ("Nhân bản", self.repeat_selected), ("🎲 Random SLEEP", self.randomize_sleeps)):
             ttk.Button(basic, text=text, command=cmd).pack(side="left", padx=2, pady=2)
 
         img = ttk.LabelFrame(row2, text="Nhận diện ảnh")
@@ -1659,6 +1659,7 @@ class RecorderApp(tk.Tk):
         self.ctx_menu.add_command(label="▶ Chạy thử dòng này", command=self.test_selected)
         self.ctx_menu.add_command(label="▶▶ Chạy từ dòng này đến hết", command=self.test_from_selected)
         self.ctx_menu.add_command(label="🔁 Đổi vuốt (SWIPE/CURVE) → TAP", command=self.swipe_to_tap)
+        self.ctx_menu.add_command(label="🎲 Random thời gian SLEEP (các dòng đang chọn)", command=self.randomize_sleeps)
         self.ctx_menu.add_command(label="🖼 Xem ảnh mẫu của dòng này", command=self.view_template)
         self.ctx_menu.add_command(label="↪ Không thấy ảnh vẫn bấm toạ độ: BẬT / TẮT (các dòng đang chọn)",
                                   command=self.toggle_fallback)
@@ -2755,6 +2756,89 @@ class RecorderApp(tk.Tk):
         mx = simpledialog.askfloat("WAIT random", "Max giây:", initialvalue=max(1.5, mn), minvalue=mn)
         if mx:
             self._add_action({"type": "wait_r", "min": mn, "max": mx})
+
+    def randomize_sleeps(self):
+        """SLEEP cố định → WAIT_R_S (chờ ngẫu nhiên trong khoảng) cho giống người thật, đỡ bị game nghi bot."""
+        sel = self._sel_actions()
+        pool = sel if sel else list(range(len(self.actions)))
+        cand = [i for i in pool if self.actions[i].get("type") in ("sleep", "wait_r")]
+        if not cand:
+            messagebox.showinfo("Random SLEEP", "Không có dòng SLEEP nào trong các dòng đang chọn.")
+            return
+        cfg = load_config()
+        win = tk.Toplevel(self)
+        win.title("🎲 Random thời gian SLEEP")
+        win.transient(self)
+        win.resizable(False, False)
+        scope = f"{len(cand)} dòng SLEEP " + ("trong các dòng đang chọn" if sel else "trong CẢ script (chưa chọn dòng nào)")
+        ttk.Label(win, text=scope, font=("Segoe UI", 9, "bold")).grid(row=0, column=0, columnspan=4, sticky="w", padx=10, pady=(10, 4))
+        mode = tk.StringVar(value=cfg.get("rs_mode", "pct"))
+        pct = tk.StringVar(value=str(cfg.get("rs_pct", 30)))
+        add_a = tk.StringVar(value=str(cfg.get("rs_add_a", 200)))
+        add_b = tk.StringVar(value=str(cfg.get("rs_add_b", 1500)))
+        min_ms = tk.StringVar(value=str(cfg.get("rs_min_ms", 0)))
+        ttk.Radiobutton(win, text="Dao động ± (%):", variable=mode, value="pct").grid(row=1, column=0, sticky="w", padx=10)
+        ttk.Entry(win, textvariable=pct, width=6).grid(row=1, column=1, sticky="w")
+        ttk.Label(win, text="vd SLEEP 5000 ± 30% → chờ 3.5 – 6.5 giây", foreground="gray").grid(row=1, column=2, columnspan=2, sticky="w", padx=6)
+        ttk.Radiobutton(win, text="Cộng thêm (ms) từ:", variable=mode, value="add").grid(row=2, column=0, sticky="w", padx=10)
+        ttk.Entry(win, textvariable=add_a, width=6).grid(row=2, column=1, sticky="w")
+        ttk.Label(win, text="đến").grid(row=2, column=2, sticky="w", padx=4)
+        ttk.Entry(win, textvariable=add_b, width=6).grid(row=2, column=3, sticky="w")
+        ttk.Label(win, text="vd SLEEP 300 + 200..1500 → chờ 0.5 – 1.8 giây", foreground="gray").grid(row=3, column=0, columnspan=4, sticky="w", padx=30)
+        ttk.Label(win, text="Bỏ qua SLEEP ngắn hơn (ms):").grid(row=4, column=0, sticky="w", padx=10, pady=4)
+        ttk.Entry(win, textvariable=min_ms, width=6).grid(row=4, column=1, sticky="w")
+        undo_sleep = tk.BooleanVar(value=False)
+        ttk.Checkbutton(win, text="Đổi ngược: WAIT_R_S → SLEEP cố định (lấy giữa khoảng)", variable=undo_sleep).grid(
+            row=5, column=0, columnspan=4, sticky="w", padx=10)
+
+        def num(v, d):
+            try:
+                return float(v.get())
+            except Exception:
+                return d
+
+        def apply():
+            lo_ms = num(min_ms, 0)
+            c = load_config()
+            c.update(rs_mode=mode.get(), rs_pct=num(pct, 30), rs_add_a=num(add_a, 200), rs_add_b=num(add_b, 1500),
+                     rs_min_ms=lo_ms)
+            save_config(c)
+            n = 0
+            for i in cand:
+                a = self.actions[i]
+                if undo_sleep.get():
+                    if a.get("type") == "wait_r":
+                        mid = (float(a.get("min", 0.5)) + float(a.get("max", 1.5))) / 2.0
+                        self.actions[i] = {"type": "sleep", "ms": int(round(mid * 100)) * 10}
+                        n += 1
+                    continue
+                if a.get("type") == "wait_r":
+                    base = (float(a.get("min", 0.5)) + float(a.get("max", 1.5))) / 2.0 * 1000
+                else:
+                    base = float(a.get("ms", 1000))
+                if base < lo_ms:
+                    continue
+                if mode.get() == "pct":
+                    p_ = max(0.0, min(95.0, num(pct, 30))) / 100.0
+                    lo, hi = base * (1 - p_), base * (1 + p_)
+                else:
+                    a1, b1 = sorted((num(add_a, 200), num(add_b, 1500)))
+                    lo, hi = base + a1, base + b1
+                lo, hi = max(0.05, lo / 1000.0), max(0.05, hi / 1000.0)
+                if hi - lo < 0.01:
+                    continue
+                self.actions[i] = {"type": "wait_r", "min": round(lo, 2), "max": round(hi, 2)}
+                n += 1
+            win.destroy()
+            self._refresh_list(select=cand)
+            self.info_label.config(text=f"🎲 Đã đổi {n} dòng " + ("về SLEEP cố định" if undo_sleep.get() else "sang chờ ngẫu nhiên WAIT_R_S")
+                                        + " (↶ Hoàn tác nếu nhầm).")
+
+        bf = ttk.Frame(win)
+        bf.grid(row=6, column=0, columnspan=4, pady=10)
+        ttk.Button(bf, text="Áp dụng", command=apply).pack(side="left", padx=4)
+        ttk.Button(bf, text="Huỷ", command=win.destroy).pack(side="left", padx=4)
+        win.grab_set()
 
     def add_note(self):
         note = simpledialog.askstring("Ghi chú", "Nhập ghi chú:")

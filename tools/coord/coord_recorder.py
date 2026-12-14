@@ -730,6 +730,8 @@ def parse_line(line):
             for tk_ in parts[4:]:
                 if tk_.upper() == "XY":
                     a["exact"] = True
+                elif tk_.upper() == "FB":                  # không thấy ảnh vẫn bấm toạ độ
+                    a["fallback"] = True
                 elif tk_.upper().startswith("OFF="):        # ảnh mẫu nằm lệch khỏi điểm chạm (né hình động)
                     ox, oy = tk_[4:].split(",")
                     a["off"] = [int(float(ox)), int(float(oy))]
@@ -960,6 +962,8 @@ def action_lines(a, ctx):
             ox_, oy_ = S(a["x"] + a["off"][0], a["y"] + a["off"][1])
             if (ox_ - x, oy_ - y) != (0, 0):
                 xy += f" OFF={ox_ - x},{oy_ - y}"
+        if a.get("fallback") and t in ("tap_if", "wait_tap_if"):
+            xy += " FB"
         ctx["needs"].add("TAP_IF / WAIT_TAP_IF / IF_IMG_AT (toolclick v2.5 trở lên)")
         if t == "tap_if":
             return [f"TAP_IF {tpl} {x} {y} {r} {sc}{xy}"]
@@ -1089,6 +1093,8 @@ def describe_action(a):
             s += f" → {b(a.get('then', ''))}" + (f" | ELSE → {b(a['else'])}" if a.get("else") else "")
         if a.get("off"):
             s += f" ⊕ảnh lệch {a['off'][0]},{a['off'][1]}"
+        if a.get("fallback"):
+            s += " ↪không thấy vẫn bấm"
         return s + (" XY" if a.get("exact") else "")
     if t == "tap":
         return f"TAP {a.get('x')} {a.get('y')}"
@@ -1627,6 +1633,8 @@ class RecorderApp(tk.Tk):
         lb.bind("<BackSpace>", lambda e: self.delete_selected())
         lb.bind("<Double-Button-1>", lambda e: self.edit_selected())
         lb.bind("<F2>", lambda e: self.rename_selected())
+        for ks in ("<Control-a>", "<Control-A>"):
+            lb.bind(ks, lambda e: (lb.selection_set(0, "end"), self._redraw_markers(), "break")[-1])
         lb.bind("<Button-3>", self._show_context_menu)
         lb.bind("<<ListboxSelect>>", lambda e: (self._redraw_markers(),
                                                 self._compare is not None and self._compare.winfo_exists()
@@ -1652,6 +1660,8 @@ class RecorderApp(tk.Tk):
         self.ctx_menu.add_command(label="▶▶ Chạy từ dòng này đến hết", command=self.test_from_selected)
         self.ctx_menu.add_command(label="🔁 Đổi vuốt (SWIPE/CURVE) → TAP", command=self.swipe_to_tap)
         self.ctx_menu.add_command(label="🖼 Xem ảnh mẫu của dòng này", command=self.view_template)
+        self.ctx_menu.add_command(label="↪ Không thấy ảnh vẫn bấm toạ độ: BẬT / TẮT (các dòng đang chọn)",
+                                  command=self.toggle_fallback)
         self.ctx_menu.add_command(label="🎯 Bỏ ảnh → TAP thường tại toạ độ này (chỗ hình động, ảnh mẫu không khớp)",
                                   command=self.image_to_tap)
         self.ctx_menu.add_command(label="📷 Lấy lại ảnh mẫu tại điểm này (từ màn hình đang hiện)",
@@ -1799,6 +1809,14 @@ class RecorderApp(tk.Tk):
         self.rec_kind_var = tk.StringVar(value="WAIT_TAP_IF")
         ttk.Combobox(kind_fr, textvariable=self.rec_kind_var, values=["WAIT_TAP_IF", "TAP_IF"], width=13,
                      state="readonly").pack(side="left", padx=4)
+        self.rec_fb_var = tk.BooleanVar(value=load_config().get("rec_fallback", True))
+
+        def _save_fb():
+            c = load_config()
+            c["rec_fallback"] = self.rec_fb_var.get()
+            save_config(c)
+        ttk.Checkbutton(opt, text="📷 Không thấy ảnh → vẫn bấm theo toạ độ (không dừng script)",
+                        variable=self.rec_fb_var, command=_save_fb).pack(anchor="w")
 
         res_fr = ttk.Frame(opt)
         res_fr.pack(fill="x", pady=2)
@@ -1922,6 +1940,8 @@ class RecorderApp(tk.Tk):
                "min_score": 0.75, "exact": False, "note": "rec+ảnh" + moving_note}
         if (tx, ty) != (x, y):
             new["off"] = [tx - x, ty - y]
+        if getattr(self, "rec_fb_var", None) and self.rec_fb_var.get():
+            new["fallback"] = True
         if kind == "wait_tap_if":
             new.update(timeout=self._int(self.rec_wait_var, 10), fail="")
         return new
@@ -3649,6 +3669,11 @@ class RecorderApp(tk.Tk):
                 tx, ty = XY(a["x"], a["y"]) if a.get("exact") else (found[0], found[1])
                 self._log(f"Thấy {name} ({found[2]:.3f}) → tap ({tx},{ty})")
                 sh("input", "tap", tx, ty)
+            elif a.get("fallback") and t in ("tap_if", "wait_tap_if") and not self._test_stop.is_set():
+                tx, ty = XY(a["x"], a["y"])
+                self._log(f"Không thấy {name} → vẫn bấm toạ độ ({tx},{ty})")
+                sh("input", "tap", tx, ty)
+                return f"~không thấy {name} → đã bấm theo toạ độ"
             else:
                 self._log(f"Không thấy {name} quanh ({a['x']},{a['y']}) → không chạm")
                 if t == "wait_tap_if" and a.get("fail"):
@@ -4003,6 +4028,20 @@ class RecorderApp(tk.Tk):
                             "Ảnh phải giống phần màn hình NGAY TRƯỚC lúc bấm. Nếu thấy màn hình khác, "
                             "lính / hiệu ứng chuyển động → chuột phải: 📷 Lấy lại ảnh mẫu (cỡ 60) "
                             "hoặc 🎯 Bỏ ảnh → TAP thường.", wraplength=420).pack(padx=8, pady=(0, 8))
+
+    def toggle_fallback(self):
+        idx = [i for i in self._sel_actions() if self.actions[i].get("type") in ("tap_if", "wait_tap_if")]
+        if not idx:
+            self.info_label.config(text="Chọn dòng WAIT_TAP_IF / TAP_IF (giữ Ctrl để chọn nhiều, Ctrl+A chọn hết).")
+            return
+        on = not all(self.actions[i].get("fallback") for i in idx)
+        for i in idx:
+            if on:
+                self.actions[i]["fallback"] = True
+            else:
+                self.actions[i].pop("fallback", None)
+        self._refresh_list(select=idx)
+        self.info_label.config(text=f"{'BẬT' if on else 'TẮT'} 'không thấy ảnh vẫn bấm toạ độ' cho {len(idx)} dòng.")
 
     def image_to_tap(self):
         """Lệnh ảnh + toạ độ ở chỗ hình động (không khớp được) → TAP thường đúng toạ độ đó."""

@@ -3906,6 +3906,8 @@ def _parse_at_tokens(tokens):
     for t in tokens[4:]:
         if t.upper() == "XY":
             a["exact"] = True
+        elif t.upper() == "FB":                      # không thấy ảnh vẫn bấm toạ độ
+            a["fb"] = True
         elif t.upper().startswith("OFF="):           # ảnh mẫu nằm lệch khỏi điểm chạm (Coord né hình động)
             ox, oy = t[4:].split(",")
             a["off"] = (int(float(ox)), int(float(oy)))
@@ -4126,6 +4128,10 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
                 human_tap(serial, tx, ty, log_fn)
                 if log_fn: log_fn(serial, f"{op}: thấy {name} điểm {score:.3f} → chạm ({tx},{ty})")
                 log_ok(f"({tx},{ty}) score={score:.3f}")
+            elif a.get("fb"):
+                human_tap(serial, px, py, log_fn)
+                if log_fn: log_fn(serial, f"{op}: không thấy {name} (điểm cao nhất {best:.3f}) → vẫn bấm toạ độ ({px},{py})")
+                log_ok(f"({px},{py}) theo toạ độ")
             elif op == "TAP_IF":
                 if log_fn: log_fn(serial, f"TAP_IF: không thấy {name} quanh ({a['x']},{a['y']}) — điểm cao nhất {best:.3f} → bỏ qua")
             else:

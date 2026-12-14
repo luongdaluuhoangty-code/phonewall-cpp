@@ -3937,6 +3937,18 @@ def _template_size(path):
     return None
 
 
+def precise_tap(serial, x, y, jitter=None):
+    """Chạm GỌN 1 cái đúng chỗ (input tap) — không nhấn-giữ, không rê như human_tap
+    (game có thể hiểu human_tap là kéo / giữ lâu → không nhận nút). Lệch ngẫu nhiên vài px cho giống người."""
+    w, h = get_screen_size(serial)
+    j = max(0, int(_TOUCH_AREA // 2 if jitter is None else jitter))
+    j = min(j, 6)
+    tx = max(0, min(w - 1, int(x) + (random.randint(-j, j) if j else 0)))
+    ty = max(0, min(h - 1, int(y) + (random.randint(-j, j) if j else 0)))
+    adb_fast_shell(serial, f"input tap {tx} {ty}")
+    return tx, ty
+
+
 def find_template_at(serial, tmpl, x, y, radius, min_score, base_dir=None):
     """Tìm ảnh CHỈ quanh toạ độ (x, y) của script (giống Coord Recorder).
     Trả về (dx, dy, fx, fy, score): dx,dy = điểm script đã quy đổi sang máy; fx,fy = tâm ảnh tìm thấy (None nếu không thấy)."""
@@ -4125,11 +4137,11 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
             elif hit:
                 dx, dy, fx, fy, score = hit
                 tx, ty = (px, py) if a["exact"] else (fx - (dx - px), fy - (dy - py))
-                human_tap(serial, tx, ty, log_fn)
+                tx, ty = precise_tap(serial, tx, ty)
                 if log_fn: log_fn(serial, f"{op}: thấy {name} điểm {score:.3f} → chạm ({tx},{ty})")
                 log_ok(f"({tx},{ty}) score={score:.3f}")
             elif a.get("fb"):
-                human_tap(serial, px, py, log_fn)
+                px, py = precise_tap(serial, px, py)
                 if log_fn: log_fn(serial, f"{op}: không thấy {name} (điểm cao nhất {best:.3f}) → vẫn bấm toạ độ ({px},{py})")
                 log_ok(f"({px},{py}) theo toạ độ")
             elif op == "TAP_IF":

@@ -1943,8 +1943,10 @@ class RecorderApp(tk.Tk):
             return a
         new = {"type": kind, "path": os.path.abspath(path), "x": x, "y": y, "radius": 60,
                "min_score": 0.75, "exact": False, "note": "rec+ảnh" + moving_note}
-        if (tx, ty) != (x, y):
-            new["off"] = [tx - x, ty - y]
+        # tâm ảnh mẫu thật (ô sát mép màn hình bị cắt bớt → tâm lệch khỏi điểm chạm)
+        ccx, ccy = (x1 + x2) // 2, (y1 + y2) // 2
+        if (ccx, ccy) != (x, y):
+            new["off"] = [ccx - x, ccy - y]
         if getattr(self, "rec_fb_var", None) and self.rec_fb_var.get():
             new["fallback"] = True
         if kind == "wait_tap_if":
@@ -4328,6 +4330,10 @@ class RecorderApp(tk.Tk):
             a["path"] = os.path.abspath(path)
             a["tpl_res"] = [sw, sh]
             a.pop("off", None)
+            ccx, ccy = (x1 + x2) // 2, (y1 + y2) // 2        # ô sát mép bị cắt → tâm ảnh lệch khỏi điểm bấm
+            if (ccx, ccy) != (x, y):
+                rs = a.get("res") or [sw, sh]
+                a["off"] = [int(round((ccx - x) * rs[0] / float(sw))), int(round((ccy - y) * rs[1] / float(sh)))]
             done += 1
         self._refresh_list(select=idx)
         self.info_label.config(text=f"Đã lấy lại ảnh mẫu cho {done} dòng (cỡ {box}px). Bấm ▶ Mục chọn để thử.")

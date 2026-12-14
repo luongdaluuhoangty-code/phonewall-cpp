@@ -1,0 +1,4027 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+ADB Coordinate Recorder v2 - Tool tìm tọa độ click / vuốt / delay cho toolclick
+================================================================================
+Dùng để:
+- Chụp màn hình thiết bị (có thể tự làm mới liên tục)
+- Click trên ảnh để lấy tọa độ TAP / kéo để tạo SWIPE / nhấn giữ / lấy màu pixel
+- Rê chuột: xem tọa độ, % màn hình, màu pixel, kính lúp phóng to
+- Ghi chạm thật trên máy (TAP, vuốt, nhấn giữ + khoảng chờ)
+- Chạy thử lệnh ngay trên máy, thử template trên ảnh đang chụp
+- LOOP / LABEL / GOTO / PIXEL_IF / LONG_PRESS
+- Undo / Redo, kéo-thả sắp xếp, tự lưu nháp, file gần đây
+- Xuất ra file .txt để chạy trên toolclick.py (có thể scale sang độ phân giải khác)
+- Ảnh + toạ độ: TAP_IF / WAIT_TAP_IF / IF_IMG_AT (chỉ bấm khi ảnh hiện ĐÚNG chỗ), ghi chạm kèm ảnh
+
+Yêu cầu: pip install pillow
+Khuyến nghị: pip install opencv-python numpy (để thử template / chạy thử FIND_TAP)
+"""
+
+import os
+import sys
+import re
+import time
+import json
+import copy
+import random
+import collections
+import shutil
+import socket
+import threading
+import subprocess
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox, simpledialog
+from io import BytesIO
+
+try:
+    from PIL import Image, ImageTk
+    PIL_AVAILABLE = True
+except ImportError:
+    PIL_AVAILABLE = False
+
+if PIL_AVAILABLE:
+    try:
+        RS_LANCZOS = Image.Resampling.LANCZOS
+        RS_NEAREST = Image.Resampling.NEAREST
+    except AttributeError:  # Pillow < 9.1
+        RS_LANCZOS = Image.LANCZOS
+        RS_NEAREST = Image.NEAREST
+
+try:
+    import numpy as np
+    import cv2
+    CV2_AVAILABLE = True
+except Exception:
+    CV2_AVAILABLE = False
+
+
+# =====================================================================
+# Đường dẫn & config
+# =====================================================================
+if getattr(sys, "frozen", False):
+    APP_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    APP_DIR = os.path.dirname(os.path.abspath(__file__))
+
+
+def _pick_config_path():
+    """Config dùng chung với toolclick: ưu tiên file cạnh tool, nếu không có thì file ở thư mục hiện tại."""
+    p_app = os.path.join(APP_DIR, "adb_gui_config.json")
+    p_cwd = os.path.abspath("adb_gui_config.json")
+    if os.path.exists(p_app) or not os.path.exists(p_cwd):
+        return p_app
+    return p_cwd
+
+
+CONFIG_FILE = _pick_config_path()
+
+
+def _user_dir(name):
+    bases = [os.path.expanduser("~"), os.environ.get("TEMP") or os.environ.get("TMP") or ".", "."]
+    for base in bases:
+        p = os.path.join(base, name)
+        try:
+            os.makedirs(p, exist_ok=True)
+            return p
+        except Exception:
+            continue
+    return "."
+
+
+APP_VERSION = "v2.8 (13/12 ảnh + toạ độ: TAP_IF / WAIT_TAP_IF / IF_IMG_AT)"
+TEMPLATES_DIR = _user_dir("toolclick_templates")
+DATA_DIR = _user_dir(".coord_recorder")
+AUTOSAVE_FILE = os.path.join(DATA_DIR, "autosave.json")
+RECENT_FILE = os.path.join(DATA_DIR, "recent.json")  # file riêng, không đụng adb_gui_config.json của toolclick
+
+
+def load_recent():
+    try:
+        with open(RECENT_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return [p for p in data if isinstance(p, str)]
+    except Exception:
+        return []
+
+
+def save_recent(lst):
+    try:
+        with open(RECENT_FILE, "w", encoding="utf-8") as f:
+            json.dump(lst[:10], f, ensure_ascii=False, indent=2)
+    except Exception:
+        pass
+
+
+MARKER_MODES = ("Tất cả các bước", "Chỉ bước đang chọn", "3 bước mới ghi")
+
+
+def load_config():
+    if os.path.exists(CONFIG_FILE):
+        try:
+            with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+
+def save_config(data):
+    try:
+        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+    except Exception:
+        pass
+
+
+# Tên máy dùng chung cho View Phone / toolclick / Coord Recorder (file device_names.py để cùng thư mục)
+sys.path.insert(0, APP_DIR)
+try:
+    import device_names as DN
+    DN.register_legacy_config(CONFIG_FILE, mirror=False)  # chỉ nhập tên cũ, không ghi vào config của toolclick
+except Exception as _e:
+    DN = None
+    print(f"[device_names] Không dùng được tên chung ({_e}) — dùng tên riêng trong {CONFIG_FILE}")
+
+
+def get_nickname(serial):
+    if DN:
+        return DN.get_name(serial)
+    return load_config().get("nicknames", {}).get(serial, "")
+
+
+def set_nickname(serial, name):
+    if DN:
+        DN.set_name(serial, name)
+        return
+    cfg = load_config()
+    cfg.setdefault("nicknames", {})
+    if name and name.strip():
+        cfg["nicknames"][serial] = name.strip()
+    else:
+        cfg["nicknames"].pop(serial, None)
+    save_config(cfg)
+
+
+# =====================================================================
+# ADB
+# =====================================================================
+ADB_PATH = "adb"
+PLATFORM_TOOLS_ADB = r"C:\platform-tools\adb.exe"
+NO_WINDOW = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+DEVICE_PORTS = {}  # serial -> port ADB server tìm thấy máy đó
+ADB_WARN = ""     # cảnh báo khi adb 2 tool khác phiên bản
+
+
+def load_adb_path():
+    global ADB_PATH
+    path = load_config().get("adb_path", "adb")
+    if path:
+        ADB_PATH = path
+
+
+load_adb_path()
+
+
+def get_adb_exe():
+    """ADB trong config > platform-tools > adb.exe cạnh tool > 'adb' trong PATH (cùng thứ tự với toolclick/PhoneWall)."""
+    p = (ADB_PATH or "").strip().strip('"')
+    if p and p.lower() not in ("adb", "adb.exe"):
+        if os.path.isdir(p):
+            p = os.path.join(p, "adb.exe" if os.name == "nt" else "adb")
+        if os.path.isfile(p):
+            return p
+    if os.path.isfile(PLATFORM_TOOLS_ADB):
+        return PLATFORM_TOOLS_ADB
+    local = os.path.join(APP_DIR, "adb.exe")
+    return local if os.path.isfile(local) else "adb"
+
+
+def adb_base(serial=None):
+    cmd = [get_adb_exe()]
+    port = DEVICE_PORTS.get(serial)
+    if port and port != 5037:
+        cmd += ["-P", str(port)]
+    if serial:
+        cmd += ["-s", serial]
+    return cmd
+
+
+def run_cmd(args, timeout=20, binary=False):
+    try:
+        if binary:
+            return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  timeout=timeout, creationflags=NO_WINDOW)
+        return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, encoding="utf-8", errors="ignore",
+                              timeout=timeout, creationflags=NO_WINDOW)
+    except Exception as e:
+        return subprocess.CompletedProcess(args, 1, b"" if binary else "", str(e))
+
+
+def adb(serial, *args, timeout=20, binary=False):
+    return run_cmd(adb_base(serial) + list(args), timeout=timeout, binary=binary)
+
+
+if DN:
+    DN.set_adb_command(adb_base)  # dùng đúng adb.exe / port khi đọc serial phần cứng
+
+
+ADB_SCAN_PORTS = (5037,)   # 1 adb server chung cho PhoneWall / toolclick / Coord
+
+
+def _port_open(port):
+    """Cổng có ĐÚNG adb server đang chạy không (hỏi 'host:version' → 'OKAY'); 5040 có thể là dịch vụ Windows."""
+    try:
+        with socket.create_connection(("127.0.0.1", port), timeout=0.3) as s:
+            s.settimeout(0.6)
+            s.sendall(b"000chost:version")
+            return s.recv(4) == b"OKAY"
+    except OSError:
+        return False
+
+
+def list_devices():
+    """Liệt kê thiết bị từ tất cả port ADB đang có server, nhớ port của từng máy."""
+    devs = []
+    exe = get_adb_exe()
+    print(f"[ADB] Using: {exe}")
+    global ADB_WARN
+    ADB_WARN = ""
+    for port in ADB_SCAN_PORTS:
+        if port != 5037 and not _port_open(port):
+            continue                      # 'adb -P <cổng> devices' tự bật server mới → giành máy của PhoneWall/toolclick
+        r = run_cmd([exe, "-P", str(port), "devices"], timeout=5)
+        err = (r.stderr or "") + (r.stdout or "")
+        if "doesn't match" in err or "out of date" in err:
+            ADB_WARN = ("adb của Coord khác phiên bản adb của View Phone/toolclick → 2 bên tranh nhau, "
+                        "máy chập chờn. Dùng CHUNG 1 file adb.exe cho cả 3 tool.")
+        for line in (r.stdout or "").strip().splitlines()[1:]:
+            parts = line.split()
+            if len(parts) >= 2 and parts[1].lower() == "device":
+                serial = parts[0]
+                if len(serial) > 4 and serial not in devs:
+                    devs.append(serial)
+                    DEVICE_PORTS[serial] = port
+    print(f"[ADB] Found {len(devs)} devices")
+    return devs
+
+
+def get_screen_size(serial):
+    r = adb(serial, "shell", "wm", "size", timeout=8)
+    out = (r.stdout or "") + (r.stderr or "")
+    m = re.search(r"Override size:\s*(\d+)x(\d+)", out) or re.search(r"(\d+)x(\d+)", out)
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def screencap_bytes(serial):
+    """Chụp màn hình thiết bị, trả về bytes PNG."""
+    p = adb(serial, "exec-out", "screencap", "-p", timeout=15, binary=True)
+    if p.returncode == 0 and p.stdout and len(p.stdout) > 1000:
+        return p.stdout
+    # Fallback: lưu ra sdcard rồi đọc về
+    tmp = f"/sdcard/cap_{int(time.time() * 1000)}.png"
+    adb(serial, "shell", "screencap", "-p", tmp, timeout=10)
+    time.sleep(0.3)
+    p = adb(serial, "exec-out", "cat", tmp, timeout=15, binary=True)
+    adb(serial, "shell", "rm", "-f", tmp, timeout=5)
+    if p.returncode == 0 and p.stdout and len(p.stdout) > 1000:
+        return p.stdout
+    return None
+
+
+_RAW_OK = {}  # serial -> False nếu máy không hỗ trợ chụp dạng thô
+
+
+def screencap_raw(serial):
+    """Chụp dạng thô (không nén PNG trên điện thoại) → nhanh hơn 2-4 lần, hợp để xem trực tiếp."""
+    if _RAW_OK.get(serial) is False:
+        return None
+    p = adb(serial, "exec-out", "screencap", timeout=10, binary=True)
+    data = p.stdout if p.returncode == 0 else b""
+    if not data or len(data) < 16:
+        _RAW_OK[serial] = False
+        return None
+    w = int.from_bytes(data[0:4], "little")
+    h = int.from_bytes(data[4:8], "little")
+    if not (100 <= w <= 5000 and 100 <= h <= 5000):
+        _RAW_OK[serial] = False
+        return None
+    for hdr in (12, 16):                       # Android 9: 12 byte đầu, Android 10+: 16 byte
+        if len(data) - hdr == w * h * 4:
+            try:
+                img = Image.frombuffer("RGBA", (w, h), data[hdr:], "raw", "RGBA", 0, 1).convert("RGB")
+                _RAW_OK[serial] = True
+                return img
+            except Exception:
+                break
+    _RAW_OK[serial] = False
+    return None
+
+
+# Kênh hình trực tiếp scrcpy (dùng chung file scrcpy_link.py + scrcpy-server của toolclick): ảnh đổi gần như tức thì
+try:
+    import scrcpy_link as _SL
+except Exception:
+    _SL = None
+SCRCPY_OK = False
+SCRCPY_WHY = "không có file scrcpy_link.py cạnh Coord"
+
+
+def init_scrcpy():
+    global SCRCPY_OK, SCRCPY_WHY
+    if _SL is None:
+        return False
+    try:
+        _SL.adb_prefix = lambda serial: adb_base(serial)
+        _SL.real_size = lambda serial: get_screen_size(serial)
+        _SL.log = lambda *a: print("[scrcpy]", *a)
+        if not _SL.server_file():
+            SCRCPY_WHY = "thiếu file scrcpy-server cạnh Coord / D:\\view"
+            return False
+        if not getattr(_SL, "AV_OK", False):
+            SCRCPY_WHY = "thiếu thư viện PyAV (pip install av)"
+            return False
+        _SL.configure(enabled=True)
+        SCRCPY_OK = True
+    except Exception as e:
+        SCRCPY_WHY = f"lỗi scrcpy: {e}"
+        SCRCPY_OK = False
+    return SCRCPY_OK
+
+
+def scrcpy_link(serial, wait=0.0):
+    if not SCRCPY_OK or not serial:
+        return None
+    try:
+        return _SL.get(serial, wait)
+    except Exception:
+        return None
+
+
+def grab_scrcpy(serial, wait=0.0):
+    link = scrcpy_link(serial, wait)
+    if link is None:
+        return None
+    try:
+        fr = link.frame()
+        if fr is None:
+            return None
+        import numpy as _np
+        return Image.fromarray(_np.ascontiguousarray(fr[:, :, ::-1]))   # BGR → RGB
+    except Exception:
+        return None
+
+
+def grab_screen(serial, fast=False, live=False):
+    if live:
+        img = grab_scrcpy(serial)
+        if img is not None:
+            return img
+    if fast:
+        img = screencap_raw(serial)
+        if img is not None:
+            return img
+    raw = screencap_bytes(serial)
+    if not raw:
+        return None
+    try:
+        return Image.open(BytesIO(raw)).convert("RGB")
+    except Exception:
+        return None
+
+
+def same_image(a, b):
+    """Màn hình gần như không đổi (so ảnh thu nhỏ) → khỏi vẽ lại, đỡ nháy."""
+    if a is None or b is None or a.size != b.size:
+        return False
+    try:
+        from PIL import ImageChops
+        ta = a.resize((90, 180), RS_NEAREST)
+        tb = b.resize((90, 180), RS_NEAREST)
+        diff = ImageChops.difference(ta, tb).convert("L")
+        return max(diff.getextrema()) < 12
+    except Exception:
+        return False
+
+
+KEYCODES = {
+    "ENTER": 66, "BACK": 4, "HOME": 3, "DEL": 67, "BACKSPACE": 67, "ESC": 111, "ESCAPE": 111,
+    "MENU": 82, "TAB": 61, "RECENT": 187, "APP_SWITCH": 187, "POWER": 26, "SPACE": 62,
+    "VOLUME_UP": 24, "VOLUME_DOWN": 25, "SEARCH": 84, "UP": 19, "DOWN": 20, "LEFT": 21, "RIGHT": 22,
+}
+
+
+def keycode_of(key):
+    k = str(key).strip().upper()
+    if k.isdigit():
+        return k
+    if k.startswith("KEYCODE_"):
+        return k
+    return str(KEYCODES[k]) if k in KEYCODES else "KEYCODE_" + k
+
+
+def adb_text_escape(s):
+    out = []
+    for ch in s:
+        if ch == " ":
+            out.append("%s")
+        elif ch in "\\\"'`$&|;<>()*?~#![]{}":
+            out.append("\\" + ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def match_template(screen_pil, tpl_path, tpl_scale=1.0):
+    """Trả về (score, (x, y, w, h)) của vị trí khớp nhất, hoặc None.
+    tpl_scale: thu/phóng ảnh mẫu khi máy khác độ phân giải với máy cắt mẫu."""
+    if not CV2_AVAILABLE or screen_pil is None or not tpl_path or not os.path.isfile(tpl_path):
+        return None
+    try:
+        tpl = cv2.imdecode(np.fromfile(tpl_path, dtype=np.uint8), cv2.IMREAD_COLOR)  # hỗ trợ đường dẫn tiếng Việt
+        if tpl is not None and abs(tpl_scale - 1.0) > 0.01:
+            tpl = cv2.resize(tpl, (max(1, int(tpl.shape[1] * tpl_scale)), max(1, int(tpl.shape[0] * tpl_scale))),
+                             interpolation=cv2.INTER_AREA if tpl_scale < 1 else cv2.INTER_LINEAR)
+        scr = cv2.cvtColor(np.array(screen_pil.convert("RGB")), cv2.COLOR_RGB2BGR)
+        if tpl is None or tpl.shape[0] > scr.shape[0] or tpl.shape[1] > scr.shape[1]:
+            return None
+        res = cv2.matchTemplate(scr, tpl, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        h, w = tpl.shape[:2]
+        return float(max_val), (int(max_loc[0]), int(max_loc[1]), int(w), int(h))
+    except Exception as e:
+        print(f"[MATCH] {e}")
+        return None
+
+
+# =====================================================================
+# Dùng chung với toolclick / View Phone: số thứ tự máy + hiệu chỉnh 📐 theo dòng máy
+# =====================================================================
+def _shared_dir():
+    d = os.environ.get("TOOLCLICK_SHARED_DIR") or os.path.join(os.path.expanduser("~"), "toolclick_shared")
+    try:
+        os.makedirs(d, exist_ok=True)
+    except Exception:
+        pass
+    return d
+
+
+_JSON_CACHE = {}
+
+
+def _shared_json(name):
+    p = os.path.join(_shared_dir(), name)
+    try:
+        mt = os.path.getmtime(p)
+    except OSError:
+        return {}
+    hit = _JSON_CACHE.get(p)
+    if hit and hit[0] == mt:
+        return hit[1]
+    try:
+        with open(p, "r", encoding="utf-8") as f:
+            data = json.load(f) or {}
+    except Exception:
+        data = {}
+    _JSON_CACHE[p] = (mt, data)
+    return data
+
+
+def device_numbers(devs):
+    """Số thứ tự máy y như View Phone (#n); máy chưa có số → xếp sau theo serial."""
+    m = {str(k): int(v) for k, v in (_shared_json("device_order.json").get("order") or {}).items()}
+    out = {s: m[s] for s in devs if s in m}
+    nxt = max(list(m.values()) + [0]) + 1
+    for s in sorted(x for x in devs if x not in out):
+        out[s] = nxt
+        nxt += 1
+    return out
+
+
+_MODEL = {}
+
+
+def device_model(serial):
+    if serial not in _MODEL:
+        r = adb(serial, "shell", "getprop", "ro.product.model", timeout=8)
+        if r.returncode != 0:
+            return ""
+        _MODEL[serial] = (r.stdout or "").strip()
+    return _MODEL[serial]
+
+
+def calib_for(serial):
+    data = _shared_json("model_calib.json")
+    c = (data.get("serial") or {}).get(serial)
+    if c is None:
+        c = (data.get("model") or {}).get(device_model(serial))
+    return c if isinstance(c, dict) else None
+
+
+def to_device(a, x, y, screen, serial=None, calib=True):
+    """Toạ độ trong script → toạ độ thật trên máy (quy đổi độ phân giải + hiệu chỉnh 📐 như toolclick)."""
+    x, y = scale_xy(a.get("res"), screen, x, y)
+    if calib and serial and screen and screen[0] and screen[1]:
+        c = calib_for(serial)
+        if c:
+            x = (c.get("ax", 1.0) * (x / screen[0]) + c.get("bx", 0.0)) * screen[0]
+            y = (c.get("ay", 1.0) * (y / screen[1]) + c.get("by", 0.0)) * screen[1]
+            x = max(0, min(int(screen[0]) - 1, int(round(x))))
+            y = max(0, min(int(screen[1]) - 1, int(round(y))))
+    return int(x), int(y)
+
+
+def color_match(rgb, hex_color, tol):
+    try:
+        r2, g2, b2 = int(hex_color[0:2], 16), int(hex_color[2:4], 16), int(hex_color[4:6], 16)
+    except Exception:
+        return False
+    r, g, b = rgb[:3]
+    return abs(r - r2) <= tol and abs(g - g2) <= tol and abs(b - b2) <= tol
+
+
+# =====================================================================
+# Mô hình script: đọc / xuất (dùng chung cho mọi chức năng mở file)
+# =====================================================================
+AT_TYPES = ("tap_if", "wait_tap_if", "if_img_at")      # ảnh + toạ độ (toolclick v2.5+)
+COORD_TYPES = ("tap", "swipe", "long_press", "tap_random", "pixel_if") + AT_TYPES
+PATH_KEYS = ("path", "then", "else", "success", "fail")
+IMAGE_TYPES = ("find_tap", "wait_tap", "watch_tap", "if_img", "find_include") + AT_TYPES
+META_PREFIX = "#@acts "
+HEADER_PREFIXES = ("# Auto-generated", "# Screen:", "# Device:")
+
+
+def scale_xy(res, target, x, y):
+    """Đổi tọa độ từ độ phân giải res sang target (nếu khác), rồi kẹp trong màn hình."""
+    x, y = float(x), float(y)
+    if res and target and res[0] and res[1] and (res[0], res[1]) != (target[0], target[1]):
+        x = x * target[0] / res[0]
+        y = y * target[1] / res[1]
+    x, y = int(round(x)), int(round(y))
+    if target:
+        x = max(0, min(int(target[0]) - 1, x))
+        y = max(0, min(int(target[1]) - 1, y))
+    return x, y
+
+
+def match_end(actions, i):
+    """Tìm END_LOOP khớp với LOOP ở vị trí i (nếu thiếu thì trả về phần tử cuối)."""
+    depth = 0
+    for k in range(i, len(actions)):
+        t = actions[k].get("type")
+        if t == "loop":
+            depth += 1
+        elif t == "end_loop":
+            depth -= 1
+            if depth == 0:
+                return k
+    return len(actions) - 1
+
+
+def expand_loops(actions):
+    """Trải phẳng các khối LOOP n ... END_LOOP (lồng nhau được)."""
+    out = []
+    i = 0
+    while i < len(actions):
+        a = actions[i]
+        t = a.get("type")
+        if t == "loop":
+            j = match_end(actions, i)
+            body = actions[i + 1:j] if actions[j].get("type") == "end_loop" and j > i else actions[i + 1:j + 1]
+            inner = expand_loops(body)
+            for _ in range(max(1, int(a.get("count", 1) or 1))):
+                out.extend(copy.deepcopy(inner))
+            i = j + 1
+        elif t == "end_loop":
+            i += 1
+        else:
+            out.append(a)
+            i += 1
+    return out
+
+
+def parse_line(line):
+    """Đọc 1 dòng lệnh toolclick → action dict. Không nhận ra thì giữ nguyên dạng 'raw'."""
+    parts = line.split()
+    if not parts:
+        return None
+    op = parts[0].upper()
+    n = len(parts)
+    rest = line.split(None, 1)[1] if n >= 2 else ""
+    try:
+        if op == "TAP" and n >= 3:
+            return {"type": "tap", "x": int(parts[1]), "y": int(parts[2])}
+        if op == "TAP_RANDOM_POINTS" and n >= 3:
+            nums = [int(v) for v in parts[1:]]
+            pts = [[nums[k], nums[k + 1]] for k in range(0, len(nums) - 1, 2)]
+            if pts:
+                return {"type": "tap_random", "points": pts}
+        if op in ("SWIPE", "SWIPE_CURVE") and n >= 5:
+            x1, y1, x2, y2 = (int(v) for v in parts[1:5])
+            dur = int(parts[5]) if n >= 6 else 400
+            if op == "SWIPE" and (x1, y1) == (x2, y2):
+                return {"type": "long_press", "x": x1, "y": y1, "ms": dur}
+            return {"type": "swipe", "x1": x1, "y1": y1, "x2": x2, "y2": y2,
+                    "dur": dur, "curve": op == "SWIPE_CURVE"}
+        if op == "LONG_PRESS" and n >= 3:
+            return {"type": "long_press", "x": int(parts[1]), "y": int(parts[2]),
+                    "ms": int(parts[3]) if n >= 4 else 800}
+        if op == "SLEEP" and n >= 2:
+            return {"type": "sleep", "ms": int(float(parts[1]))}
+        if op in ("WAIT_R_S", "SLEEP_R_S") and n >= 3:
+            return {"type": "wait_r", "min": float(parts[1]), "max": float(parts[2])}
+        if op == "KEY" and n >= 2:
+            return {"type": "key", "key": parts[1].upper()}
+        if op == "TEXT" and n >= 2:
+            return {"type": "text", "text": rest}
+        if op == "NOTIFY_AFTER" and n >= 2:
+            return {"type": "notify_after", "time": parts[1], "msg": " ".join(parts[2:])}
+        if op in ("FIND_TAP", "FIND_TAP_IF") and n >= 2:
+            return {"type": "find_tap", "path": parts[1],
+                    "min_score": float(parts[2]) if n >= 3 else 0.65}
+        if op == "WAIT_TAP" and n >= 2:
+            return {"type": "wait_tap", "path": parts[1],
+                    "min_score": float(parts[2]) if n >= 3 else 0.65,
+                    "timeout": int(float(parts[3])) if n >= 4 else 0}
+        if op == "WATCH_TAP" and n >= 2:
+            return {"type": "watch_tap", "path": parts[1],
+                    "min_score": float(parts[2]) if n >= 3 else 0.65}
+        if op == "FIND_INCLUDE" and n >= 4:
+            return {"type": "find_include", "path": parts[1], "min_score": float(parts[2]),
+                    "success": parts[3], "fail": parts[4] if n >= 5 else ""}
+        if op == "INCLUDE" and n >= 2:
+            return {"type": "include", "path": rest}
+        if op in ("IF_IMG", "IF") and n >= 4:
+            return {"type": "if_img", "path": parts[1], "min_score": float(parts[2]),
+                    "then": parts[3], "else": parts[4] if n >= 5 else ""}
+        if op == "PIXEL_IF" and n >= 6:
+            color = parts[3].lstrip("#").upper()
+            int(color, 16)
+            return {"type": "pixel_if", "x": int(parts[1]), "y": int(parts[2]), "color": color,
+                    "tol": int(parts[4]), "then": parts[5], "else": parts[6] if n >= 7 else ""}
+        if op in ("TAP_IF", "WAIT_TAP_IF", "IF_IMG_AT") and n >= 4:
+            a = {"type": op.lower(), "path": parts[1], "x": int(float(parts[2])), "y": int(float(parts[3])),
+                 "exact": False}
+            nums, files = [], []
+            for tk_ in parts[4:]:
+                if tk_.upper() == "XY":
+                    a["exact"] = True
+                elif tk_.lower().endswith(".txt"):
+                    files.append(tk_)
+                else:
+                    nums.append(float(tk_))
+            keys = ("timeout", "radius", "min_score") if op == "WAIT_TAP_IF" else ("radius", "min_score")
+            dfl = {"timeout": 10, "radius": 60, "min_score": 0.75}
+            for k_i, k in enumerate(keys):
+                a[k] = nums[k_i] if k_i < len(nums) else dfl[k]
+            a["radius"] = int(a["radius"])
+            if op == "WAIT_TAP_IF":
+                a["fail"] = files[0] if files else ""
+            if op == "IF_IMG_AT":
+                a["then"] = files[0] if files else ""
+                a["else"] = files[1] if len(files) > 1 else ""
+            return a
+        if op == "LOOP" and n >= 2:
+            return {"type": "loop", "count": int(parts[1])}
+        if op in ("END_LOOP", "ENDLOOP") and n == 1:
+            return {"type": "end_loop"}
+        if op == "LABEL" and n >= 2:
+            return {"type": "label", "label": parts[1]}
+        if op == "GOTO" and n >= 2:
+            return {"type": "goto", "label": parts[1], "count": int(parts[2]) if n >= 3 else 1}
+    except (ValueError, IndexError):
+        pass
+    return {"type": "raw", "line": line}
+
+
+def resolve_paths(a, base_dir=None):
+    """Tìm lại file template/script nếu đường dẫn tương đối hoặc đã bị chuyển máy."""
+    for k in PATH_KEYS:
+        p = a.get(k)
+        if not p or not isinstance(p, str):
+            continue
+        if os.path.isabs(p) and os.path.exists(p):
+            continue
+        cands = []
+        if base_dir:
+            if not os.path.isabs(p):
+                cands.append(os.path.join(base_dir, p))
+            cands.append(os.path.join(base_dir, "templates", os.path.basename(p)))
+        cands.append(os.path.join(TEMPLATES_DIR, os.path.basename(p)))
+        for c in cands:
+            if os.path.isfile(c):
+                a[k] = os.path.abspath(c)
+                break
+
+
+def parse_script_lines(lines, base_dir=None):
+    actions = []
+    res = None
+    lines = [l.rstrip("\r\n") for l in lines]
+    i = 0
+    while i < len(lines):
+        line = lines[i].strip()
+        i += 1
+        if not line:
+            continue
+        if line.startswith(META_PREFIX):
+            # Dòng meta: chứa nguyên action gốc (tên, ghi chú, LOOP...) → khôi phục chính xác
+            try:
+                _, cnt, js = line.split(" ", 2)
+                group = json.loads(js)
+                if isinstance(group, list):
+                    actions.extend(g for g in group if isinstance(g, dict) and "type" in g)
+                    i += int(cnt)
+                    continue
+            except Exception:
+                pass
+            continue
+        if line.startswith("#"):
+            m = re.match(r"#\s*Screen:\s*(\d+)\s*x\s*(\d+)", line)
+            if m:
+                res = [int(m.group(1)), int(m.group(2))]
+                continue
+            if line.startswith("#@") or line.startswith(HEADER_PREFIXES):
+                continue
+            txt = line[1:].strip()
+            if txt:
+                actions.append({"type": "note", "text": txt})
+            continue
+        a = parse_line(line)
+        if not a:
+            continue
+        if res and a["type"] in COORD_TYPES:
+            a["res"] = list(res)
+        actions.append(a)
+    for a in actions:
+        resolve_paths(a, base_dir)
+    return actions
+
+
+def parse_script_file(path):
+    with open(path, "r", encoding="utf-8-sig", errors="replace") as f:
+        lines = f.readlines()
+    return parse_script_lines(lines, os.path.dirname(os.path.abspath(path)))
+
+
+def safe_name(name):
+    return re.sub(r"\s+", "_", name.strip())
+
+
+def copy_template(src, ctx, res=None):
+    """Copy template vào thư mục templates/ cạnh file .txt, trả về đường dẫn tương đối.
+    Xuất theo độ phân giải khác lúc chụp → ảnh mẫu được thu/phóng cùng tỉ lệ với toạ độ
+    (không thì FIND trên máy đích không khớp)."""
+    out_dir = ctx.get("out_dir")
+    if not src:
+        return src
+    if not os.path.isfile(src):
+        ctx["warnings"].append(f"Không thấy ảnh: {src}")
+        return src
+    if not out_dir:
+        return src
+    src_res = tuple(res or ctx.get("screen") or ())
+    tgt = tuple(ctx.get("target") or ())
+    ratio = 1.0
+    if len(src_res) == 2 and len(tgt) == 2 and src_res != tgt and src_res[0] > 0:
+        ratio = tgt[0] / float(src_res[0])
+    cache = ctx.setdefault("_tpl_cache", {})
+    key = (src, round(ratio, 4))
+    if key in cache:
+        return cache[key]
+    name = safe_name(os.path.basename(src))
+    if abs(ratio - 1.0) > 1e-3:
+        stem, ext = os.path.splitext(name)
+        name = f"{stem}_{tgt[0]}x{tgt[1]}{ext or '.png'}"
+    dest_dir = os.path.join(out_dir, "templates")
+    dest = os.path.join(dest_dir, name)
+    try:
+        os.makedirs(dest_dir, exist_ok=True)
+        if abs(ratio - 1.0) > 1e-3:
+            im = Image.open(src)
+            nw, nh = max(1, int(round(im.width * ratio))), max(1, int(round(im.height * ratio)))
+            im.resize((nw, nh), RS_LANCZOS).save(dest)
+        elif os.path.abspath(src) != os.path.abspath(dest):
+            shutil.copy2(src, dest)
+        rel = "templates/" + name
+    except Exception as e:
+        ctx["warnings"].append(f"Không copy được {src}: {e}")
+        rel = src
+    cache[key] = rel
+    return rel
+
+
+def script_ref(p, ctx, multi=False):
+    if p and multi and " " in p:
+        ctx["warnings"].append(f"Đường dẫn có dấu cách, toolclick có thể đọc sai: {p}")
+    return p
+
+
+def action_lines(a, ctx):
+    """1 action → các dòng lệnh toolclick."""
+    t = a.get("type")
+    res = a.get("res")
+    tgt = ctx.get("target") or res or ctx.get("screen")
+
+    def S(x, y):
+        return scale_xy(res, tgt, x, y)
+
+    if t == "tap":
+        x, y = S(a["x"], a["y"])
+        if ctx.get("random_tap"):
+            ta = int(ctx.get("touch_area", 8))
+            pts = []
+            for _ in range(5):
+                px, py = scale_xy(None, tgt, x + random.randint(-ta, ta), y + random.randint(-ta, ta))
+                pts.append(f"{px} {py}")
+            return [f"TAP_RANDOM_POINTS {' '.join(pts)}"]
+        return [f"TAP {x} {y}"]
+    if t == "swipe":
+        x1, y1 = S(a["x1"], a["y1"])
+        x2, y2 = S(a["x2"], a["y2"])
+        op = "SWIPE_CURVE" if a.get("curve") else "SWIPE"
+        if op == "SWIPE" and (x1, y1) == (x2, y2):
+            x2 += 1  # tránh bị đọc lại thành nhấn giữ
+        return [f"{op} {x1} {y1} {x2} {y2} {a.get('dur', 400)}"]
+    if t == "long_press":
+        x, y = S(a["x"], a["y"])
+        if ctx.get("native_long"):
+            ctx["needs"].add("LONG_PRESS")
+            return [f"LONG_PRESS {x} {y} {a.get('ms', 800)}"]
+        return [f"SWIPE {x} {y} {x} {y} {a.get('ms', 800)}"]  # vuốt tại chỗ = nhấn giữ
+    if t == "tap_random":
+        pts = [S(p[0], p[1]) for p in a.get("points", [])]
+        return [f"TAP_RANDOM_POINTS {' '.join(f'{x} {y}' for x, y in pts)}"] if pts else []
+    if t == "sleep":
+        return [f"SLEEP {int(a.get('ms', 1000))}"]
+    if t == "wait_r":
+        return [f"WAIT_R_S {a.get('min', 0.5)} {a.get('max', 1.5)}"]
+    if t == "key":
+        return [f"KEY {a.get('key', 'BACK')}"]
+    if t == "text":
+        return [f"TEXT {a.get('text', '')}"]
+    if t == "notify_after":
+        return [f"NOTIFY_AFTER {a.get('time', '0')} {a.get('msg', 'Alert')}"]
+    if t == "find_tap":
+        return [f"FIND_TAP_IF {copy_template(a.get('path', ''), ctx, res)} {a.get('min_score', 0.65)}"]
+    if t == "wait_tap":
+        return [f"WAIT_TAP {copy_template(a.get('path', ''), ctx, res)} {a.get('min_score', 0.65)} {a.get('timeout', 0)}"]
+    if t == "watch_tap":
+        return [f"WATCH_TAP {copy_template(a.get('path', ''), ctx, res)} {a.get('min_score', 0.65)}"]
+    if t == "find_include":
+        line = (f"FIND_INCLUDE {copy_template(a.get('path', ''), ctx, res)} {a.get('min_score', 0.65)} "
+                f"{script_ref(a.get('success', ''), ctx, True)}")
+        if a.get("fail"):
+            line += f" {script_ref(a['fail'], ctx, True)}"
+        return [line]
+    if t == "include":
+        return [f"INCLUDE {a.get('path', '')}"]
+    if t == "if_img":
+        line = (f"IF_IMG {copy_template(a.get('path', ''), ctx, res)} {a.get('min_score', 0.65)} "
+                f"{script_ref(a.get('then', ''), ctx, True)}")
+        if a.get("else"):
+            line += f" {script_ref(a['else'], ctx, True)}"
+        return [line]
+    if t in AT_TYPES:
+        x, y = S(a["x"], a["y"])
+        ratio = (tgt[0] / float(res[0])) if (res and tgt and res[0]) else 1.0
+        r = max(5, int(round(float(a.get("radius", 60)) * ratio)))
+        tpl = copy_template(a.get("path", ""), ctx, a.get("tpl_res") or res)
+        sc = a.get("min_score", 0.75)
+        xy = " XY" if a.get("exact") else ""
+        ctx["needs"].add("TAP_IF / WAIT_TAP_IF / IF_IMG_AT (toolclick v2.5 trở lên)")
+        if t == "tap_if":
+            return [f"TAP_IF {tpl} {x} {y} {r} {sc}{xy}"]
+        if t == "wait_tap_if":
+            line = f"WAIT_TAP_IF {tpl} {x} {y} {float(a.get('timeout', 10)):g} {r} {sc}{xy}"
+            if a.get("fail"):
+                line += f" {script_ref(a['fail'], ctx, True)}"
+            return [line]
+        line = f"IF_IMG_AT {tpl} {x} {y} {r} {sc}{xy} {script_ref(a.get('then', ''), ctx, True)}"
+        if a.get("else"):
+            line += f" {script_ref(a['else'], ctx, True)}"
+        return [line]
+    if t == "pixel_if":
+        ctx["needs"].add("PIXEL_IF")
+        x, y = S(a["x"], a["y"])
+        line = f"PIXEL_IF {x} {y} {a.get('color', '000000')} {a.get('tol', 20)} {script_ref(a.get('then', ''), ctx, True)}"
+        if a.get("else"):
+            line += f" {script_ref(a['else'], ctx, True)}"
+        return [line]
+    if t == "loop":
+        if ctx.get("unroll"):
+            return []
+        ctx["needs"].add("LOOP/END_LOOP")
+        return [f"LOOP {a.get('count', 1)}"]
+    if t == "end_loop":
+        return [] if ctx.get("unroll") else ["END_LOOP"]
+    if t == "label":
+        ctx["needs"].add("LABEL/GOTO")
+        return [f"LABEL {a.get('label', 'L1')}"]
+    if t == "goto":
+        ctx["needs"].add("LABEL/GOTO")
+        return [f"GOTO {a.get('label', 'L1')} {a.get('count', 1)}"]
+    if t == "note":
+        return [f"# {a.get('text', '')}"]
+    if t == "raw":
+        return [a.get("line", "")]
+    return []
+
+
+def build_export_lines(actions, ctx):
+    """
+    ctx: out_dir, target (W,H)|None, screen (W,H), serial, random_tap, touch_area,
+         unroll (trải LOOP), meta (ghi '#@acts' để mở lại chính xác), native_long
+    """
+    ctx.setdefault("warnings", [])
+    ctx.setdefault("needs", set())
+    W, H = ctx.get("target") or ctx.get("screen") or (1080, 1920)
+    out = [
+        "# Auto-generated by ADB Coordinate Recorder v2",
+        f"# Screen: {W}x{H}",
+        f"# Device: {ctx.get('serial') or 'unknown'}",
+    ]
+    if ctx.get("meta"):
+        out.append("#@ Dòng '#@acts' giúp Recorder mở lại script chính xác (toolclick coi là comment)")
+    out.append("")
+    i = 0
+    while i < len(actions):
+        a = actions[i]
+        if a.get("type") == "loop" and ctx.get("unroll"):
+            j = match_end(actions, i)
+            group = actions[i:j + 1]
+            body = []
+            for b in expand_loops(group):
+                body += action_lines(b, ctx)
+            i = j + 1
+        else:
+            group = [a]
+            body = action_lines(a, ctx)
+            i += 1
+        if ctx.get("meta"):
+            out.append(f"{META_PREFIX}{len(body)} {json.dumps(group, ensure_ascii=False)}")
+        out.extend(body)
+    return out
+
+
+def describe_action(a):
+    t = a.get("type")
+    b = os.path.basename
+    if t in AT_TYPES:
+        s = (f"{t.upper()} {b(a.get('path', ''))} @({a.get('x')},{a.get('y')}) "
+             f"r{a.get('radius', 60)} ≥{a.get('min_score', 0.75)}")
+        if t == "wait_tap_if":
+            s += f" ⏱{float(a.get('timeout', 10)):g}s" + (f" | không thấy → {b(a['fail'])}" if a.get("fail") else "")
+        if t == "if_img_at":
+            s += f" → {b(a.get('then', ''))}" + (f" | ELSE → {b(a['else'])}" if a.get("else") else "")
+        return s + (" XY" if a.get("exact") else "")
+    if t == "tap":
+        return f"TAP {a.get('x')} {a.get('y')}"
+    if t == "swipe":
+        k = "CURVE" if a.get("curve") else "SWIPE"
+        return f"{k} {a.get('x1')},{a.get('y1')} → {a.get('x2')},{a.get('y2')} ({a.get('dur', 400)}ms)"
+    if t == "long_press":
+        return f"LONG_PRESS {a.get('x')} {a.get('y')} ({a.get('ms', 800)}ms)"
+    if t == "sleep":
+        return f"SLEEP {a.get('ms')}ms"
+    if t == "note":
+        return f"# {a.get('text', '')}"
+    if t == "wait_r":
+        return f"WAIT_R_S {a.get('min')} {a.get('max')}"
+    if t == "key":
+        return f"KEY {a.get('key')}"
+    if t == "notify_after":
+        return f"NOTIFY_AFTER {a.get('time', '')} {a.get('msg', '')[:20]}"
+    if t == "tap_random":
+        return f"TAP_RANDOM ({len(a.get('points', []))} điểm)"
+    if t == "find_tap":
+        return f"FIND_TAP {b(a.get('path', ''))} ≥{a.get('min_score', 0.65)}"
+    if t == "wait_tap":
+        to = a.get("timeout", 0) or 0
+        return f"WAIT_TAP {b(a.get('path', ''))} ({'∞' if to <= 0 else str(to) + 's'})"
+    if t == "find_include":
+        s = f"FIND_INCLUDE {b(a.get('path', ''))} → {b(a.get('success', ''))}"
+        return s + (f" | không thấy → {b(a['fail'])}" if a.get("fail") else "")
+    if t == "watch_tap":
+        return f"WATCH_TAP {b(a.get('path', ''))}"
+    if t == "include":
+        return f"INCLUDE {b(a.get('path', ''))}"
+    if t == "if_img":
+        s = f"IF {b(a.get('path', ''))} → {b(a.get('then', ''))}"
+        return s + (f" | ELSE → {b(a['else'])}" if a.get("else") else "")
+    if t == "text":
+        return f"TEXT {a.get('text', '')[:30]}"
+    if t == "pixel_if":
+        s = f"PIXEL_IF ({a.get('x')},{a.get('y')}) #{a.get('color')} ±{a.get('tol')} → {b(a.get('then', ''))}"
+        return s + (f" | ELSE → {b(a['else'])}" if a.get("else") else "")
+    if t == "loop":
+        return f"LOOP ×{a.get('count', 1)}"
+    if t == "end_loop":
+        return "END_LOOP"
+    if t == "label":
+        return f"LABEL {a.get('label')}"
+    if t == "goto":
+        c = a.get("count", 1)
+        return f"GOTO {a.get('label')} (×{'∞' if not c or c <= 0 else c})"
+    if t == "raw":
+        return f"? {a.get('line', '')}"
+    return str(t)
+
+
+# =====================================================================
+# Ứng dụng
+# =====================================================================
+def _alive(w):
+    try:
+        return bool(w.winfo_exists())
+    except Exception:
+        return False
+
+
+class CompareWindow(tk.Toplevel):
+    """👁 Màn hình 1 máy khác + các điểm TAP / SWIPE của script vẽ đúng chỗ toolclick sẽ bấm trên máy đó."""
+
+    def __init__(self, app, serial):
+        super().__init__(app)
+        self.app = app
+        self.serial = serial
+        self.img = None
+        self.photo = None
+        self.scale = 1.0
+        self.ox = self.oy = 0
+        self._job = None
+        self._busy = False
+        self.geometry("520x940")
+        top = ttk.Frame(self)
+        top.pack(fill="x", padx=6, pady=4)
+        devs, nums = app._all_devices()
+        self._labels = {app._dev_label(s, nums): s for s in devs}
+        self.dev_var = tk.StringVar()
+        self.cb = ttk.Combobox(top, textvariable=self.dev_var, values=list(self._labels), state="readonly", width=48)
+        self.cb.pack(side="left")
+        self.cb.bind("<<ComboboxSelected>>", lambda e: self.set_device(self._labels.get(self.dev_var.get())))
+        self.live = tk.BooleanVar(value=True)
+        ttk.Checkbutton(top, text="Trực tiếp", variable=self.live, command=self._tick).pack(side="left", padx=6)
+        self.info = tk.StringVar(value="")
+        ttk.Label(self, textvariable=self.info, foreground="gray", wraplength=500).pack(anchor="w", padx=6)
+        self.canvas = tk.Canvas(self, bg="#222", highlightthickness=0, cursor="crosshair")
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<Configure>", lambda e: self.redraw())
+        self.canvas.bind("<Motion>", self._motion)
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.set_device(serial)
+
+    def set_device(self, serial):
+        if not serial:
+            return
+        self.serial = serial
+        for l, s in self._labels.items():
+            if s == serial:
+                self.dev_var.set(l)
+        self.title(f"👁 So máy: {get_nickname(serial) or serial}")
+        self.img = None
+        self.info.set("Đang chụp...")
+        threading.Thread(target=lambda: device_model(serial), daemon=True).start()
+        self._capture()
+        self._tick()
+
+    def _tick(self):
+        if self._job:
+            self.after_cancel(self._job)
+            self._job = None
+        if self.live.get() and _alive(self):
+            self._capture()
+            self._job = self.after(1500, self._tick)
+
+    def _capture(self):
+        if self._busy:
+            return
+        self._busy = True
+        serial = self.serial
+
+        def work():
+            img = grab_screen(serial, fast=True, live=True)
+            self.after(0, self._got, serial, img)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _got(self, serial, img):
+        self._busy = False
+        if not _alive(self) or serial != self.serial:
+            return
+        if img is None:
+            self.info.set("Không chụp được màn hình máy này.")
+            return
+        if self.img is not None and same_image(self.img, img):
+            return
+        self.img = img
+        self.redraw()
+
+    def redraw(self):
+        c = self.canvas
+        c.delete("all")
+        if self.img is None:
+            return
+        cw, ch = c.winfo_width(), c.winfo_height()
+        if cw < 50 or ch < 50:
+            return
+        iw, ih = self.img.size
+        self.scale = min(cw / iw, ch / ih, 1.0)
+        nw, nh = max(1, int(iw * self.scale)), max(1, int(ih * self.scale))
+        self.ox, self.oy = (cw - nw) // 2, (ch - nh) // 2
+        self.photo = ImageTk.PhotoImage(self.img.resize((nw, nh), RS_LANCZOS))
+        c.create_image(self.ox, self.oy, anchor="nw", image=self.photo)
+        screen = (iw, ih)
+        calib = bool(self.app.calib_var.get())
+        serial = self.serial
+
+        def P(a, x, y):
+            dx, dy = to_device(a, x, y, screen, serial, calib)
+            return self.ox + dx * self.scale, self.oy + dy * self.scale
+
+        self.app._draw_markers(c, P)
+        cal = calib_for(serial) if calib else None
+        model = _MODEL.get(serial, "")
+        self.info.set(f"{iw}x{ih}" + (f" · {model}" if model else "") +
+                      (" · có hiệu chỉnh 📐" if cal else " · không hiệu chỉnh") +
+                      " — điểm vẽ ĐÚNG chỗ toolclick sẽ bấm trên máy này. Chọn dòng lệnh bên Coord để tô đỏ.")
+
+    def _motion(self, e):
+        if self.img is None:
+            return
+        x, y = int((e.x - self.ox) / self.scale), int((e.y - self.oy) / self.scale)
+        if 0 <= x < self.img.size[0] and 0 <= y < self.img.size[1]:
+            self.title(f"👁 {get_nickname(self.serial) or self.serial}  —  X:{x} Y:{y}")
+
+    def _close(self):
+        if self._job:
+            self.after_cancel(self._job)
+        self.app._compare = None
+        self.destroy()
+
+
+class RecorderApp(tk.Tk):
+    def __init__(self):
+        super().__init__()
+        self.title(f"ADB Coordinate Recorder {APP_VERSION} - Tìm tọa độ cho toolclick")
+        self.geometry("1440x940")
+        self.minsize(1150, 720)
+
+        self.serial = None
+        self.screen_w = 1080
+        self.screen_h = 1920
+        self.original_img = None
+        self.photo = None
+        self.scale = 1.0
+        self.offset_x = 0
+        self.offset_y = 0
+
+        # Mỗi action là 1 dict, ví dụ:
+        # {"type": "tap", "x", "y", "res": [W, H], "note", "name"}
+        # {"type": "swipe", "x1", "y1", "x2", "y2", "dur", "curve"}
+        # {"type": "long_press", "x", "y", "ms"}   {"type": "pixel_if", "x", "y", "color", "tol", "then", "else"}
+        # {"type": "loop", "count"} / {"type": "end_loop"} / {"type": "label", "label"} / {"type": "goto", "label", "count"}
+        self.actions = []
+        self._view_map = []  # vị trí trong listbox → vị trí trong self.actions
+        self._serial_map = {}
+
+        self.mode = tk.StringVar(value="tap")  # tap | swipe | long | pixel | crop
+        self.swipe_start = None
+        self.temp_line = None
+        self.crop_start = None
+        self.crop_rect = None
+        self.templates_dir = TEMPLATES_DIR
+        self.clipboard = []
+        self.current_file = None
+
+        # Undo / Redo
+        self._history = [json.dumps([])]
+        self._hist_pos = 0
+        self._suppress_hist = False
+
+        # Ghi chạm
+        self._recording = False
+        self._rec_paused = False
+        self._rec_proc = None
+
+        # Chạy thử
+        self._tls = threading.local()
+        self._calib_on = True
+        self._multi_threads = []
+        self._compare = None
+        self._test_thread = None
+        self._test_stop = threading.Event()
+
+        # Khung hình gần nhất (chỉ giữ khi đang ghi) -> lấy ảnh TRƯỚC lúc chạm
+        self._frames = collections.deque(maxlen=8)
+        self._rec_n = 0
+
+        # Chụp màn hình / hiển thị
+        self._capturing = False
+        self._redisplay_job = None
+        self._auto_job = None
+        self._last_hover = 0.0
+        self._mag_photo = None
+
+        # Kéo-thả trong danh sách
+        self._drag_from = None
+        self._drag_moved = False
+
+        self._last_autosave_key = None
+
+        self._build_menu()
+        self._build_ui()
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+        self._cap_cost = 0.0
+        self._cap_src = ""
+        init_scrcpy()
+        self.refresh_devices()
+        if not SCRCPY_OK:
+            self.after(2500, lambda: self.info_label.config(
+                text=f"Xem trực tiếp dùng chụp màn hình (chậm ~0.5-1 giây) vì {SCRCPY_WHY}. "
+                     "Chép scrcpy_link.py + scrcpy-server từ toolclick sang cạnh Coord để nhanh như View Phone."))
+        self.after(700, self._offer_restore)
+        self.after(1500, self._toggle_auto)  # bật xem trực tiếp sẵn
+        self.after(60000, self._autosave_tick)
+
+    # ------------------------------------------------------------------
+    # Giao diện
+    # ------------------------------------------------------------------
+    def _build_menu(self):
+        mb = tk.Menu(self)
+        fm = tk.Menu(mb, tearoff=0)
+        fm.add_command(label="Mở .txt để chỉnh...", command=self.open_txt_edit)
+        self.recent_menu = tk.Menu(fm, tearoff=0)
+        fm.add_cascade(label="Mở gần đây", menu=self.recent_menu)
+        fm.add_command(label="Mở script cũ → copy lệnh...", command=self.open_old_to_copy)
+        fm.add_separator()
+        fm.add_command(label="Mở JSON...", command=self.load_json)
+        fm.add_command(label="Lưu JSON...", command=self.save_json)
+        fm.add_separator()
+        fm.add_command(label="Xuất .txt...", command=self.export_txt)
+        fm.add_command(label="Xuất nhanh → Desktop", command=self.quick_export)
+        fm.add_separator()
+        fm.add_command(label="Thoát", command=self.on_close)
+        mb.add_cascade(label="Tệp", menu=fm)
+
+        em = tk.Menu(mb, tearoff=0)
+        em.add_command(label="Hoàn tác", accelerator="Ctrl+Z", command=self.undo)
+        em.add_command(label="Làm lại", accelerator="Ctrl+Y", command=self.redo)
+        em.add_separator()
+        em.add_command(label="Copy", accelerator="Ctrl+C", command=self.copy_selected)
+        em.add_command(label="Paste", accelerator="Ctrl+V", command=self.paste_actions)
+        em.add_command(label="Xóa", accelerator="Del", command=self.delete_selected)
+        em.add_separator()
+        em.add_command(label="Đổi tọa độ → độ phân giải máy hiện tại", command=self.convert_to_current_res)
+        mb.add_cascade(label="Sửa", menu=em)
+        self.config(menu=mb)
+        self._rebuild_recent_menu()
+
+    def _build_ui(self):
+        # ===== Hàng 1: Device + Mode + Ghi chạm =====
+        row1 = ttk.Frame(self)
+        row1.pack(fill="x", padx=8, pady=4)
+
+        ttk.Label(row1, text="Device:").pack(side="left")
+        self.device_var = tk.StringVar()
+        self.device_combo = ttk.Combobox(row1, textvariable=self.device_var, width=26, state="readonly")
+        self.device_combo.pack(side="left", padx=4)
+        self.device_combo.bind("<<ComboboxSelected>>", self.on_device_select)
+        ttk.Button(row1, text="Refresh", command=self.refresh_devices).pack(side="left", padx=2)
+        ttk.Button(row1, text="Restart ADB", command=self.restart_adb).pack(side="left", padx=2)
+        ttk.Button(row1, text="Đặt tên máy", command=self.rename_device).pack(side="left", padx=4)
+        ttk.Button(row1, text="Chụp màn hình", command=self.capture_screen).pack(side="left", padx=6)
+
+        ttk.Separator(row1, orient="vertical").pack(side="left", fill="y", padx=8)
+        ttk.Label(row1, text="Mode:").pack(side="left")
+        for text, val in (("TAP", "tap"), ("SWIPE (kéo)", "swipe"), ("NHẤN GIỮ", "long"), ("MÀU (pixel)", "pixel")):
+            ttk.Radiobutton(row1, text=text, variable=self.mode, value=val,
+                            command=self._on_mode_change).pack(side="left", padx=3)
+        ttk.Button(row1, text="Hủy (Esc)", command=self.cancel_mode).pack(side="left", padx=4)
+        self.control_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(row1, text="🖱 Click ảnh = bấm thật trên máy", variable=self.control_var,
+                        command=self._on_control_toggle).pack(side="left", padx=4)
+
+        ttk.Separator(row1, orient="vertical").pack(side="left", fill="y", padx=8)
+        ttk.Label(row1, text="Ghi chạm:").pack(side="left")
+        ttk.Button(row1, text="▶ Ghi", width=6, command=self.start_touch_record).pack(side="left", padx=2)
+        ttk.Button(row1, text="❚❚", width=4, command=self.pause_touch_record).pack(side="left", padx=2)
+        ttk.Button(row1, text="■", width=4, command=self.stop_touch_record).pack(side="left", padx=2)
+        self.rec_img_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(row1, text="📷 Kèm ảnh", variable=self.rec_img_var).pack(side="left", padx=2)
+        ttk.Button(row1, text="📝 Ghi chú", command=self.add_note).pack(side="left", padx=4)
+
+        # ===== Hàng 2 =====
+        row2 = ttk.Frame(self)
+        row2.pack(fill="x", padx=8, pady=1)
+        basic = ttk.LabelFrame(row2, text="Cơ bản")
+        basic.pack(side="left", padx=4, pady=2)
+        for text, cmd in (("SLEEP", self.add_sleep), ("WAIT random", self.add_wait_r), ("KEY", self.add_key),
+                          ("KEY ESC", self.add_key_esc), ("TEXT", self.add_sample_text),
+                          ("TAP thủ công", self.add_tap_manual), ("Hẹn Telegram", self.add_notify_after),
+                          ("Nhân bản", self.repeat_selected)):
+            ttk.Button(basic, text=text, command=cmd).pack(side="left", padx=2, pady=2)
+
+        img = ttk.LabelFrame(row2, text="Nhận diện ảnh")
+        img.pack(side="left", padx=4, pady=2)
+        for text, cmd in (("Cắt template", self.start_crop_template), ("FIND_TAP", self.add_find_tap_from_file),
+                          ("Đợi ảnh rồi click", self.add_wait_tap), ("WATCH click", self.add_watch_tap),
+                          ("IF ảnh", self.add_if), ("Thấy ảnh → chạy", self.add_image_trigger),
+                          ("🔍 Thử template", self.test_template),
+                          ("🔍 Thử trên TẤT CẢ máy", self.test_template_all)):
+            ttk.Button(img, text=text, command=cmd).pack(side="left", padx=2, pady=2)
+
+        # ===== Hàng 3 =====
+        row3 = ttk.Frame(self)
+        row3.pack(fill="x", padx=8, pady=1)
+        flow = ttk.LabelFrame(row3, text="Luồng / Script")
+        flow.pack(side="left", padx=4, pady=2)
+        for text, cmd in (("Bọc LOOP", self.wrap_loop), ("LABEL", self.add_label), ("GOTO", self.add_goto),
+                          ("Gọi script", self.add_include), ("TAP random", self.create_random_tap_group)):
+            ttk.Button(flow, text=text, command=cmd).pack(side="left", padx=2, pady=2)
+
+        test = ttk.LabelFrame(row3, text="Chạy thử trên máy")
+        test.pack(side="left", padx=4, pady=2)
+        ttk.Button(test, text="▶ Mục chọn", command=self.test_selected).pack(side="left", padx=2, pady=2)
+        ttk.Button(test, text="▶ Từ dòng chọn", command=self.test_from_selected).pack(side="left", padx=2, pady=2)
+        ttk.Button(test, text="▶ Tất cả", command=self.test_all).pack(side="left", padx=2, pady=2)
+        ttk.Button(test, text="▶ Nhiều máy...", command=self.test_multi).pack(side="left", padx=2, pady=2)
+        ttk.Button(test, text="■ Dừng", command=self.stop_test).pack(side="left", padx=2, pady=2)
+        ttk.Button(test, text="👁 So máy khác", command=self.open_compare).pack(side="left", padx=6, pady=2)
+
+        hist = ttk.LabelFrame(row3, text="Lịch sử")
+        hist.pack(side="left", padx=4, pady=2)
+        ttk.Button(hist, text="↶ Hoàn tác", command=self.undo).pack(side="left", padx=2, pady=2)
+        ttk.Button(hist, text="↷ Làm lại", command=self.redo).pack(side="left", padx=2, pady=2)
+
+        # ===== Vùng chính =====
+        main = ttk.PanedWindow(self, orient="horizontal")
+        main.pack(fill="both", expand=True, padx=6, pady=4)
+
+        # --- Trái: ảnh màn hình ---
+        left = ttk.Frame(main)
+        main.add(left, weight=3)
+
+        self.canvas = tk.Canvas(left, bg="#222", highlightthickness=0, cursor="crosshair")
+        self.canvas.pack(fill="both", expand=True)
+        self.canvas.bind("<Button-1>", self.on_canvas_click)
+        self.canvas.bind("<B1-Motion>", self.on_canvas_drag)
+        self.canvas.bind("<ButtonRelease-1>", self.on_canvas_release)
+        self.canvas.bind("<Motion>", self.on_canvas_motion)
+        self.canvas.bind("<Leave>", lambda e: self.hover_var.set("Rê chuột lên ảnh để xem tọa độ & màu"))
+        self.canvas.bind("<Configure>", lambda e: self._schedule_redisplay())
+        self.canvas.create_text(400, 200, text="Chọn device → màn hình sẽ tự chụp\nHoặc bấm «Chụp màn hình»",
+                                fill="#888", font=("Segoe UI", 12), tags="hint")
+
+        bottom = ttk.Frame(left)
+        bottom.pack(fill="x", pady=2)
+        self.mag_canvas = tk.Canvas(bottom, width=126, height=126, bg="#111", highlightthickness=1,
+                                    highlightbackground="#555")
+        self.mag_canvas.pack(side="left", padx=(0, 6))
+
+        info_col = ttk.Frame(bottom)
+        info_col.pack(side="left", fill="both", expand=True)
+
+        hover_row = ttk.Frame(info_col)
+        hover_row.pack(fill="x")
+        self.swatch = tk.Label(hover_row, width=3, bg="#222", relief="solid", bd=1)
+        self.swatch.pack(side="left", padx=(0, 6))
+        self.hover_var = tk.StringVar(value="Rê chuột lên ảnh để xem tọa độ & màu")
+        ttk.Label(hover_row, textvariable=self.hover_var, font=("Consolas", 10)).pack(side="left")
+
+        self.info_label = ttk.Label(info_col, text="Chọn device → Chụp màn hình → Click/Kéo trên ảnh để lấy tọa độ",
+                                    wraplength=760)
+        self.info_label.pack(fill="x", pady=3)
+
+        tool_row = ttk.Frame(info_col)
+        tool_row.pack(fill="x", pady=2)
+        self.timer_var = tk.StringVar(value="00:00.0")
+        ttk.Label(tool_row, textvariable=self.timer_var, font=("Consolas", 14, "bold"),
+                  foreground="#2980b9").pack(side="left", padx=4)
+        ttk.Button(tool_row, text="Start", width=6, command=self._timer_start).pack(side="left", padx=2)
+        ttk.Button(tool_row, text="Stop", width=6, command=self._timer_stop).pack(side="left", padx=2)
+        ttk.Button(tool_row, text="Reset", width=6, command=self._timer_reset).pack(side="left", padx=2)
+        self._timer_running = False
+        self._timer_start_ts = 0
+        self._timer_elapsed = 0.0
+
+        ttk.Separator(tool_row, orient="vertical").pack(side="left", fill="y", padx=8)
+        self.auto_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(tool_row, text="🔴 Xem trực tiếp, mỗi", variable=self.auto_var,
+                        command=self._toggle_auto).pack(side="left")
+        self.auto_iv_var = tk.StringVar(value="0.7")
+        ttk.Entry(tool_row, textvariable=self.auto_iv_var, width=4).pack(side="left", padx=2)
+        ttk.Label(tool_row, text="giây").pack(side="left")
+        self.show_markers_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(tool_row, text="Hiện điểm đã ghi:", variable=self.show_markers_var,
+                        command=self._redraw_markers).pack(side="left", padx=(10, 2))
+        # Kiểu hiện: tất cả / chỉ bước đang chọn / vài bước mới ghi → bớt rối khi script dài, nhiều màn hình
+        self.marker_mode_var = tk.StringVar(value=load_config().get("marker_mode", MARKER_MODES[2]))
+        mm = ttk.Combobox(tool_row, textvariable=self.marker_mode_var, values=MARKER_MODES,
+                          width=20, state="readonly")
+        mm.pack(side="left")
+
+        def _on_marker_mode(_e=None):
+            cfg = load_config()
+            cfg["marker_mode"] = self.marker_mode_var.get()
+            save_config(cfg)
+            self._redraw_markers()
+            if getattr(self, "_redraw_preview", None):
+                try:
+                    self._redraw_preview()
+                except Exception:
+                    pass
+        mm.bind("<<ComboboxSelected>>", _on_marker_mode)
+
+        # --- Phải: danh sách lệnh ---
+        right = ttk.Frame(main)
+        main.add(right, weight=1)
+
+        head = ttk.Frame(right)
+        head.pack(fill="x", padx=4, pady=2)
+        ttk.Label(head, text="Danh sách lệnh:").pack(side="left")
+        self.count_var = tk.StringVar(value="0 lệnh")
+        ttk.Label(head, textvariable=self.count_var, foreground="gray").pack(side="right")
+
+        search_fr = ttk.Frame(right)
+        search_fr.pack(fill="x", padx=4, pady=2)
+        ttk.Label(search_fr, text="Tìm:").pack(side="left")
+        self.search_var = tk.StringVar()
+        self.search_var.trace_add("write", lambda *a: self._refresh_list())
+        ttk.Entry(search_fr, textvariable=self.search_var, width=24).pack(side="left", padx=4)
+        ttk.Button(search_fr, text="Xóa lọc", command=lambda: self.search_var.set("")).pack(side="left")
+
+        list_frame = ttk.Frame(right)
+        list_frame.pack(fill="both", expand=True, padx=4)
+        self.actions_list = tk.Listbox(list_frame, font=("Consolas", 10), selectmode="extended",
+                                       activestyle="none", exportselection=False)
+        scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=self.actions_list.yview)
+        self.actions_list.configure(yscrollcommand=scrollbar.set)
+        self.actions_list.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        lb = self.actions_list
+        lb.bind("<Delete>", lambda e: self.delete_selected())
+        lb.bind("<BackSpace>", lambda e: self.delete_selected())
+        lb.bind("<Double-Button-1>", lambda e: self.edit_selected())
+        lb.bind("<F2>", lambda e: self.rename_selected())
+        lb.bind("<Button-3>", self._show_context_menu)
+        lb.bind("<<ListboxSelect>>", lambda e: (self._redraw_markers(),
+                                                self._compare is not None and self._compare.winfo_exists()
+                                                and self._compare.redraw()))
+        lb.bind("<ButtonPress-1>", self._drag_press)
+        lb.bind("<B1-Motion>", self._drag_motion)
+        lb.bind("<ButtonRelease-1>", self._drag_release)
+
+        # Phím tắt toàn cửa sổ (bỏ qua khi đang gõ trong ô nhập)
+        for seq in ("<Control-z>", "<Control-Z>"):
+            self._shortcut(seq, self.undo)
+        for seq in ("<Control-y>", "<Control-Y>"):
+            self._shortcut(seq, self.redo)
+        for seq in ("<Control-c>", "<Control-C>"):
+            self._shortcut(seq, lambda: self.copy_selected(silent=True))
+        for seq in ("<Control-v>", "<Control-V>"):
+            self._shortcut(seq, lambda: self.paste_actions(silent=True))
+        self._shortcut("<Escape>", self.cancel_mode)
+
+        # Menu chuột phải
+        self.ctx_menu = tk.Menu(self, tearoff=0)
+        self.ctx_menu.add_command(label="▶ Chạy thử dòng này", command=self.test_selected)
+        self.ctx_menu.add_command(label="🔍 Thử template", command=self.test_template)
+        self.ctx_menu.add_command(label="🔍 Thử template trên TẤT CẢ máy", command=self.test_template_all)
+        self.ctx_menu.add_separator()
+        self.ctx_menu.add_command(label="Chèn script vào đây", command=self.insert_script_at)
+        self.ctx_menu.add_command(label="Bọc LOOP", command=self.wrap_loop)
+        self.ctx_menu.add_separator()
+        self.ctx_menu.add_command(label="Copy (Ctrl+C)", command=self.copy_selected)
+        self.ctx_menu.add_command(label="Paste (Ctrl+V)", command=self.paste_actions)
+        self.ctx_menu.add_separator()
+        self.ctx_menu.add_command(label="Sửa (Double-click)", command=self.edit_selected)
+        self.ctx_menu.add_command(label="Ghi chú...", command=self.edit_note)
+        self.ctx_menu.add_command(label="Đặt tên (F2)", command=self.rename_selected)
+        self.ctx_menu.add_separator()
+        self.ctx_menu.add_command(label="Xóa (Del)", command=self.delete_selected)
+
+        btn_frame = ttk.Frame(right)
+        btn_frame.pack(fill="x", padx=4, pady=4)
+        buttons = (("Xóa (Del)", self.delete_selected), ("Sửa", self.edit_selected),
+                   ("Đặt tên", self.rename_selected), ("Xóa tất cả", self.clear_all),
+                   ("Copy", self.copy_selected), ("Paste", self.paste_actions),
+                   ("Chèn script", self.insert_script_at), ("▲ Lên", lambda: self.move_item(-1)),
+                   ("▼ Xuống", lambda: self.move_item(1)))
+        for k, (text, cmd) in enumerate(buttons):
+            ttk.Button(btn_frame, text=text, command=cmd).grid(row=k // 5, column=k % 5, padx=1, pady=1, sticky="ew")
+        for c in range(5):
+            btn_frame.columnconfigure(c, weight=1)
+        ttk.Label(right, text="Mẹo: kéo-thả dòng để sắp xếp lại", foreground="gray").pack(anchor="w", padx=6)
+
+        export_frame = ttk.Frame(right)
+        export_frame.pack(fill="x", padx=4, pady=4)
+        name_fr = ttk.Frame(export_frame)
+        name_fr.pack(fill="x", pady=2)
+        ttk.Label(name_fr, text="Tên script:").pack(side="left")
+        self.script_name_var = tk.StringVar(value="")
+        ttk.Entry(name_fr, textvariable=self.script_name_var, width=22).pack(side="left", padx=4)
+        ttk.Button(name_fr, text="Tự đặt tên", command=self.auto_name_script).pack(side="left")
+
+        ttk.Button(export_frame, text="Xuất .txt (cho toolclick)", command=self.export_txt).pack(fill="x", pady=1)
+        ttk.Button(export_frame, text="Xuất nhanh → Desktop", command=self.quick_export).pack(fill="x", pady=1)
+        two = ttk.Frame(export_frame)
+        two.pack(fill="x", pady=1)
+        ttk.Button(two, text="Mở .txt để chỉnh", command=self.open_txt_edit).pack(side="left", fill="x", expand=True)
+        ttk.Button(two, text="Mở script cũ → copy", command=self.open_old_to_copy).pack(side="left", fill="x", expand=True)
+        three = ttk.Frame(export_frame)
+        three.pack(fill="x", pady=1)
+        ttk.Button(three, text="Lưu JSON", command=self.save_json).pack(side="left", fill="x", expand=True)
+        ttk.Button(three, text="Mở JSON", command=self.load_json).pack(side="left", fill="x", expand=True)
+
+        opt = ttk.LabelFrame(right, text="Tùy chọn")
+        opt.pack(fill="x", padx=4, pady=4)
+        self.use_curve_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt, text="SWIPE mới dùng SWIPE_CURVE (human-like)", variable=self.use_curve_var).pack(anchor="w")
+        self.use_random_tap_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt, text="Xuất TAP thành TAP_RANDOM_POINTS (5 điểm quanh)",
+                        variable=self.use_random_tap_var).pack(anchor="w")
+
+        grid = ttk.Frame(opt)
+        grid.pack(fill="x", pady=2)
+        self.touch_area_var = tk.StringVar(value="8")
+        self.swipe_dur_var = tk.StringVar(value="400")
+        self.long_ms_var = tk.StringVar(value="800")
+        self.rec_box_var = tk.StringVar(value="120")
+        self.rec_wait_var = tk.StringVar(value="10")
+        self.rec_cap_var = tk.StringVar(value="300")
+        for r, (lbl, var) in enumerate((("Vùng chạm random (px):", self.touch_area_var),
+                                         ("Thời gian swipe mặc định (ms):", self.swipe_dur_var),
+                                         ("Nhấn giữ mặc định (ms):", self.long_ms_var),
+                                         ("📷 Ghi kèm ảnh: cỡ ảnh mẫu (px):", self.rec_box_var),
+                                         ("📷 Chờ ảnh tối đa (giây):", self.rec_wait_var),
+                                         ("📷 Rút SLEEP trước lệnh ảnh còn (ms, 0=giữ):", self.rec_cap_var))):
+            ttk.Label(grid, text=lbl).grid(row=r, column=0, sticky="w")
+            ttk.Entry(grid, textvariable=var, width=7).grid(row=r, column=1, sticky="w", padx=4)
+
+        kind_fr = ttk.Frame(opt)
+        kind_fr.pack(fill="x", pady=2)
+        ttk.Label(kind_fr, text="📷 Ghi chạm kèm ảnh thành:").pack(side="left")
+        self.rec_kind_var = tk.StringVar(value="WAIT_TAP_IF")
+        ttk.Combobox(kind_fr, textvariable=self.rec_kind_var, values=["WAIT_TAP_IF", "TAP_IF"], width=13,
+                     state="readonly").pack(side="left", padx=4)
+
+        res_fr = ttk.Frame(opt)
+        res_fr.pack(fill="x", pady=2)
+        ttk.Label(res_fr, text="Xuất theo độ phân giải:").pack(side="left")
+        self.target_res_var = tk.StringVar(value="")
+        ttk.Entry(res_fr, textvariable=self.target_res_var, width=11).pack(side="left", padx=3)
+        ttk.Button(res_fr, text="Lấy từ máy", command=self._fill_target_res).pack(side="left")
+        ttk.Button(res_fr, text="FHD+ đồng bộ", command=lambda: self.target_res_var.set("1080x2220")).pack(side="left", padx=2)
+        ttk.Label(opt, text="(VD 1080x2220 — để trống = giữ nguyên. Đổi độ phân giải thì ảnh mẫu FIND cũng được thu/phóng theo)",
+                  foreground="gray", wraplength=330).pack(anchor="w")
+
+        self.native_loop_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(opt, text="Xuất LOOP dạng lệnh LOOP/END_LOOP (cần toolclick hỗ trợ)",
+                        variable=self.native_loop_var).pack(anchor="w")
+        self.native_long_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(opt, text="Xuất nhấn giữ dạng LONG_PRESS (cần toolclick hỗ trợ)",
+                        variable=self.native_long_var).pack(anchor="w")
+        self.calib_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt, text="Chạy thử / So máy: áp dụng hiệu chỉnh 📐 của toolclick",
+                        variable=self.calib_var).pack(anchor="w")
+        self.meta_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(opt, text="Lưu thông tin để mở lại chính xác (#@acts)",
+                        variable=self.meta_var).pack(anchor="w")
+
+    def _shortcut(self, seq, fn):
+        def handler(e):
+            w = self.focus_get()
+            if isinstance(w, (tk.Entry, tk.Text, tk.Spinbox)):
+                return None
+            fn()
+            return "break"
+        self.bind(seq, handler)
+
+    def _on_control_toggle(self):
+        if self.control_var.get():
+            self.info_label.config(text="Click / kéo trên ảnh = bấm / vuốt THẬT trên máy (ảnh tự cập nhật). "
+                                        "Bấm ▶ Ghi để vừa bấm vừa ghi lệnh; không Ghi thì chỉ điều khiển.")
+        else:
+            self.info_label.config(text="Click trên ảnh = chỉ thêm lệnh (không bấm trên máy).")
+
+    def _device_input(self, *args):
+        """Gửi lệnh input lên máy đang chọn (luồng phụ), rồi chụp lại màn hình sớm."""
+        serial = self.serial
+        if not serial:
+            return
+
+        def work():
+            link = scrcpy_link(serial, 1.0)
+            done = False
+            if link is not None:
+                try:
+                    op = args[0]
+                    if op == "tap":
+                        done = bool(link.tap(float(args[1]), float(args[2])))
+                    elif op == "swipe" and (args[1], args[2]) == (args[3], args[4]):
+                        done = bool(link.tap(float(args[1]), float(args[2]), hold=int(args[5]) / 1000.0))
+                    elif op == "swipe":
+                        done = bool(link.swipe(float(args[1]), float(args[2]), float(args[3]), float(args[4]), int(args[5])))
+                except Exception:
+                    done = False
+            if not done:
+                adb(serial, "shell", "input", *[str(a) for a in args], timeout=15)
+            time.sleep(0.15 if done else 0.35)
+            self.after(0, lambda: self.capture_screen(silent=True))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _frame_before(self, tp):
+        """Khung hình của máy đang ghi, chụp TRƯỚC lúc chạm ít nhất 0.25 giây (để không dính hiệu ứng nút bị bấm)."""
+        frames = [f for f in list(self._frames) if f[1] == self.serial]
+        if not frames:
+            return self.original_img
+        if tp is None:
+            tp = time.time()
+        cand = [f for f in frames if f[0] <= tp - 0.25]
+        return (cand[-1] if cand else frames[0])[2]
+
+    def _tap_with_image(self, a, tp, kind, box):
+        """1 cú TAP đã ghi → WAIT_TAP_IF / TAP_IF có ảnh mẫu cắt quanh điểm chạm. Vùng trơn thì giữ TAP."""
+        frame = self._frame_before(tp)
+        if frame is None:
+            return a
+        sw, sh = self.screen_w, self.screen_h
+        if frame.size != (sw, sh):
+            frame = frame.resize((sw, sh), RS_LANCZOS)
+        x, y, h = int(a["x"]), int(a["y"]), box // 2
+        x1, y1, x2, y2 = max(0, x - h), max(0, y - h), min(sw, x + h), min(sh, y + h)
+        if x2 - x1 < 30 or y2 - y1 < 30:
+            return a
+        crop = frame.crop((x1, y1, x2, y2))
+        try:
+            from PIL import ImageStat
+            if ImageStat.Stat(crop.convert("L")).stddev[0] < 8:
+                a["note"] = "rec (vùng trơn → giữ TAP)"
+                return a
+        except Exception:
+            pass
+        self._rec_n += 1
+        path = os.path.join(self.templates_dir, f"rec_{time.strftime('%m%d_%H%M%S')}_{self._rec_n:03d}.png")
+        try:
+            crop.save(path, "PNG")
+        except Exception:
+            return a
+        new = {"type": kind, "path": os.path.abspath(path), "x": x, "y": y, "radius": 60,
+               "min_score": 0.75, "exact": False, "note": "rec+ảnh"}
+        if kind == "wait_tap_if":
+            new.update(timeout=self._int(self.rec_wait_var, 10), fail="")
+        return new
+
+    def _attach_images(self, acts):
+        """Ghi chạm kèm ảnh: đổi TAP đã ghi thành lệnh ảnh + toạ độ, rút SLEEP ngay trước nó."""
+        if not self.rec_img_var.get():
+            for a in acts:
+                a.pop("_tp", None)
+            return acts
+        kind = "tap_if" if self.rec_kind_var.get() == "TAP_IF" else "wait_tap_if"
+        box = max(40, self._int(self.rec_box_var, 120))
+        cap = self._int(self.rec_cap_var, 300)
+        out = []
+        for a in acts:
+            tp = a.pop("_tp", None)
+            if a.get("type") == "tap" and str(a.get("note", "")).startswith("rec"):
+                new = self._tap_with_image(a, tp, kind, box)
+                if new is not a and kind == "wait_tap_if" and cap > 0:
+                    prev = out[-1] if out else (self.actions[-1] if self.actions else None)
+                    if prev and prev.get("type") == "sleep" and prev.get("ms", 0) > cap:
+                        prev["ms"] = cap        # WAIT_TAP_IF tự chờ ảnh -> không cần SLEEP dài
+                a = new
+            out.append(a)
+        return out
+
+    def _control_record(self, act):
+        """Chế độ điều khiển: chỉ ghi lệnh khi đang ▶ Ghi (có cả khoảng chờ giữa 2 lần bấm)."""
+        if not self._recording or self._rec_paused:
+            return
+        now = time.time()
+        acts = []
+        last = getattr(self, "_ctl_last", None)
+        if last is not None and 0.05 < now - last < 120:
+            acts.append({"type": "sleep", "ms": round((now - last) * 100) * 10})
+        self._ctl_last = now
+        if act.get("type") == "tap":
+            act["_tp"] = now + 1.0          # click trên ảnh: khung đang hiện chính là màn hình TRƯỚC lúc bấm
+        acts.append(act)
+        self._rec_add(acts)
+
+    def _on_mode_change(self):
+        hints = {
+            "tap": "Mode TAP: click trên ảnh để thêm TAP.",
+            "swipe": "Mode SWIPE: nhấn giữ chuột và kéo trên ảnh để tạo vuốt.",
+            "long": "Mode NHẤN GIỮ: click trên ảnh để thêm nhấn giữ (thời gian ở phần Tùy chọn).",
+            "pixel": "Mode MÀU: click 1 điểm để tạo PIXEL_IF theo màu tại đó.",
+        }
+        self.info_label.config(text=hints.get(self.mode.get(), ""))
+
+    def _log(self, msg):
+        sink = getattr(self._tls, "sink", None)     # đang chạy thử nhiều máy: ghi vào cửa sổ kết quả
+        if sink:
+            sink(msg)
+            return
+        print(msg)
+        self.after(0, lambda m=msg: self.info_label.config(text=m))
+
+    @staticmethod
+    def _int(var, default):
+        try:
+            return int(float(var.get()))
+        except Exception:
+            return default
+
+    # ------------------------------------------------------------------
+    # Device
+    # ------------------------------------------------------------------
+    def cancel_mode(self):
+        if self.temp_line:
+            self.canvas.delete(self.temp_line)
+            self.temp_line = None
+        self.swipe_start = None
+        if self.crop_rect:
+            self.canvas.delete(self.crop_rect)
+            self.crop_rect = None
+        self.crop_start = None
+        self.mode.set("tap")
+        self.info_label.config(text="Đã hủy. Mode: TAP — click trên ảnh để lấy tọa độ.")
+
+    def restart_adb(self):
+        """KHÔNG kill-server: server 5037 dùng chung cho cả 3 tool, tắt nó = mọi máy mất ADB + mất Mạng USB.
+        Chỉ nối lại các máy offline / unauthorized rồi quét lại."""
+        self.info_label.config(text="Đang nối lại máy offline...")
+        self.update()
+        exe = get_adb_exe()
+        run_cmd([exe, "reconnect", "offline"], timeout=10)
+        time.sleep(2)
+        self.refresh_devices()
+
+    def refresh_devices(self):
+        self.info_label.config(text="Đang quét thiết bị...")
+        self.update()
+        self._devs = list_devices()
+        self._relabel_devices()
+        exe = get_adb_exe()
+        if self._devs:
+            if not self.serial or self.serial not in self._devs:
+                self.device_combo.current(0)
+                self.on_device_select()
+            self.info_label.config(text=f"Tìm thấy {len(self._devs)} máy. ADB: {exe}")
+        else:
+            self.device_var.set("")
+            self.serial = None
+            self.info_label.config(text=f"Không thấy máy (tự quét lại mỗi 3 giây). ADB: {exe}"
+                                        + (f"\n⚠ {ADB_WARN}" if ADB_WARN else ""))
+        if DN and self._devs:
+            devs = list(self._devs)
+
+            def work():
+                if DN.prefetch_ids(devs):
+                    self.after(0, self._relabel_devices)
+            threading.Thread(target=work, daemon=True).start()
+        if DN and not getattr(self, "_names_watching", False):
+            self._names_watching = True
+            DN.watch_tk(self, self._relabel_devices)
+
+    def _rescan_bg(self):
+        """Chưa có máy → quét lại ngầm (không đứng giao diện); thấy máy thì tự chọn và chụp."""
+        self._rescanning = True
+        self._last_rescan = time.time()
+
+        def work():
+            devs = list_devices()
+
+            def done():
+                self._rescanning = False
+                if devs and not self.serial:
+                    self.refresh_devices()
+            self.after(0, done)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _relabel_devices(self):
+        """Cập nhật tên hiển thị (khi tool khác đổi tên), giữ nguyên máy đang chọn."""
+        labels = []
+        self._serial_map = {}
+        devs = list(getattr(self, "_devs", []))
+        nums = device_numbers(devs)                     # số #n giống View Phone / toolclick
+        devs.sort(key=lambda d: nums.get(d, 10 ** 6))
+        self._devs = devs
+        for s in devs:
+            nick = get_nickname(s)
+            label = f"#{nums.get(s, '?')} " + (f"{nick} ({s})" if nick else s)
+            labels.append(label)
+            self._serial_map[label] = s
+        self.device_combo["values"] = labels
+        if self.serial:
+            keep = next((l for l, s in self._serial_map.items() if s == self.serial), None)
+            if keep and keep != self.device_var.get():
+                self.device_var.set(keep)
+
+    def on_device_select(self, event=None):
+        old = self.serial
+        if SCRCPY_OK and old and not (self._compare is not None and _alive(self._compare) and self._compare.serial == old):
+            try:
+                _SL.close(old)                               # máy cũ: đóng kênh hình cho đỡ tốn CPU
+            except Exception:
+                pass
+        label = self.device_var.get() or ""
+        self.serial = self._serial_map.get(label, label) or None
+        if not self.serial:
+            return
+        nick = get_nickname(self.serial)
+        show = f"{nick} | {self.serial}" if nick else self.serial
+        self.info_label.config(text=f"Device: {show} | Đang chụp màn hình...")
+        serial = self.serial
+
+        def work():
+            size = get_screen_size(serial)
+            if size and serial == self.serial and self.original_img is None:
+                self.screen_w, self.screen_h = size
+        threading.Thread(target=work, daemon=True).start()
+        self.after(200, self.capture_screen)
+
+    def rename_device(self):
+        if not self.serial:
+            messagebox.showwarning("Chưa chọn", "Hãy chọn thiết bị trước.")
+            return
+        current = get_nickname(self.serial)
+        name = simpledialog.askstring("Đặt tên máy", f"Tên cho {self.serial}:", initialvalue=current)
+        if name is None:
+            return
+        if DN and name.strip():
+            dup = DN.find_duplicate(name, self.serial)
+            if dup and not messagebox.askyesno("Trùng tên", f"Tên «{name.strip()}» đang dùng cho máy {dup}.\n"
+                                                             "Vẫn đặt trùng?"):
+                return
+        set_nickname(self.serial, name)
+        self._relabel_devices()
+        if DN:
+            self.info_label.config(text=f"Đã đặt tên «{name.strip() or '(xóa tên)'}» — View Phone và toolclick "
+                                        "tự cập nhật sau ~2 giây.")
+        else:
+            messagebox.showinfo("Đã lưu", "Thiếu file device_names.py nên tên chỉ lưu trong adb_gui_config.json.")
+
+    # ------------------------------------------------------------------
+    # Chụp & hiển thị màn hình
+    # ------------------------------------------------------------------
+    def capture_screen(self, silent=False):
+        if not self.serial:
+            if not silent:
+                messagebox.showwarning("Chưa chọn device", "Hãy chọn thiết bị trước.")
+            return
+        if self._capturing:
+            return
+        self._capturing = True
+        serial = self.serial
+        if not silent:
+            self.info_label.config(text="Đang chụp màn hình...")
+
+        def work():
+            t0 = time.time()
+            img = grab_scrcpy(serial)
+            self._cap_src = "scrcpy" if img is not None else "adb"
+            if img is None:
+                img = grab_screen(serial, fast=True)
+            self._cap_cost = time.time() - t0
+            if img is not None and self._recording:
+                self._frames.append((t0, serial, img))
+            self.after(0, lambda: self._on_captured(img, silent, serial))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_captured(self, img, silent, serial=None):
+        self._capturing = False
+        if serial is not None and serial != self.serial:
+            return  # đã đổi sang máy khác trong lúc chụp
+        if img is None:
+            if not silent:
+                messagebox.showerror("Lỗi", "Không chụp được màn hình. Kiểm tra kết nối ADB.")
+                self.info_label.config(text="Chụp màn hình thất bại.")
+            return
+        if self.swipe_start or self.crop_start:
+            return  # đang kéo chuột thì không thay ảnh
+        if silent and same_image(self.original_img, img):
+            return  # màn hình không đổi → giữ nguyên (không nháy, giữ khung template đang thử)
+        self.original_img = img
+        self.screen_w, self.screen_h = img.size
+        self._display_image()
+        if not silent:
+            self.info_label.config(text=f"Đã chụp: {self.screen_w}x{self.screen_h} | Mode: {self.mode.get().upper()}")
+
+    def _schedule_redisplay(self):
+        if self._redisplay_job:
+            self.after_cancel(self._redisplay_job)
+        self._redisplay_job = self.after(120, self._display_image)
+
+    def _display_image(self):
+        self._redisplay_job = None
+        if self.original_img is None:
+            return
+        cw = self.canvas.winfo_width()
+        ch = self.canvas.winfo_height()
+        if cw < 50 or ch < 50:
+            self.after(100, self._display_image)
+            return
+        iw, ih = self.original_img.size
+        scale = min(cw / iw, ch / ih, 1.0)
+        self.scale = scale
+        nw, nh = max(1, int(iw * scale)), max(1, int(ih * scale))
+        self.offset_x = (cw - nw) // 2
+        self.offset_y = (ch - nh) // 2
+        live = getattr(self, "_cap_src", "") == "scrcpy" and self.auto_var.get()
+        resized = self.original_img.resize((nw, nh), Image.BILINEAR if live else RS_LANCZOS)
+        self.photo = ImageTk.PhotoImage(resized)
+        self.canvas.delete("all")
+        self.canvas.create_image(self.offset_x, self.offset_y, anchor="nw", image=self.photo, tags="screen")
+        self.temp_line = None
+        self.crop_rect = None
+        self._redraw_markers()
+
+    def _canvas_to_device(self, cx, cy):
+        dx = int((cx - self.offset_x) / self.scale)
+        dy = int((cy - self.offset_y) / self.scale)
+        dx = max(0, min(self.screen_w - 1, dx))
+        dy = max(0, min(self.screen_h - 1, dy))
+        return dx, dy
+
+    def _device_to_canvas(self, x, y):
+        return self.offset_x + x * self.scale, self.offset_y + y * self.scale
+
+    def _redraw_markers(self):
+        c = self.canvas
+        c.delete("marker")
+        if self.original_img is None or not self.show_markers_var.get():
+            return
+        cur = (self.screen_w, self.screen_h)
+
+        def P(a, x, y):
+            x, y = scale_xy(a.get("res"), cur, x, y)
+            return self._device_to_canvas(x, y)
+
+        self._draw_markers(c, P)
+
+    def _marker_indices(self, sel):
+        """Các bước được vẽ, theo ô 'Hiện điểm đã ghi'."""
+        n = len(self.actions)
+        mode = self.marker_mode_var.get() if getattr(self, "marker_mode_var", None) else MARKER_MODES[0]
+        if mode == MARKER_MODES[1]:          # chỉ bước đang chọn
+            return sorted(i for i in sel if 0 <= i < n)
+        if mode == MARKER_MODES[2]:          # 3 bước mới ghi (+ bước đang chọn)
+            return sorted(set(range(max(0, n - 3), n)) | {i for i in sel if 0 <= i < n})
+        return list(range(n))
+
+    def _draw_markers(self, c, P):
+        """Vẽ các điểm TAP / SWIPE / NHẤN GIỮ lên canvas c. P(action, x, y) → toạ độ trên canvas."""
+        sel = set(self._sel_actions())
+
+        for i in self._marker_indices(sel):
+            a = self.actions[i]
+            t = a.get("type")
+            hi = i in sel
+            col = "red" if hi else "#ffa500"
+            r = 7 if hi else 4
+            w = 2 if hi else 1
+            if t in ("tap", "long_press", "pixel_if"):
+                cx, cy = P(a, a.get("x", 0), a.get("y", 0))
+                if t == "pixel_if":
+                    c.create_rectangle(cx - r, cy - r, cx + r, cy + r, outline="red" if hi else "magenta",
+                                       width=w, tags="marker")
+                elif t == "long_press":
+                    c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=col, width=w + 1, dash=(2, 2), tags="marker")
+                else:
+                    c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=col, width=w, tags="marker")
+                label = f"#{i + 1}" + (f" ({a.get('x')},{a.get('y')})" if hi else "")
+                c.create_text(cx + r + 3, cy - r - 2, text=label, anchor="w", tags="marker",
+                              fill="yellow" if hi else "#ddd",
+                              font=("Segoe UI", 9, "bold") if hi else ("Segoe UI", 8))
+            elif t == "swipe":
+                x1, y1 = P(a, a["x1"], a["y1"])
+                x2, y2 = P(a, a["x2"], a["y2"])
+                c.create_line(x1, y1, x2, y2, fill="red" if hi else "lime", width=3 if hi else 2,
+                              arrow="last", tags="marker")
+                c.create_text(x1 + 6, y1 - 8, text=f"#{i + 1}", fill="#ddd", anchor="w",
+                              font=("Segoe UI", 8), tags="marker")
+            elif t == "tap_random":
+                for p in a.get("points", []):
+                    cx, cy = P(a, p[0], p[1])
+                    c.create_oval(cx - 3, cy - 3, cx + 3, cy + 3, outline=col, width=w, tags="marker")
+            elif t in AT_TYPES:
+                # Ô vuông nét đứt = vùng chấp nhận ảnh (bán kính), chấm tròn = điểm chạm
+                cx, cy = P(a, a.get("x", 0), a.get("y", 0))
+                ex, _ = P(a, a.get("x", 0) + float(a.get("radius", 60)), a.get("y", 0))
+                rr = max(4, abs(ex - cx))
+                c.create_rectangle(cx - rr, cy - rr, cx + rr, cy + rr, outline="red" if hi else "#00c8ff",
+                                   width=w, dash=(3, 2), tags="marker")
+                c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=col, width=w, tags="marker")
+                label = f"#{i + 1} 🖼" + (f" ({a.get('x')},{a.get('y')})" if hi else "")
+                c.create_text(cx + rr + 3, cy - rr - 2, text=label, anchor="w", tags="marker",
+                              fill="yellow" if hi else "#9fe8ff",
+                              font=("Segoe UI", 9, "bold") if hi else ("Segoe UI", 8))
+
+    # ------------------------------------------------------------------
+    # Rê chuột: tọa độ, %, màu, kính lúp
+    # ------------------------------------------------------------------
+    def on_canvas_motion(self, event):
+        if self.original_img is None:
+            return
+        now = time.time()
+        if now - self._last_hover < 0.03:
+            return
+        self._last_hover = now
+        ix = (event.x - self.offset_x) / self.scale
+        iy = (event.y - self.offset_y) / self.scale
+        if not (0 <= ix < self.screen_w and 0 <= iy < self.screen_h):
+            self.hover_var.set("(ngoài ảnh)")
+            return
+        x, y = int(ix), int(iy)
+        r, g, b = self.original_img.getpixel((x, y))[:3]
+        hexc = f"{r:02X}{g:02X}{b:02X}"
+        self.hover_var.set(f"X:{x:>5}  Y:{y:>5}   ({x * 100 / self.screen_w:5.1f}%, {y * 100 / self.screen_h:5.1f}%)"
+                           f"   RGB({r},{g},{b})  #{hexc}")
+        self.swatch.config(bg="#" + hexc)
+        self._update_magnifier(x, y)
+
+    def _update_magnifier(self, x, y, R=10, Z=6):
+        region = self.original_img.crop((x - R, y - R, x + R + 1, y + R + 1))
+        region = region.resize(((2 * R + 1) * Z, (2 * R + 1) * Z), RS_NEAREST)
+        self._mag_photo = ImageTk.PhotoImage(region)
+        m = self.mag_canvas
+        m.delete("all")
+        m.create_image(0, 0, anchor="nw", image=self._mag_photo)
+        c = R * Z
+        m.create_line(c + Z / 2, 0, c + Z / 2, c, fill="red", dash=(2, 2))
+        m.create_line(c + Z / 2, c + Z, c + Z / 2, (2 * R + 1) * Z, fill="red", dash=(2, 2))
+        m.create_line(0, c + Z / 2, c, c + Z / 2, fill="red", dash=(2, 2))
+        m.create_line(c + Z, c + Z / 2, (2 * R + 1) * Z, c + Z / 2, fill="red", dash=(2, 2))
+        m.create_rectangle(c, c, c + Z, c + Z, outline="red")
+
+    # ------------------------------------------------------------------
+    # Đồng hồ
+    # ------------------------------------------------------------------
+    def _timer_tick(self):
+        if not self._timer_running:
+            return
+        elapsed = self._timer_elapsed + (time.time() - self._timer_start_ts)
+        self.timer_var.set(f"{int(elapsed // 60):02d}:{elapsed % 60:04.1f}")
+        self.after(100, self._timer_tick)
+
+    def _timer_start(self):
+        if not self._timer_running:
+            self._timer_start_ts = time.time()
+            self._timer_running = True
+            self._timer_tick()
+
+    def _timer_stop(self):
+        if self._timer_running:
+            self._timer_elapsed += time.time() - self._timer_start_ts
+            self._timer_running = False
+
+    def _timer_reset(self):
+        self._timer_running = False
+        self._timer_elapsed = 0.0
+        self.timer_var.set("00:00.0")
+
+    # ------------------------------------------------------------------
+    # Tự làm mới màn hình
+    # ------------------------------------------------------------------
+    def _toggle_auto(self):
+        if self._auto_job:
+            self.after_cancel(self._auto_job)
+            self._auto_job = None
+        if self.auto_var.get():
+            if not self.serial:
+                self.info_label.config(text="Chọn máy trước khi bật tự làm mới.")
+            self._auto_tick()
+
+    def _auto_tick(self):
+        self._auto_job = None
+        if not self.auto_var.get():
+            return
+        busy = self.swipe_start or self.crop_start or self.state() == "iconic"   # đang kéo / thu nhỏ cửa sổ
+        if self.serial and not self._capturing and not busy:
+            self.capture_screen(silent=True)
+        elif not self.serial and not getattr(self, "_rescanning", False) \
+                and time.time() - getattr(self, "_last_rescan", 0) > 3:
+            self._rescan_bg()
+        try:
+            iv = max(0.3, float(self.auto_iv_var.get()))
+        except Exception:
+            iv = 0.7
+        if getattr(self, "_cap_src", "") == "scrcpy":
+            iv = 0.12                                         # kênh scrcpy: lấy khung mới gần như tức thì
+        else:
+            iv = max(iv, getattr(self, "_cap_cost", 0) * 1.2)   # máy chụp chậm → giãn nhịp, không dồn lệnh adb
+        self._auto_job = self.after(int(iv * 1000), self._auto_tick)
+
+    # ------------------------------------------------------------------
+    # Click / kéo trên ảnh
+    # ------------------------------------------------------------------
+    def on_canvas_click(self, event):
+        if self.original_img is None:
+            return
+        dx, dy = self._canvas_to_device(event.x, event.y)
+        mode = self.mode.get()
+        ctl = self.control_var.get()
+        if mode == "tap" and ctl:
+            self._device_input("tap", dx, dy)
+            self._control_record({"type": "tap", "x": dx, "y": dy, "note": "rec"})
+            self.info_label.config(text=f"Bấm ({dx},{dy}) trên máy" + (" — đã ghi" if self._recording else ""))
+        elif mode == "long" and ctl:
+            ms = self._int(self.long_ms_var, 800)
+            self._device_input("swipe", dx, dy, dx, dy, ms)
+            self._control_record({"type": "long_press", "x": dx, "y": dy, "ms": ms})
+        elif mode == "tap":
+            self._add_action({"type": "tap", "x": dx, "y": dy, "note": ""})
+            self.info_label.config(text=f"Đã thêm TAP ({dx},{dy})")
+        elif mode == "long":
+            ms = self._int(self.long_ms_var, 800)
+            self._add_action({"type": "long_press", "x": dx, "y": dy, "ms": ms})
+            self.info_label.config(text=f"Đã thêm NHẤN GIỮ ({dx},{dy}) {ms}ms")
+        elif mode == "pixel":
+            self._add_pixel_if(dx, dy)
+        elif mode == "swipe":
+            self.swipe_start = (event.x, event.y, dx, dy)
+            self.temp_line = self.canvas.create_line(event.x, event.y, event.x, event.y,
+                                                     fill="cyan", width=3, dash=(4, 2))
+        elif mode == "crop":
+            self.crop_start = (event.x, event.y)
+            if self.crop_rect:
+                self.canvas.delete(self.crop_rect)
+            self.crop_rect = self.canvas.create_rectangle(event.x, event.y, event.x, event.y,
+                                                          outline="orange", width=2, dash=(4, 2))
+
+    def on_canvas_drag(self, event):
+        self.on_canvas_motion(event)
+        if self.mode.get() == "swipe" and self.swipe_start and self.temp_line:
+            sx, sy, _, _ = self.swipe_start
+            self.canvas.coords(self.temp_line, sx, sy, event.x, event.y)
+        elif self.mode.get() == "crop" and self.crop_start and self.crop_rect:
+            sx, sy = self.crop_start
+            self.canvas.coords(self.crop_rect, sx, sy, event.x, event.y)
+
+    def on_canvas_release(self, event):
+        if self.mode.get() == "swipe" and self.swipe_start:
+            sx, sy, dx1, dy1 = self.swipe_start
+            dx2, dy2 = self._canvas_to_device(event.x, event.y)
+            dur = self._int(self.swipe_dur_var, 400)
+            if self.temp_line:
+                self.canvas.delete(self.temp_line)
+            self.swipe_start = None
+            self.temp_line = None
+            if abs(dx1 - dx2) + abs(dy1 - dy2) > 30:
+                act = {"type": "swipe", "x1": dx1, "y1": dy1, "x2": dx2, "y2": dy2,
+                       "dur": dur, "curve": self.use_curve_var.get()}
+                if self.control_var.get():
+                    self._device_input("swipe", dx1, dy1, dx2, dy2, dur)
+                    self._control_record(act)
+                else:
+                    self._add_action(act)
+        elif self.mode.get() == "crop" and self.crop_start:
+            sx, sy = self.crop_start
+            ex, ey = event.x, event.y
+            x1, y1 = self._canvas_to_device(min(sx, ex), min(sy, ey))
+            x2, y2 = self._canvas_to_device(max(sx, ex), max(sy, ey))
+            if self.crop_rect:
+                self.canvas.delete(self.crop_rect)
+            self.crop_start = None
+            self.crop_rect = None
+            self.mode.set("tap")
+            if abs(x2 - x1) > 15 and abs(y2 - y1) > 15 and self.original_img is not None:
+                crop = self.original_img.crop((x1, y1, x2, y2))
+                self._preview_and_save_template(crop, x1, y1, x2, y2)
+
+    def _add_pixel_if(self, x, y):
+        r, g, b = self.original_img.getpixel((x, y))[:3]
+        color = f"{r:02X}{g:02X}{b:02X}"
+        tol = simpledialog.askinteger("PIXEL_IF", f"Màu tại ({x},{y}) = #{color}\n\n"
+                                      "Độ lệch màu cho phép mỗi kênh R/G/B (0–255):",
+                                      initialvalue=20, minvalue=0, maxvalue=255)
+        if tol is None:
+            return
+        then_s = filedialog.askopenfilename(title=f"Nếu ĐÚNG màu #{color} → chạy script nào?",
+                                            filetypes=[("Text", "*.txt"), ("All", "*.*")])
+        if not then_s:
+            return
+        else_s = filedialog.askopenfilename(title="Nếu KHÔNG đúng màu → chạy script nào? (Cancel = bỏ qua)",
+                                            filetypes=[("Text", "*.txt"), ("All", "*.*")])
+        self._add_action({"type": "pixel_if", "x": x, "y": y, "color": color, "tol": tol,
+                          "then": os.path.abspath(then_s),
+                          "else": os.path.abspath(else_s) if else_s else ""})
+        self.info_label.config(text=f"Đã thêm PIXEL_IF ({x},{y}) #{color} — cần toolclick hỗ trợ lệnh này")
+
+    # ------------------------------------------------------------------
+    # Danh sách lệnh
+    # ------------------------------------------------------------------
+    def _add_action(self, act, refresh=True):
+        if act.get("type") in COORD_TYPES and "res" not in act:
+            act["res"] = [self.screen_w, self.screen_h]
+        self.actions.append(act)
+        if refresh:
+            self._refresh_list()
+            self.actions_list.see("end")
+
+    def _sel_actions(self):
+        return [self._view_map[i] for i in self.actions_list.curselection() if i < len(self._view_map)]
+
+    def _select_actions(self, indices):
+        lb = self.actions_list
+        lb.selection_clear(0, "end")
+        last = None
+        for idx in indices:
+            if idx in self._view_map:
+                pos = self._view_map.index(idx)
+                lb.selection_set(pos)
+                last = pos
+        if last is not None:
+            lb.see(last)
+        self._redraw_markers()
+
+    def _filtering(self):
+        return bool(self.search_var.get().strip())
+
+    def _action_text(self, i, a, depth=0):
+        custom = (a.get("name") or "").strip()
+        note = (a.get("note") or "").strip()
+        note_str = f"  // {note}" if note else ""
+        head = f"{i + 1:02d}. {'   ' * depth}"
+        if custom:
+            return f"{head}[{custom}]{note_str}"
+        res_str = ""
+        res = a.get("res")
+        if res and a.get("type") in COORD_TYPES and (res[0], res[1]) != (self.screen_w, self.screen_h):
+            res_str = f"  @{res[0]}x{res[1]}"
+        return head + describe_action(a) + res_str + note_str
+
+    def _refresh_list(self, select=None):
+        lb = self.actions_list
+        kw = self.search_var.get().strip().lower()
+        top = lb.yview()[0]
+        lb.delete(0, "end")
+        self._view_map = []
+        depth = 0
+        colors = {"note": "#888888", "loop": "#1f6feb", "end_loop": "#1f6feb",
+                  "label": "#8e44ad", "goto": "#8e44ad", "raw": "#c0392b"}
+        for i, a in enumerate(self.actions):
+            t = a.get("type")
+            if t == "end_loop":
+                depth = max(0, depth - 1)
+            text = self._action_text(i, a, depth)
+            if t == "loop":
+                depth += 1
+            if kw and kw not in text.lower():
+                continue
+            lb.insert("end", text)
+            if t in colors:
+                lb.itemconfig("end", fg=colors[t])
+            self._view_map.append(i)
+        lb.yview_moveto(top)
+        if select is not None:
+            self._select_actions(select)
+        self.count_var.set(f"{len(self.actions)} lệnh" + (f" (hiện {len(self._view_map)})" if kw else ""))
+        self._record_history()
+        self._redraw_markers()
+        if self._compare is not None and self._compare.winfo_exists():
+            self._compare.redraw()
+
+    # ------------------------------------------------------------------
+    # Undo / Redo
+    # ------------------------------------------------------------------
+    def _record_history(self):
+        if self._suppress_hist:
+            return
+        s = json.dumps(self.actions, ensure_ascii=False)
+        if s == self._history[self._hist_pos]:
+            return
+        del self._history[self._hist_pos + 1:]
+        self._history.append(s)
+        if len(self._history) > 200:
+            self._history.pop(0)
+        self._hist_pos = len(self._history) - 1
+
+    def undo(self):
+        if self._hist_pos <= 0:
+            self.info_label.config(text="Không còn gì để hoàn tác.")
+            return
+        self._hist_pos -= 1
+        self.actions = json.loads(self._history[self._hist_pos])
+        self._refresh_list()
+        self.info_label.config(text=f"Đã hoàn tác ({len(self.actions)} lệnh).")
+
+    def redo(self):
+        if self._hist_pos >= len(self._history) - 1:
+            self.info_label.config(text="Không còn gì để làm lại.")
+            return
+        self._hist_pos += 1
+        self.actions = json.loads(self._history[self._hist_pos])
+        self._refresh_list()
+        self.info_label.config(text=f"Đã làm lại ({len(self.actions)} lệnh).")
+
+    # ------------------------------------------------------------------
+    # Kéo-thả sắp xếp
+    # ------------------------------------------------------------------
+    def _drag_press(self, event):
+        self._drag_from = None
+        self._drag_moved = False
+        if self._filtering() or (event.state & 0x0005):  # đang lọc, hoặc giữ Shift/Ctrl để chọn nhiều
+            return
+        idx = self.actions_list.nearest(event.y)
+        if 0 <= idx < len(self._view_map):
+            self._drag_from = idx
+
+    def _drag_motion(self, event):
+        if self._drag_from is None:
+            return
+        to = self.actions_list.nearest(event.y)
+        if to < 0 or to >= len(self._view_map) or to == self._drag_from:
+            return "break" if self._drag_moved else None
+        a = self.actions.pop(self._drag_from)
+        self.actions.insert(to, a)
+        self._drag_from = to
+        self._drag_moved = True
+        self._suppress_hist = True
+        self._refresh_list(select=[to])
+        self._suppress_hist = False
+        return "break"
+
+    def _drag_release(self, event):
+        if self._drag_moved:
+            self._record_history()
+            self.info_label.config(text="Đã di chuyển lệnh.")
+        self._drag_from = None
+        self._drag_moved = False
+
+    # ------------------------------------------------------------------
+    # Thêm lệnh
+    # ------------------------------------------------------------------
+    def add_tap_manual(self):
+        x = simpledialog.askinteger("TAP thủ công", "Nhập X:", minvalue=0, maxvalue=9999)
+        if x is None:
+            return
+        y = simpledialog.askinteger("TAP thủ công", "Nhập Y:", minvalue=0, maxvalue=9999)
+        if y is None:
+            return
+        self._add_action({"type": "tap", "x": x, "y": y, "note": "manual"})
+        self.info_label.config(text=f"Đã thêm TAP thủ công ({x},{y})")
+
+    def add_sleep(self):
+        ms = simpledialog.askinteger("SLEEP", "Nhập thời gian chờ (ms):", initialvalue=1000, minvalue=1)
+        if ms:
+            self._add_action({"type": "sleep", "ms": ms})
+
+    def add_wait_r(self):
+        mn = simpledialog.askfloat("WAIT random", "Min giây:", initialvalue=0.5, minvalue=0.1)
+        if mn is None:
+            return
+        mx = simpledialog.askfloat("WAIT random", "Max giây:", initialvalue=max(1.5, mn), minvalue=mn)
+        if mx:
+            self._add_action({"type": "wait_r", "min": mn, "max": mx})
+
+    def add_note(self):
+        note = simpledialog.askstring("Ghi chú", "Nhập ghi chú:")
+        if note:
+            self._add_action({"type": "note", "text": note})
+
+    def add_sample_text(self):
+        text = simpledialog.askstring("Thêm TEXT", "Nhập nội dung text muốn gõ:", initialvalue="chung ta cung nhau")
+        if not text:
+            return
+        self._add_action({"type": "text", "text": text})
+        self.info_label.config(text=f"Đã thêm TEXT: {text[:40]}")
+
+    def add_key_esc(self):
+        self._add_action({"type": "key", "key": "ESC"})
+        self.info_label.config(text="Đã thêm KEY ESC.")
+
+    def add_key(self):
+        key = simpledialog.askstring("KEY", "Nhập key (ENTER / BACK / HOME / DEL / TAB / RECENT / số keycode...):",
+                                     initialvalue="BACK")
+        if key:
+            self._add_action({"type": "key", "key": key.strip().upper()})
+
+    def add_notify_after(self):
+        time_str = simpledialog.askstring("Hẹn giờ", "Sau bao lâu?\nVí dụ: 30:20 (30 phút 20 giây) hoặc 1820 (giây)",
+                                          initialvalue="30:20")
+        if not time_str:
+            return
+        msg = simpledialog.askstring("Nội dung", "Nội dung thông báo:", initialvalue="Máy chủ cần thao tác tiếp theo")
+        self._add_action({"type": "notify_after", "time": time_str.strip(),
+                          "msg": (msg or "Cần thao tác tiếp theo").strip()})
+
+    def add_include(self):
+        path = filedialog.askopenfilename(title="Chọn file script .txt sẽ được gọi thêm",
+                                          filetypes=[("Text", "*.txt"), ("All", "*.*")])
+        if not path:
+            return
+        self._add_action({"type": "include", "path": os.path.abspath(path)})
+        self.info_label.config(text=f"Đã thêm INCLUDE {os.path.basename(path)}")
+
+    def wrap_loop(self):
+        idx = self._sel_actions()
+        n = simpledialog.askinteger("LOOP", "Lặp bao nhiêu lần?", initialvalue=3, minvalue=1, maxvalue=100000)
+        if not n:
+            return
+        if idx:
+            a, b = min(idx), max(idx)
+            self.actions.insert(b + 1, {"type": "end_loop"})
+            self.actions.insert(a, {"type": "loop", "count": n})
+            self._refresh_list(select=list(range(a, b + 3)))
+            self.info_label.config(text=f"Đã bọc dòng {a + 1}–{b + 1} trong LOOP ×{n}")
+        else:
+            self._add_action({"type": "loop", "count": n}, refresh=False)
+            self._add_action({"type": "end_loop"})
+            self.info_label.config(text="Đã thêm LOOP/END_LOOP ở cuối — kéo các lệnh vào giữa.")
+
+    def _labels(self):
+        return [a.get("label") for a in self.actions if a.get("type") == "label"]
+
+    def add_label(self):
+        name = simpledialog.askstring("LABEL", "Tên nhãn (không dấu cách):", initialvalue=f"L{len(self._labels()) + 1}")
+        if not name:
+            return
+        self._add_action({"type": "label", "label": safe_name(name)})
+
+    def add_goto(self):
+        labels = self._labels()
+        hint = ("Nhãn có sẵn: " + ", ".join(labels)) if labels else "Chưa có LABEL nào — hãy thêm LABEL trước."
+        name = simpledialog.askstring("GOTO", f"Nhảy tới nhãn nào?\n{hint}", initialvalue=labels[0] if labels else "")
+        if not name:
+            return
+        cnt = simpledialog.askinteger("GOTO", "Nhảy tối đa bao nhiêu lần?\n(0 = vô hạn, cẩn thận lặp mãi)",
+                                      initialvalue=1, minvalue=0)
+        if cnt is None:
+            return
+        self._add_action({"type": "goto", "label": safe_name(name), "count": cnt})
+
+    def repeat_selected(self):
+        idx = self._sel_actions()
+        if not idx:
+            messagebox.showinfo("Chọn lệnh", "Hãy chọn một hoặc nhiều dòng lệnh muốn nhân bản.\n"
+                                             "Mẹo: dùng «Bọc LOOP» nếu muốn lặp mà không làm dài script.")
+            return
+        times = simpledialog.askinteger("Nhân bản thao tác",
+                                        f"Lặp lại {len(idx)} lệnh đã chọn bao nhiêu lần?\n(2 = chạy 2 lần, ...)",
+                                        initialvalue=2, minvalue=1, maxvalue=50)
+        if not times or times <= 1:
+            return
+        selected = [self.actions[i] for i in idx]
+        insert_at = max(idx) + 1
+        for _ in range(times - 1):
+            for act in selected:
+                self.actions.insert(insert_at, copy.deepcopy(act))
+                insert_at += 1
+        self._refresh_list()
+        self.info_label.config(text=f"Đã nhân bản {len(idx)} lệnh × {times} lần.")
+
+    def create_random_tap_group(self):
+        idx = self._sel_actions()
+        taps = [i for i in idx if self.actions[i].get("type") == "tap"]
+        if len(taps) < 2:
+            messagebox.showinfo("Chọn điểm", "Hãy chọn (highlight) ít nhất 2 dòng TAP để gom thành 1 TAP random.\n"
+                                             "Giữ Ctrl để chọn nhiều dòng.")
+            return
+        first = self.actions[taps[0]]
+        res = first.get("res")
+        points = [list(scale_xy(self.actions[i].get("res"), res, self.actions[i]["x"], self.actions[i]["y"]))
+                  for i in taps]
+        for i in sorted(taps, reverse=True):
+            del self.actions[i]
+        new = {"type": "tap_random", "points": points}
+        if res:
+            new["res"] = list(res)
+        self.actions.insert(taps[0], new)
+        self._refresh_list(select=[taps[0]])
+        self.info_label.config(text=f"Đã tạo TAP_RANDOM từ {len(points)} điểm.")
+
+    # ------------------------------------------------------------------
+    # Nhận diện ảnh
+    # ------------------------------------------------------------------
+    def _import_template(self, path):
+        """Copy ảnh vào thư mục templates (tên không dấu cách)."""
+        dest = os.path.join(self.templates_dir, safe_name(os.path.basename(path)))
+        if os.path.abspath(path) != os.path.abspath(dest):
+            try:
+                shutil.copy2(path, dest)
+                return os.path.abspath(dest)
+            except Exception:
+                pass
+        return os.path.abspath(path)
+
+    def _ask_image(self, title):
+        return filedialog.askopenfilename(title=title, initialdir=self.templates_dir,
+                                          filetypes=[("Ảnh", "*.png *.jpg *.jpeg *.bmp"), ("All", "*.*")])
+
+    def start_crop_template(self):
+        if self.original_img is None:
+            messagebox.showwarning("Chưa có ảnh", "Hãy chụp màn hình trước.")
+            return
+        self.mode.set("crop")
+        self.info_label.config(text="Kéo chọn vùng hình ảnh cần nhận dạng → thả chuột để xem trước và lưu template")
+
+    def _preview_and_save_template(self, crop_img, x1, y1, x2, y2):
+        win = tk.Toplevel(self)
+        win.title("Xem trước template")
+        win.geometry("480x660")
+        win.transient(self)
+        win.grab_set()
+        win.resizable(False, False)
+
+        w, h = crop_img.size
+        ttk.Label(win, text=f"Kích thước: {w}x{h} px  |  Vùng: ({x1},{y1}) → ({x2},{y2})").pack(pady=4)
+        scale = min(240 / w, 240 / h, 2.0)
+        preview = crop_img.resize((max(1, int(w * scale)), max(1, int(h * scale))), RS_NEAREST)
+        photo = ImageTk.PhotoImage(preview)
+        lbl = ttk.Label(win, image=photo)
+        lbl.image = photo
+        lbl.pack(pady=4)
+        ttk.Label(win, text="Mẹo: cắt sát đối tượng, tránh quá nhiều nền trống.", foreground="gray").pack(pady=2)
+
+        cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
+        kind_var = tk.StringVar(value="wait_tap_if")
+        kf = ttk.LabelFrame(win, text=f"Dùng ảnh này để (toạ độ tâm: {cx},{cy})")
+        kf.pack(fill="x", padx=10, pady=4)
+        for text, val in (("WAIT_TAP_IF — chờ ảnh hiện ĐÚNG chỗ rồi chạm (khuyên dùng)", "wait_tap_if"),
+                          ("TAP_IF — có ảnh ở đúng chỗ thì chạm, không có thì bỏ qua", "tap_if"),
+                          ("IF_IMG_AT — có/không có ảnh ở đúng chỗ → chạy script", "if_img_at"),
+                          ("FIND_TAP — tìm khắp màn hình (kiểu cũ)", "find_tap")):
+            ttk.Radiobutton(kf, text=text, variable=kind_var, value=val).pack(anchor="w")
+
+        name_var = tk.StringVar(value=f"tpl_{int(time.time())}")
+        fr = ttk.Frame(win)
+        fr.pack(pady=4)
+        ttk.Label(fr, text="Tên file:").pack(side="left")
+        ttk.Entry(fr, textvariable=name_var, width=24).pack(side="left", padx=4)
+
+        def do_save():
+            name = safe_name(name_var.get())
+            if not name:
+                messagebox.showwarning("Thiếu tên", "Nhập tên file.", parent=win)
+                return
+            path = os.path.join(self.templates_dir, name if name.lower().endswith(".png") else name + ".png")
+            kind = kind_var.get()
+            then_s = else_s = ""
+            if kind == "if_img_at":
+                then_s = filedialog.askopenfilename(parent=win, title="CÓ ảnh ở đúng chỗ → chạy script nào?",
+                                                    filetypes=[("Text", "*.txt"), ("All", "*.*")])
+                if not then_s:
+                    return
+                else_s = filedialog.askopenfilename(parent=win, title="KHÔNG có → chạy script nào? (Cancel = bỏ qua)",
+                                                    filetypes=[("Text", "*.txt"), ("All", "*.*")])
+            try:
+                crop_img.save(path, "PNG")
+            except Exception as e:
+                messagebox.showerror("Lỗi", str(e), parent=win)
+                return
+            p = os.path.abspath(path)
+            if kind == "find_tap":
+                self._add_action({"type": "find_tap", "path": p, "min_score": 0.65})
+            else:
+                act = {"type": kind, "path": p, "x": cx, "y": cy, "radius": 60, "min_score": 0.75, "exact": False}
+                if kind == "wait_tap_if":
+                    act.update(timeout=10, fail="")
+                if kind == "if_img_at":
+                    act.update(then=os.path.abspath(then_s), **{"else": os.path.abspath(else_s) if else_s else ""})
+                self._add_action(act)
+            win.destroy()
+            self.info_label.config(text=f"Đã lưu template {os.path.basename(path)} và thêm {kind.upper()}"
+                                        + ("" if kind == "find_tap" else f" tại ({cx},{cy})."))
+
+        bf = ttk.Frame(win)
+        bf.pack(pady=10)
+        ttk.Button(bf, text="Lưu template", command=do_save, width=16).pack(side="left", padx=8)
+        ttk.Button(bf, text="Hủy", command=win.destroy, width=10).pack(side="left", padx=8)
+
+    def add_find_tap_from_file(self):
+        path = self._ask_image("Chọn ảnh template")
+        if not path:
+            return
+        path = self._import_template(path)
+        self._add_action({"type": "find_tap", "path": path, "min_score": 0.65})
+        self.info_label.config(text=f"Đã thêm FIND_TAP: {os.path.basename(path)}")
+
+    def add_wait_tap(self):
+        path = self._ask_image("Chọn ảnh sẽ đợi xuất hiện")
+        if not path:
+            return
+        timeout = simpledialog.askinteger("Thời gian đợi", "Đợi tối đa bao nhiêu giây?\n(0 = đợi vô hạn cho đến khi thấy)",
+                                          initialvalue=0, minvalue=0)
+        path = self._import_template(path)
+        self._add_action({"type": "wait_tap", "path": path, "min_score": 0.65, "timeout": timeout or 0})
+        self.info_label.config(text=f"Đã thêm WAIT_TAP: {os.path.basename(path)}")
+
+    def add_watch_tap(self):
+        path = self._ask_image("Chọn ảnh sẽ được theo dõi (nếu xuất hiện thì click)")
+        if not path:
+            return
+        path = self._import_template(path)
+        self._add_action({"type": "watch_tap", "path": path, "min_score": 0.65})
+        self.info_label.config(text=f"Đã thêm WATCH_TAP: {os.path.basename(path)}")
+
+    def add_image_trigger(self):
+        """Thấy ảnh → chạy 1 script .txt (không thấy → script khác, tùy chọn)."""
+        img_path = self._ask_image("Chọn ảnh cần nhận diện")
+        if not img_path:
+            return
+        ok_s = filedialog.askopenfilename(title="Thấy ảnh → chạy script (.txt) nào?",
+                                          filetypes=[("Text", "*.txt"), ("All", "*.*")])
+        if not ok_s:
+            return
+        fail_s = filedialog.askopenfilename(title="KHÔNG thấy → chạy script nào? (Cancel = bỏ qua)",
+                                            filetypes=[("Text", "*.txt"), ("All", "*.*")])
+        img_path = self._import_template(img_path)
+        self._add_action({"type": "find_include", "path": img_path, "min_score": 0.65,
+                          "success": os.path.abspath(ok_s), "fail": os.path.abspath(fail_s) if fail_s else ""})
+        self.info_label.config(text=f"Đã thêm: thấy {os.path.basename(img_path)} → chạy {os.path.basename(ok_s)}")
+
+    def add_if(self):
+        img = self._ask_image("IF: chọn ảnh cần kiểm tra")
+        if not img:
+            return
+        then_s = filedialog.askopenfilename(title="Nếu THẤY ảnh → chạy script nào?",
+                                            filetypes=[("Text", "*.txt"), ("All", "*.*")])
+        if not then_s:
+            return
+        else_s = filedialog.askopenfilename(title="Nếu KHÔNG thấy → chạy script nào? (Cancel = bỏ qua)",
+                                            filetypes=[("Text", "*.txt"), ("All", "*.*")])
+        img = self._import_template(img)
+        self._add_action({"type": "if_img", "path": img, "then": os.path.abspath(then_s),
+                          "else": os.path.abspath(else_s) if else_s else "", "min_score": 0.65})
+        self.info_label.config(text=f"Đã thêm IF {os.path.basename(img)}")
+
+    def test_template(self):
+        """Thử khớp template trên ảnh đang chụp, khoanh vị trí + điểm số."""
+        if not CV2_AVAILABLE:
+            messagebox.showwarning("Thiếu OpenCV", "Chức năng này cần:\n\npip install opencv-python numpy")
+            return
+        if self.original_img is None:
+            messagebox.showwarning("Chưa có ảnh", "Hãy chụp màn hình trước.")
+            return
+        path, min_score = None, 0.65
+        idx = self._sel_actions()
+        if idx:
+            a = self.actions[idx[0]]
+            if a.get("type") in IMAGE_TYPES and a.get("path"):
+                path, min_score = a["path"], float(a.get("min_score", 0.65))
+        if not path or not os.path.isfile(path):
+            path = self._ask_image("Chọn ảnh template để thử")
+            if not path:
+                return
+        r = match_template(self.original_img, path)
+        if r is None:
+            messagebox.showerror("Lỗi", "Không đọc được template, hoặc template lớn hơn ảnh màn hình.")
+            return
+        score, (x, y, w, h) = r
+        self._display_image()
+        ok = score >= min_score
+        col = "#00ff66" if ok else "red"
+        cx1, cy1 = self._device_to_canvas(x, y)
+        cx2, cy2 = self._device_to_canvas(x + w, y + h)
+        self.canvas.create_rectangle(cx1, cy1, cx2, cy2, outline=col, width=3, tags="tplmatch")
+        self.canvas.create_text(cx1, cy1 - 4, text=f"{score:.3f}", fill=col, anchor="sw",
+                                font=("Segoe UI", 11, "bold"), tags="tplmatch")
+        verdict = "TÌM THẤY" if ok else "KHÔNG đạt ngưỡng"
+        self.info_label.config(text=f"Template {os.path.basename(path)}: score {score:.3f} (ngưỡng {min_score}) → "
+                                    f"{verdict}, tâm tại ({x + w // 2},{y + h // 2})")
+
+    # ------------------------------------------------------------------
+    # Ghi chạm thật trên máy
+    # ------------------------------------------------------------------
+    def start_touch_record(self):
+        if not self.serial:
+            messagebox.showwarning("Chưa chọn máy", "Chọn thiết bị trước.")
+            return
+        if self._recording:
+            self.info_label.config(text="Đang ghi rồi. Bấm ■ để dừng.")
+            return
+        self._recording = True
+        self._rec_paused = False
+        self._ctl_last = None
+        self._frames.clear()
+        if self.rec_img_var.get() and not self.auto_var.get():
+            self.auto_var.set(True)              # ghi kèm ảnh cần màn hình cập nhật liên tục
+            self._toggle_auto()
+        self._rec_last_up = None                 # khoảng chờ dùng chung cho mọi nguồn chạm
+        args = (self.serial, (self.screen_w, self.screen_h), self.use_curve_var.get())
+        threading.Thread(target=self._record_touch_loop, args=args, daemon=True).start()
+        threading.Thread(target=self._record_pw_loop, args=args, daemon=True).start()
+
+    def pause_touch_record(self):
+        if not self._recording:
+            self.info_label.config(text="Chưa bật ghi chạm.")
+            return
+        self._rec_paused = not self._rec_paused
+        self.info_label.config(text="Đã tạm dừng ghi. Chụp ảnh, thêm lệnh, rồi bấm ❚❚ để ghi tiếp."
+                               if self._rec_paused else "Tiếp tục ghi...")
+
+    def stop_touch_record(self):
+        if not self._recording:
+            return
+        self._recording = False
+        proc = self._rec_proc
+        if proc:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+        self.info_label.config(text=f"Đã dừng ghi. Có {len(self.actions)} lệnh.")
+
+    def _rec_add(self, acts):
+        acts = self._attach_images(acts)
+        for a in acts:
+            self._add_action(a, refresh=False)
+        self._refresh_list()
+        self.actions_list.see("end")
+        self.info_label.config(text=f"Ghi: {describe_action(acts[-1])}")
+
+    def _record_pw_loop(self, serial, screen, curve):
+        """Ghi cú bấm làm trên View Phone (PhoneWall ghi ra toolclick_shared/touch_log.jsonl)."""
+        sw, sh = screen
+        path = os.path.join(_shared_dir(), "touch_log.jsonl")
+        try:
+            pos = os.path.getsize(path)
+        except OSError:
+            pos = 0
+        down = None
+        while self._recording:
+            time.sleep(0.1)
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                continue
+            if size < pos:
+                pos = 0                                    # file bị làm mới
+            if size == pos:
+                continue
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    f.seek(pos)
+                    chunk = f.read()
+                    pos = f.tell()
+            except Exception:
+                continue
+            for line in chunk.splitlines():
+                try:
+                    e = json.loads(line)
+                except Exception:
+                    continue
+                if serial not in (e.get("serial"), e.get("usb")):
+                    continue
+                x = max(0, min(sw - 1, int(float(e.get("x", 0)) * sw)))
+                y = max(0, min(sh - 1, int(float(e.get("y", 0)) * sh)))
+                t = float(e.get("t", time.time()))
+                if e.get("a") == "down":
+                    down = (x, y, t)
+                    continue
+                if e.get("a") != "up" or down is None or self._rec_paused:
+                    down = None
+                    continue
+                (x1, y1, t1), down = down, None
+                dur = int((t - t1) * 1000)
+                if abs(x - x1) + abs(y - y1) > 30:
+                    act = {"type": "swipe", "x1": x1, "y1": y1, "x2": x, "y2": y,
+                           "dur": max(80, min(5000, dur)), "curve": curve}
+                elif dur >= 500:
+                    act = {"type": "long_press", "x": x1, "y": y1, "ms": min(10000, dur)}
+                else:
+                    act = {"type": "tap", "x": x1, "y": y1, "note": "rec", "_tp": min(t1, time.time())}
+                self.after(0, self._control_record, act)
+
+    def _record_touch_loop(self, serial, screen, curve):
+        """Ghi chạm TAY trên màn hình điện thoại: đọc THẲNG file cảm ứng /dev/input/eventX (dạng nhị phân).
+        Không dùng "getevent" vì qua adb, điện thoại gom chữ lại rồi mới gửi → bấm xong không thấy gì."""
+        import struct
+        sw, sh = screen
+        self._log("Đang tìm màn cảm ứng của máy...")
+        info = adb(serial, "shell", "getevent", "-lp", timeout=15).stdout or ""
+        dbg = os.path.join(DATA_DIR, "ghi_cham_log.txt")       # để gửi khi lỗi
+
+        def note(msg):
+            try:
+                with open(dbg, "a", encoding="utf-8") as f:
+                    f.write(time.strftime("%H:%M:%S ") + msg + "\n")
+            except Exception:
+                pass
+        note(f"--- bắt đầu ghi {serial} {screen} ---\n{info[-1500:]}")
+        # Nhiều "thiết bị" có toạ độ cảm ứng (chuột ảo, bút, touchpad...) → chấm điểm, lấy MÀN CẢM ỨNG THẬT:
+        # có INPUT_PROP_DIRECT (chạm thẳng lên màn) và tên có "touchscreen"; loại INPUT_PROP_POINTER (con trỏ ảo)
+        dev, max_x, max_y, best = None, None, None, -99
+        for block in re.split(r"(?m)^add device \d+:\s*", info)[1:]:
+            mx = re.search(r"ABS_MT_POSITION_X\s*:.*?max\s+(\d+)", block)
+            my = re.search(r"ABS_MT_POSITION_Y\s*:.*?max\s+(\d+)", block)
+            if not (mx and my):
+                continue
+            nm = re.search(r'name:\s*"([^"]*)"', block)
+            name = (nm.group(1) if nm else "").lower()
+            score = 0
+            score += 5 if "INPUT_PROP_DIRECT" in block else 0
+            score -= 5 if "INPUT_PROP_POINTER" in block else 0
+            score += 3 if "touchscreen" in name or name.endswith("_ts") or "tsp" in name else 0
+            score += 1 if "touch" in name else 0
+            score -= 3 if any(k in name for k in ("pen", "mouse", "virtual", "pad", "uinput")) else 0
+            if score > best:
+                best = score
+                dev = block.split()[0].strip()
+                max_x, max_y = int(mx.group(1)), int(my.group(1))
+        note(f"màn cảm ứng: {dev} max {max_x}x{max_y}")
+        if not dev:
+            self._log("Không tìm thấy màn cảm ứng → chỉ ghi được cú bấm từ View Phone / click ảnh (🖱).")
+            return
+        abi = (adb(serial, "shell", "getprop", "ro.product.cpu.abi", timeout=8).stdout or "").strip()
+        fmt = "<qqHHi" if "64" in abi else "<iiHHi"            # struct input_event: 24 byte (64-bit) / 16 byte
+        size = struct.calcsize(fmt)
+
+        def sx(v):
+            return max(0, min(sw - 1, int(v * sw / (max_x + 1))))
+
+        def sy(v):
+            return max(0, min(sh - 1, int(v * sh / (max_y + 1))))
+
+        try:
+            proc = subprocess.Popen(adb_base(serial) + ["exec-out", "cat", dev], stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+                                    creationflags=NO_WINDOW)
+        except Exception as e:
+            self._log(f"Lỗi ghi chạm tay: {e}")
+            return
+        self._rec_proc = proc
+        self._log(f"Đang ghi... chạm tay trên máy ({dev}), bấm trên View Phone, hoặc bật 🖱 rồi click ảnh. Bấm ■ để dừng.")
+
+        EV_SYN, EV_KEY, EV_ABS = 0, 1, 3
+        BTN_TOUCH, MT_X, MT_Y, MT_ID = 0x14A, 0x35, 0x36, 0x39
+        st = {"down": False, "t_down": 0.0, "start": None, "x": None, "y": None, "last_up": None}
+
+        def press(ts):
+            if not st["down"]:
+                st.update(down=True, t_down=ts, start=None, pc_down=time.time())
+
+        def release(ts):
+            if not st["down"]:
+                return
+            st["down"] = False
+            if st["x"] is None or st["y"] is None:
+                return
+            if self._rec_paused:
+                st["last_up"] = None
+                return
+            end = (st["x"], st["y"])
+            start = st["start"] or end
+            acts = []
+            if st["last_up"] is not None:
+                gap = int((st["t_down"] - st["last_up"]) * 1000)
+                if 50 < gap < 120000:
+                    acts.append({"type": "sleep", "ms": round(gap / 10) * 10})
+            self._ctl_last = time.time()
+            dur = int((ts - st["t_down"]) * 1000)
+            dist = abs(end[0] - start[0]) + abs(end[1] - start[1])
+            if dist > 30:
+                acts.append({"type": "swipe", "x1": start[0], "y1": start[1], "x2": end[0], "y2": end[1],
+                             "dur": max(80, min(5000, dur)), "curve": curve})
+            elif dur >= 500:
+                acts.append({"type": "long_press", "x": start[0], "y": start[1], "ms": min(10000, dur)})
+            else:
+                acts.append({"type": "tap", "x": start[0], "y": start[1], "note": "rec", "_tp": st.get("pc_down")})
+            st["last_up"] = ts
+            self.after(0, self._rec_add, acts)
+
+        buf = b""
+        nbytes = 0
+        try:
+            while self._recording:
+                chunk = proc.stdout.read(size * 16)
+                if not chunk:
+                    note(f"luồng cảm ứng đóng sau {nbytes} byte (exit={proc.poll()})")
+                    break
+                if not nbytes:
+                    note(f"nhận dữ liệu cảm ứng đầu tiên ({len(chunk)} byte, {fmt})")
+                nbytes += len(chunk)
+                buf += chunk
+                while len(buf) >= size:
+                    sec, usec, etype, code, value = struct.unpack(fmt, buf[:size])
+                    buf = buf[size:]
+                    ts = sec + usec / 1e6
+                    if etype == EV_ABS:
+                        if code == MT_X:
+                            st["x"] = sx(value)
+                        elif code == MT_Y:
+                            st["y"] = sy(value)
+                        elif code == MT_ID:
+                            if value == -1:
+                                release(ts)
+                            else:
+                                press(ts)
+                    elif etype == EV_KEY and code == BTN_TOUCH:
+                        if value == 1:
+                            press(ts)
+                        elif value == 0:
+                            release(ts)
+                    elif etype == EV_SYN and code == 0:
+                        if st["down"] and st["start"] is None and st["x"] is not None and st["y"] is not None:
+                            st["start"] = (st["x"], st["y"])
+        except Exception as e:
+            note(f"lỗi: {e}")
+            self._log(f"Lỗi ghi chạm tay: {str(e)[:60]}")
+        finally:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            self._rec_proc = None
+            if self._recording:                     # luồng đọc cảm ứng chết nhưng vẫn đang ghi (View Phone / 🖱 vẫn chạy)
+                self._log("⚠ Mất luồng đọc cảm ứng tay (rút cáp?). Cú bấm từ View Phone / 🖱 vẫn được ghi.")
+            else:
+                self.after(0, lambda: self.info_label.config(text=f"Đã dừng ghi. {len(self.actions)} lệnh"))
+
+    # ------------------------------------------------------------------
+    # Chạy thử trên máy
+    # ------------------------------------------------------------------
+    def test_selected(self):
+        idx = self._sel_actions()
+        if not idx:
+            messagebox.showinfo("Chạy thử", "Hãy chọn dòng lệnh muốn chạy thử.")
+            return
+        self._start_test([self.actions[i] for i in idx])
+
+    def test_from_selected(self):
+        idx = self._sel_actions()
+        start = min(idx) if idx else 0
+        self._start_test(self.actions[start:])
+
+    def test_all(self):
+        self._start_test(self.actions)
+
+    def stop_test(self):
+        self._test_stop.set()
+        self.info_label.config(text="Đang dừng chạy thử...")
+
+    def _start_test(self, acts):
+        if not self.serial:
+            messagebox.showwarning("Chưa chọn máy", "Chọn thiết bị trước.")
+            return
+        if not acts:
+            self.info_label.config(text="Không có lệnh để chạy.")
+            return
+        if self._test_thread and self._test_thread.is_alive():
+            self.info_label.config(text="Đang chạy thử rồi. Bấm ■ Dừng để dừng.")
+            return
+        self._test_stop.clear()
+        args = (copy.deepcopy(acts), self.serial, (self.screen_w, self.screen_h))
+        self._test_thread = threading.Thread(target=self._test_main, args=args, daemon=True)
+        self._test_thread.start()
+
+    def _test_main(self, acts, serial, screen):
+        self._log("▶ Bắt đầu chạy thử...")
+        try:
+            self._run_actions(acts, serial, screen, 0)
+        except Exception as e:
+            self._log(f"Lỗi khi chạy thử: {e}")
+            return
+        self._log("■ Đã dừng chạy thử." if self._test_stop.is_set() else "✔ Chạy thử xong.")
+        if self.auto_var.get() is False and serial == self.serial:
+            self.after(300, lambda: self.capture_screen(silent=True))
+
+    def _sleep(self, sec):
+        end = time.time() + max(0.0, sec)
+        while not self._test_stop.is_set():
+            left = end - time.time()
+            if left <= 0:
+                break
+            time.sleep(min(0.1, left))
+
+    def _run_actions(self, acts, serial, screen, depth):
+        flat = expand_loops(acts)
+        labels = {a.get("label"): k for k, a in enumerate(flat) if a.get("type") == "label"}
+        goto_used = {}
+        pc = 0
+        steps = 0
+        while pc < len(flat) and not self._test_stop.is_set():
+            a = flat[pc]
+            steps += 1
+            if steps > 20000:
+                self._log("Dừng: quá 20000 bước (có thể GOTO lặp vô hạn).")
+                return
+            if a.get("type") == "goto":
+                lbl = a.get("label")
+                lim = int(a.get("count", 1) or 0)
+                used = goto_used.get(pc, 0)
+                if lbl in labels and (lim <= 0 or used < lim):
+                    goto_used[pc] = used + 1
+                    self._log(f"[Thử] GOTO {lbl} (lần {used + 1})")
+                    pc = labels[lbl]
+                    continue
+                pc += 1
+                continue
+            self._log(f"[Thử {pc + 1}/{len(flat)}] {describe_action(a)}")
+            self._exec_one(a, serial, screen, depth)
+            pc += 1
+
+    def _find_on_screen(self, serial, path, min_score, timeout):
+        if not CV2_AVAILABLE:
+            self._log("Bỏ qua: chạy thử nhận diện ảnh cần pip install opencv-python numpy")
+            return None
+        t0 = time.time()
+        while not self._test_stop.is_set():
+            img = grab_screen(serial)
+            r = match_template(img, path)
+            if r and r[0] >= min_score:
+                _, (x, y, w, h) = r
+                return x + w // 2, y + h // 2, r[0]
+            if timeout <= 0 or time.time() - t0 > timeout:
+                if r:
+                    self._log(f"Không thấy {os.path.basename(path)} (score cao nhất {r[0]:.3f} < {min_score})")
+                return None
+            self._sleep(0.5)
+        return None
+
+    def _find_near(self, a, serial, screen, timeout):
+        """Tìm ảnh CHỈ quanh toạ độ của lệnh (giống TAP_IF của toolclick). Trả về (x, y, score) theo toạ độ máy."""
+        path = a.get("path", "")
+        if not CV2_AVAILABLE:
+            self._log("Bỏ qua: chạy thử nhận diện ảnh cần pip install opencv-python numpy")
+            return None
+        if not os.path.isfile(path):
+            self._log(f"Không thấy ảnh mẫu: {path}")
+            return None
+        try:
+            tw0, th0 = Image.open(path).size
+        except Exception:
+            return None
+        x, y = to_device(a, a["x"], a["y"], screen, serial, self._calib_on)
+        act_res = a.get("res") or screen
+        tpl_res = a.get("tpl_res") or act_res
+        t0 = time.time()
+        best = 0.0
+        while not self._test_stop.is_set():
+            img = grab_screen(serial, fast=True, live=True)
+            if img is not None and screen and screen[0]:
+                k = img.size[0] / float(screen[0])                 # ảnh chụp có thể nhỏ hơn màn thật (scrcpy)
+                ratio = img.size[0] / float(tpl_res[0])            # thu/phóng ảnh mẫu theo máy
+                rr = float(a.get("radius", 60)) * img.size[0] / float(act_res[0])
+                tw, th = tw0 * ratio, th0 * ratio
+                cx, cy = x * k, y * k
+                bx1, by1 = max(0, int(cx - tw / 2 - rr)), max(0, int(cy - th / 2 - rr))
+                bx2, by2 = min(img.size[0], int(cx + tw / 2 + rr) + 1), min(img.size[1], int(cy + th / 2 + rr) + 1)
+                r = match_template(img.crop((bx1, by1, bx2, by2)), path, ratio)
+                if r:
+                    sc, (mx, my, mw, mh) = r
+                    best = max(best, sc)
+                    fx, fy = bx1 + mx + mw / 2.0, by1 + my + mh / 2.0
+                    if sc >= float(a.get("min_score", 0.75)) and abs(fx - cx) <= rr + 2 and abs(fy - cy) <= rr + 2:
+                        return int(fx / k), int(fy / k), sc
+            if timeout <= 0 or time.time() - t0 > timeout:
+                self._log(f"Không thấy {os.path.basename(path)} quanh ({x},{y}) — điểm cao nhất {best:.3f}")
+                return None
+            self._sleep(0.4)
+        return None
+
+    def _run_script(self, path, serial, screen, depth):
+        if not path:
+            return
+        if depth >= 4:
+            self._log("Bỏ qua: gọi script lồng nhau quá sâu.")
+            return
+        if not os.path.isfile(path):
+            self._log(f"Không thấy script: {path}")
+            return
+        self._log(f"→ Chạy script {os.path.basename(path)}")
+        self._run_actions(parse_script_file(path), serial, screen, depth + 1)
+
+    def _exec_one(self, a, serial, screen, depth):
+        t = a.get("type")
+
+        def sh(*args):
+            return adb(serial, "shell", *[str(v) for v in args], timeout=20)
+
+        def XY(x, y):
+            return to_device(a, x, y, screen, serial, self._calib_on)
+
+        if t == "tap":
+            sh("input", "tap", *XY(a["x"], a["y"]))
+        elif t == "tap_random":
+            pts = a.get("points") or []
+            if pts:
+                p = random.choice(pts)
+                sh("input", "tap", *XY(p[0], p[1]))
+        elif t == "swipe":
+            x1, y1 = XY(a["x1"], a["y1"])
+            x2, y2 = XY(a["x2"], a["y2"])
+            sh("input", "swipe", x1, y1, x2, y2, a.get("dur", 400))
+        elif t == "long_press":
+            x, y = XY(a["x"], a["y"])
+            sh("input", "swipe", x, y, x, y, a.get("ms", 800))
+        elif t == "sleep":
+            self._sleep(a.get("ms", 1000) / 1000.0)
+        elif t == "wait_r":
+            self._sleep(random.uniform(float(a.get("min", 0.5)), float(a.get("max", 1.5))))
+        elif t == "key":
+            sh("input", "keyevent", keycode_of(a.get("key", "BACK")))
+        elif t == "text":
+            txt = a.get("text", "")
+            if any(ord(ch) > 127 for ch in txt):
+                self._log("Lưu ý: 'adb input text' không gõ được tiếng Việt có dấu / emoji.")
+            sh("input", "text", adb_text_escape(txt))
+        elif t in AT_TYPES:
+            found = self._find_near(a, serial, screen, float(a.get("timeout", 10)) if t == "wait_tap_if" else 0)
+            name = os.path.basename(a.get("path", ""))
+            if t == "if_img_at":
+                self._log(f"{'CÓ' if found else 'KHÔNG có'} {name} quanh ({a['x']},{a['y']})")
+                self._run_script(a.get("then") if found else a.get("else"), serial, screen, depth)
+            elif found:
+                tx, ty = XY(a["x"], a["y"]) if a.get("exact") else (found[0], found[1])
+                self._log(f"Thấy {name} ({found[2]:.3f}) → tap ({tx},{ty})")
+                sh("input", "tap", tx, ty)
+            else:
+                self._log(f"Không thấy {name} quanh ({a['x']},{a['y']}) → không chạm")
+                if t == "wait_tap_if" and a.get("fail"):
+                    self._run_script(a["fail"], serial, screen, depth)
+        elif t in ("find_tap", "wait_tap"):
+            timeout = 0 if t == "find_tap" else (a.get("timeout") or 60)
+            found = self._find_on_screen(serial, a.get("path", ""), float(a.get("min_score", 0.65)), timeout)
+            if found:
+                self._log(f"Thấy {os.path.basename(a.get('path', ''))} ({found[2]:.3f}) → tap ({found[0]},{found[1]})")
+                sh("input", "tap", found[0], found[1])
+        elif t in ("find_include", "if_img"):
+            found = self._find_on_screen(serial, a.get("path", ""), float(a.get("min_score", 0.65)), 0)
+            if t == "find_include":
+                script = a.get("success") if found else a.get("fail")
+            else:
+                script = a.get("then") if found else a.get("else")
+            self._log(f"{'THẤY' if found else 'KHÔNG thấy'} {os.path.basename(a.get('path', ''))}")
+            self._run_script(script, serial, screen, depth)
+        elif t == "pixel_if":
+            img = grab_screen(serial)
+            if img is None:
+                self._log("Không chụp được màn hình để kiểm tra màu.")
+                return
+            x, y = XY(a["x"], a["y"])
+            x, y = min(x, img.size[0] - 1), min(y, img.size[1] - 1)
+            rgb = img.getpixel((x, y))
+            ok = color_match(rgb, a.get("color", "000000"), int(a.get("tol", 20)))
+            self._log(f"Màu tại ({x},{y}) = #{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X} → {'ĐÚNG' if ok else 'KHÔNG đúng'}")
+            self._run_script(a.get("then") if ok else a.get("else"), serial, screen, depth)
+        elif t == "include":
+            self._run_script(a.get("path"), serial, screen, depth)
+        elif t in ("notify_after", "watch_tap"):
+            self._log(f"Bỏ qua {t.upper()} khi chạy thử (chỉ có tác dụng trong toolclick).")
+        elif t == "raw":
+            self._log(f"Bỏ qua dòng không nhận dạng: {a.get('line', '')}")
+
+    # ------------------------------------------------------------------
+    # Nhiều máy: chọn máy / thử template trên tất cả / chạy thử nhiều máy / so máy khác
+    # ------------------------------------------------------------------
+    def _all_devices(self):
+        devs = list(getattr(self, "_devs", []) or [])
+        nums = device_numbers(devs)
+        return sorted(devs, key=lambda d: nums.get(d, 10 ** 6)), nums
+
+    def _dev_label(self, serial, nums=None):
+        nums = nums or device_numbers(getattr(self, "_devs", []) or [serial])
+        nick = get_nickname(serial)
+        model = _MODEL.get(serial, "")
+        return (f"#{nums.get(serial, '?')} {nick or serial[:12]}" + (f" · {model}" if model else "")
+                + f"  ({serial})")
+
+    def _prefetch_models(self, devs, done=None):
+        def work():
+            for s in devs:
+                device_model(s)
+            if done:
+                self.after(0, done)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _pick_devices(self, title, hint, preselect=None, multi=True):
+        """Hộp chọn máy (Ctrl/Shift chọn nhiều). Trả về list serial (rỗng = huỷ)."""
+        devs, nums = self._all_devices()
+        if not devs:
+            messagebox.showwarning("Chưa có máy", "Bấm Refresh để quét máy trước.")
+            return []
+        win = tk.Toplevel(self)
+        win.title(title)
+        win.geometry("640x520")
+        win.transient(self)
+        win.grab_set()
+        ttk.Label(win, text=hint, wraplength=610, justify="left").pack(anchor="w", padx=10, pady=6)
+        lb = tk.Listbox(win, selectmode="extended" if multi else "browse", font=("Consolas", 10),
+                        exportselection=False)
+        lb.pack(fill="both", expand=True, padx=10)
+
+        def fill():
+            sel = set(lb.curselection())
+            lb.delete(0, "end")
+            for i, s in enumerate(devs):
+                lb.insert("end", self._dev_label(s, nums))
+                if i in sel:
+                    lb.selection_set(i)
+        fill()
+        for i, s in enumerate(devs):
+            if preselect and s in preselect:
+                lb.selection_set(i)
+        self._prefetch_models(devs, lambda: _alive(win) and fill())
+
+        bar = ttk.Frame(win)
+        bar.pack(fill="x", padx=10, pady=4)
+        if multi:
+            ttk.Button(bar, text="Chọn hết", command=lambda: lb.selection_set(0, "end")).pack(side="left", padx=2)
+            ttk.Button(bar, text="Bỏ chọn", command=lambda: lb.selection_clear(0, "end")).pack(side="left", padx=2)
+
+            def one_per_model():
+                lb.selection_clear(0, "end")
+                seen = set()
+                for i, s in enumerate(devs):
+                    m = _MODEL.get(s) or s
+                    if m not in seen:
+                        seen.add(m)
+                        lb.selection_set(i)
+            ttk.Button(bar, text="Mỗi dòng máy 1 máy", command=one_per_model).pack(side="left", padx=2)
+        out = []
+
+        def ok():
+            out.extend(devs[i] for i in lb.curselection())
+            win.destroy()
+        ttk.Button(bar, text="OK", command=ok).pack(side="right", padx=2)
+        ttk.Button(bar, text="Huỷ", command=win.destroy).pack(side="right", padx=2)
+        lb.bind("<Double-Button-1>", lambda e: ok())
+        self.wait_window(win)
+        return out
+
+    # ---------- 1. Thử template trên tất cả máy
+    def test_template_all(self):
+        if not CV2_AVAILABLE:
+            messagebox.showwarning("Thiếu OpenCV", "Chức năng này cần:\n\npip install opencv-python numpy")
+            return
+        path, min_score = None, 0.65
+        idx = self._sel_actions()
+        if idx:
+            a = self.actions[idx[0]]
+            if a.get("type") in IMAGE_TYPES and a.get("path"):
+                path, min_score = a["path"], float(a.get("min_score", 0.65))
+        if not path or not os.path.isfile(path):
+            path = self._ask_image("Chọn ảnh template để thử trên tất cả máy")
+            if not path:
+                return
+        devs, nums = self._all_devices()
+        if not devs:
+            messagebox.showwarning("Chưa có máy", "Bấm Refresh để quét máy trước.")
+            return
+        src_w = self.screen_w or 0                     # độ rộng màn hình lúc cắt mẫu (máy đang chọn)
+
+        win = tk.Toplevel(self)
+        win.title(f"🔍 {os.path.basename(path)} trên {len(devs)} máy (ngưỡng {min_score})")
+        win.geometry("760x560")
+        cols = ("may", "diem", "kq", "vitri")
+        tv = ttk.Treeview(win, columns=cols, show="headings", height=18)
+        for c, t, w in (("may", "Máy", 330), ("diem", "Điểm", 70), ("kq", "Kết quả", 150), ("vitri", "Tâm (x,y)", 120)):
+            tv.heading(c, text=t)
+            tv.column(c, width=w, anchor="w" if c == "may" else "center")
+        tv.tag_configure("bad", background="#ffd6d6")
+        tv.tag_configure("ok", background="#d9f7d9")
+        tv.tag_configure("err", background="#eeeeee")
+        tv.pack(fill="both", expand=True, padx=8, pady=6)
+        status = tk.StringVar(value=f"Đang chụp {len(devs)} máy...")
+        ttk.Label(win, textvariable=status).pack(anchor="w", padx=8)
+        ttk.Label(win, text="Double-click 1 dòng → mở 👁 So máy khác cho máy đó", foreground="gray").pack(anchor="w", padx=8)
+        rows = {}
+        for s in devs:
+            rows[s] = tv.insert("", "end", values=(self._dev_label(s, nums), "…", "đang chụp", ""))
+        results = {}
+        sem = threading.Semaphore(6)                   # chụp tối đa 6 máy một lúc cho USB đỡ nghẽn
+
+        def show(serial, score, verdict, pos, tag):
+            if not _alive(win):
+                return
+            tv.item(rows[serial], values=(self._dev_label(serial, nums), score, verdict, pos), tags=(tag,))
+            results[serial] = (score, tag)
+            if len(results) == len(devs):
+                bad = [s for s, (_, t) in results.items() if t != "ok"]
+                status.set(f"Xong: {len(devs) - len(bad)}/{len(devs)} máy tìm thấy"
+                           + (f" — {len(bad)} máy KHÔNG thấy (dòng đỏ/xám)" if bad else " ✔"))
+                ordered = sorted(devs, key=lambda d: (results[d][1] == "ok", str(results[d][0])))
+                for k, d in enumerate(ordered):       # máy hỏng lên đầu
+                    tv.move(rows[d], "", k)
+
+        def work(serial):
+            with sem:
+                img = grab_screen(serial, fast=True)
+            if img is None:
+                self.after(0, show, serial, "-", "không chụp được", "", "err")
+                return
+            ratio = img.size[0] / float(src_w) if src_w else 1.0
+            r = match_template(img, path, ratio)
+            if r is None:
+                self.after(0, show, serial, "-", "lỗi ảnh mẫu", "", "err")
+                return
+            score, (x, y, w, h) = r
+            ok = score >= min_score
+            self.after(0, show, serial, f"{score:.3f}", "✔ thấy" if ok else "✘ KHÔNG thấy",
+                       f"({x + w // 2},{y + h // 2})" if ok else "", "ok" if ok else "bad")
+
+        for s in devs:
+            threading.Thread(target=work, args=(s,), daemon=True).start()
+
+        def on_dbl(e):
+            item = tv.focus()
+            for s, it in rows.items():
+                if it == item:
+                    self.open_compare(s)
+        tv.bind("<Double-Button-1>", on_dbl)
+
+    # ---------- 4. Chạy thử trên nhiều máy
+    def test_multi(self):
+        if not self.actions:
+            self.info_label.config(text="Chưa có lệnh để chạy.")
+            return
+        if any(t.is_alive() for t in self._multi_threads) or (self._test_thread and self._test_thread.is_alive()):
+            self.info_label.config(text="Đang chạy thử rồi. Bấm ■ Dừng để dừng.")
+            return
+        idx = self._sel_actions()
+        part = messagebox.askyesnocancel("Chạy thử nhiều máy",
+                                         "Chạy TẤT CẢ lệnh?\n\nYes = tất cả lệnh\nNo = chỉ các dòng đang chọn"
+                                         if idx else "Chạy tất cả lệnh trên nhiều máy?")
+        if part is None or (not idx and part is False):
+            return
+        acts = copy.deepcopy(self.actions if part else [self.actions[i] for i in idx])
+        devs = self._pick_devices(
+            "▶ Chạy thử trên nhiều máy",
+            "Chọn máy chạy thử (gợi ý: bấm «Mỗi dòng máy 1 máy» để thử 1 S9 + 1 S9+ + 1 Note 8).\n"
+            "Các máy chạy CÙNG LÚC. Bấm ■ Dừng để dừng tất cả.",
+            preselect=[self.serial] if self.serial else None)
+        if not devs:
+            return
+        self._calib_on = bool(self.calib_var.get())
+        self._test_stop.clear()
+        _, nums = self._all_devices()
+
+        win = tk.Toplevel(self)
+        win.title(f"▶ Chạy thử trên {len(devs)} máy")
+        win.geometry("900x560")
+        top = ttk.Frame(win)
+        top.pack(fill="x", padx=8, pady=4)
+        state = {s: tk.StringVar(value="đang chạy...") for s in devs}
+        for k, s in enumerate(devs):
+            ttk.Label(top, text=self._dev_label(s, nums), width=58).grid(row=k, column=0, sticky="w")
+            ttk.Label(top, textvariable=state[s], width=40).grid(row=k, column=1, sticky="w")
+        txt = tk.Text(win, font=("Consolas", 9), wrap="none")
+        txt.pack(fill="both", expand=True, padx=8, pady=4)
+        ttk.Button(win, text="■ Dừng tất cả", command=self.stop_test).pack(pady=4)
+
+        def sink_for(serial):
+            tag = f"#{nums.get(serial, '?')}"
+
+            def sink(msg):
+                line = f"{time.strftime('%H:%M:%S')} [{tag}] {msg}"
+                self.after(0, lambda: _alive(win) and (txt.insert("end", line + "\n"), txt.see("end")))
+                self.after(0, lambda: state[serial].set(msg[:60]))
+            return sink
+
+        def run(serial):
+            self._tls.sink = sink_for(serial)
+            try:
+                screen = get_screen_size(serial) or (self.screen_w, self.screen_h)
+                self._log(f"▶ bắt đầu ({screen[0]}x{screen[1]}, model {device_model(serial) or '?'})")
+                self._run_actions(acts, serial, screen, 0)
+                self._log("■ đã dừng" if self._test_stop.is_set() else "✔ xong")
+            except Exception as e:
+                self._log(f"✘ lỗi: {e}")
+
+        self._multi_threads = [threading.Thread(target=run, args=(s,), daemon=True) for s in devs]
+        for t in self._multi_threads:
+            t.start()
+
+    # ---------- 2. So máy khác: xem điểm đã ghi vẽ lên màn hình máy khác
+    def open_compare(self, serial=None):
+        if self._compare is not None and self._compare.winfo_exists():
+            if serial:
+                self._compare.set_device(serial)
+            self._compare.lift()
+            return
+        if not serial:
+            picked = self._pick_devices("👁 So máy khác", "Chọn 1 máy (thường là khác dòng với máy đang ghi) để xem "
+                                        "các điểm đã ghi rơi vào đâu trên màn hình máy đó.", multi=False)
+            if not picked:
+                return
+            serial = picked[0]
+        self._compare = CompareWindow(self, serial)
+
+    # ------------------------------------------------------------------
+    # Copy / Paste / Sửa / Xóa / Di chuyển
+    # ------------------------------------------------------------------
+    def _show_context_menu(self, event):
+        lb = self.actions_list
+        idx = lb.nearest(event.y)
+        if idx >= 0 and not lb.selection_includes(idx):
+            lb.selection_clear(0, "end")
+            lb.selection_set(idx)
+            lb.activate(idx)
+            self._redraw_markers()
+        try:
+            self.ctx_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.ctx_menu.grab_release()
+
+    def copy_selected(self, silent=False):
+        idx = self._sel_actions()
+        if not idx:
+            if not silent:
+                messagebox.showinfo("Copy", "Hãy chọn một hoặc nhiều dòng để copy.")
+            return
+        self.clipboard = [copy.deepcopy(self.actions[i]) for i in idx]
+        self.info_label.config(text=f"Đã copy {len(self.clipboard)} lệnh.")
+
+    def paste_actions(self, silent=False):
+        if not self.clipboard:
+            if not silent:
+                messagebox.showinfo("Paste", "Chưa có gì trong clipboard.")
+            return
+        idx = self._sel_actions()
+        insert_at = max(idx) + 1 if idx else len(self.actions)
+        for k, act in enumerate(self.clipboard):
+            self.actions.insert(insert_at + k, copy.deepcopy(act))
+        self._refresh_list(select=list(range(insert_at, insert_at + len(self.clipboard))))
+        self.info_label.config(text=f"Đã paste {len(self.clipboard)} lệnh.")
+
+    def insert_script_at(self):
+        path = filedialog.askopenfilename(title="Chọn script .txt để chèn vào",
+                                          filetypes=[("Text", "*.txt"), ("All", "*.*")])
+        if not path:
+            return
+        try:
+            new = parse_script_file(path)
+        except Exception as e:
+            messagebox.showerror("Lỗi", str(e))
+            return
+        if not new:
+            messagebox.showinfo("Trống", "Script không có lệnh.")
+            return
+        idx = self._sel_actions()
+        insert_at = max(idx) + 1 if idx else len(self.actions)
+        for k, act in enumerate(new):
+            self.actions.insert(insert_at + k, act)
+        self._refresh_list(select=list(range(insert_at, insert_at + len(new))))
+        self.info_label.config(text=f"Đã chèn {len(new)} lệnh từ {os.path.basename(path)} vào vị trí #{insert_at + 1}")
+
+    def rename_selected(self):
+        idx = self._sel_actions()
+        if not idx:
+            messagebox.showinfo("Chọn lệnh", "Hãy chọn một dòng để đặt tên.")
+            return
+        a = self.actions[idx[0]]
+        name = simpledialog.askstring("Đặt tên lệnh", "Tên hiển thị (để trống = hiện mặc định):",
+                                      initialvalue=a.get("name", ""))
+        if name is None:
+            return
+        a["name"] = name.strip()
+        self._refresh_list(select=[idx[0]])
+
+    def edit_note(self):
+        idx = self._sel_actions()
+        if not idx:
+            return
+        a = self.actions[idx[0]]
+        if a.get("type") == "note":
+            return self.edit_selected()
+        note = simpledialog.askstring("Ghi chú", "Ghi chú cho lệnh này:", initialvalue=a.get("note", ""))
+        if note is not None:
+            a["note"] = note
+            self._refresh_list(select=[idx[0]])
+
+    def _ask_nums(self, title, prompt, initial, n_min, cast=int):
+        s = simpledialog.askstring(title, prompt, initialvalue=initial)
+        if s is None:
+            return None
+        try:
+            vals = [cast(v) for v in s.replace(",", " ").split()]
+        except ValueError:
+            messagebox.showerror("Sai định dạng", "Hãy nhập số, cách nhau bởi dấu cách.")
+            return None
+        if len(vals) < n_min:
+            messagebox.showerror("Thiếu giá trị", f"Cần ít nhất {n_min} số.")
+            return None
+        return vals
+
+    def edit_selected(self):
+        idx = self._sel_actions()
+        if not idx:
+            messagebox.showinfo("Chọn lệnh", "Hãy chọn một dòng để sửa.")
+            return
+        i = idx[0]
+        a = self.actions[i]
+        t = a.get("type")
+        A = simpledialog
+
+        if t == "tap":
+            v = self._ask_nums("Sửa TAP", "X Y:", f"{a['x']} {a['y']}", 2)
+            if not v:
+                return
+            a["x"], a["y"] = v[0], v[1]
+        elif t == "swipe":
+            v = self._ask_nums("Sửa SWIPE", "x1 y1 x2 y2 thời_gian_ms:",
+                               f"{a['x1']} {a['y1']} {a['x2']} {a['y2']} {a.get('dur', 400)}", 5)
+            if not v:
+                return
+            a.update(x1=v[0], y1=v[1], x2=v[2], y2=v[3], dur=v[4])
+            a["curve"] = messagebox.askyesno("SWIPE", "Dùng SWIPE_CURVE (vuốt cong giống người)?")
+        elif t == "long_press":
+            v = self._ask_nums("Sửa NHẤN GIỮ", "X Y thời_gian_ms:", f"{a['x']} {a['y']} {a.get('ms', 800)}", 3)
+            if not v:
+                return
+            a.update(x=v[0], y=v[1], ms=v[2])
+        elif t == "tap_random":
+            init = " ".join(f"{p[0]} {p[1]}" for p in a.get("points", []))
+            v = self._ask_nums("Sửa TAP_RANDOM", "Các điểm: x1 y1 x2 y2 ...", init, 2)
+            if not v:
+                return
+            a["points"] = [[v[k], v[k + 1]] for k in range(0, len(v) - 1, 2)]
+        elif t == "sleep":
+            ms = A.askinteger("Sửa SLEEP", "ms:", initialvalue=a.get("ms", 1000), minvalue=1)
+            if ms is None:
+                return
+            a["ms"] = ms
+        elif t == "wait_r":
+            v = self._ask_nums("Sửa WAIT", "Min Max (giây):", f"{a.get('min', 1.0)} {a.get('max', 2.0)}", 2, float)
+            if not v:
+                return
+            a["min"], a["max"] = min(v[0], v[1]), max(v[0], v[1])
+        elif t == "key":
+            key = A.askstring("Sửa KEY", "Key:", initialvalue=a.get("key", "BACK"))
+            if not key:
+                return
+            a["key"] = key.strip().upper()
+        elif t == "text":
+            txt = A.askstring("Sửa TEXT", "Nội dung:", initialvalue=a.get("text", ""))
+            if txt is None:
+                return
+            a["text"] = txt
+        elif t == "notify_after":
+            tm = A.askstring("Sửa hẹn giờ", "Sau bao lâu? (30:20 hoặc giây):", initialvalue=a.get("time", ""))
+            if tm is None:
+                return
+            msg = A.askstring("Sửa hẹn giờ", "Nội dung:", initialvalue=a.get("msg", ""))
+            if msg is None:
+                return
+            a["time"], a["msg"] = tm.strip(), msg.strip()
+        elif t in AT_TYPES:
+            extra = " chờ_giây" if t == "wait_tap_if" else ""
+            init = f"{a['x']} {a['y']} {a.get('radius', 60)} {a.get('min_score', 0.75)}"
+            if t == "wait_tap_if":
+                init += f" {float(a.get('timeout', 10)):g}"
+            v = self._ask_nums(f"Sửa {t.upper()}", f"X Y bán_kính(px) độ_giống(0.5–0.95){extra}:", init, 4, float)
+            if not v:
+                return
+            a["x"], a["y"], a["radius"] = int(v[0]), int(v[1]), max(5, int(v[2]))
+            a["min_score"] = round(max(0.3, min(0.99, v[3])), 3)
+            if t == "wait_tap_if" and len(v) >= 5:
+                a["timeout"] = max(0.0, v[4])
+        elif t in IMAGE_TYPES:
+            sc = A.askfloat("Sửa score", "Min score (0.4–0.95):", initialvalue=a.get("min_score", 0.65))
+            if sc is None:
+                return
+            a["min_score"] = round(max(0.3, min(0.99, sc)), 3)
+            if t == "wait_tap":
+                to = A.askinteger("Sửa WAIT_TAP", "Đợi tối đa (giây, 0 = vô hạn):",
+                                  initialvalue=a.get("timeout", 0), minvalue=0)
+                if to is not None:
+                    a["timeout"] = to
+        elif t == "pixel_if":
+            s = A.askstring("Sửa PIXEL_IF", "X Y MÀU(RRGGBB) độ_lệch:",
+                            initialvalue=f"{a['x']} {a['y']} {a.get('color', '')} {a.get('tol', 20)}")
+            if s is None:
+                return
+            try:
+                p = s.split()
+                int(p[2].lstrip("#"), 16)
+                a.update(x=int(p[0]), y=int(p[1]), color=p[2].lstrip("#").upper()[:6], tol=int(p[3]))
+            except Exception:
+                messagebox.showerror("Sai định dạng", "Ví dụ: 540 1200 FF3300 20")
+                return
+        elif t == "loop":
+            n = A.askinteger("Sửa LOOP", "Số lần lặp:", initialvalue=a.get("count", 1), minvalue=1)
+            if n is None:
+                return
+            a["count"] = n
+        elif t == "label":
+            name = A.askstring("Sửa LABEL", "Tên nhãn:", initialvalue=a.get("label", ""))
+            if not name:
+                return
+            a["label"] = safe_name(name)
+        elif t == "goto":
+            s = A.askstring("Sửa GOTO", "Nhãn  số_lần (0 = vô hạn):", initialvalue=f"{a.get('label', '')} {a.get('count', 1)}")
+            if not s:
+                return
+            p = s.split()
+            a["label"] = p[0]
+            if len(p) > 1 and p[1].isdigit():
+                a["count"] = int(p[1])
+        elif t == "note":
+            txt = A.askstring("Sửa ghi chú", "Nội dung:", initialvalue=a.get("text", ""))
+            if txt is None:
+                return
+            a["text"] = txt
+        elif t == "raw":
+            line = A.askstring("Sửa dòng lệnh", "Dòng lệnh toolclick:", initialvalue=a.get("line", ""))
+            if not line:
+                return
+            new = parse_line(line.strip())
+            if new:
+                self.actions[i] = new
+        elif t == "end_loop":
+            return
+        else:
+            messagebox.showinfo("Không hỗ trợ", f"Loại lệnh '{t}' chưa có form sửa nhanh.\nBạn có thể xóa và thêm lại.")
+            return
+        self._refresh_list(select=[i])
+        self.info_label.config(text=f"Đã sửa lệnh #{i + 1}")
+
+    def delete_selected(self):
+        idx = self._sel_actions()
+        if not idx:
+            return
+        for i in sorted(idx, reverse=True):
+            del self.actions[i]
+        nxt = min(min(idx), len(self.actions) - 1)
+        self._refresh_list(select=[nxt] if nxt >= 0 else None)
+        self.info_label.config(text=f"Đã xóa {len(idx)} lệnh (Ctrl+Z để hoàn tác).")
+
+    def clear_all(self):
+        if self.actions and messagebox.askyesno("Xóa tất cả", "Xóa toàn bộ danh sách lệnh?\n(Có thể Ctrl+Z để lấy lại)"):
+            self.actions.clear()
+            self._refresh_list()
+
+    def move_item(self, direction):
+        if self._filtering():
+            self.info_label.config(text="Tắt bộ lọc tìm kiếm trước khi di chuyển lệnh.")
+            return
+        idx = self._sel_actions()
+        if not idx:
+            return
+        i = idx[0]
+        j = i + direction
+        if 0 <= j < len(self.actions):
+            self.actions[i], self.actions[j] = self.actions[j], self.actions[i]
+            self._refresh_list(select=[j])
+
+    # ------------------------------------------------------------------
+    # Độ phân giải
+    # ------------------------------------------------------------------
+    def _fill_target_res(self):
+        self.target_res_var.set(f"{self.screen_w}x{self.screen_h}")
+
+    def _target_res(self):
+        s = self.target_res_var.get().strip()
+        if not s:
+            return None
+        m = re.match(r"^\s*(\d+)\s*[xX×* ,]\s*(\d+)\s*$", s)
+        if not m:
+            raise ValueError("Độ phân giải phải dạng 720x1600")
+        return int(m.group(1)), int(m.group(2))
+
+    def convert_to_current_res(self):
+        cur = [self.screen_w, self.screen_h]
+        n = 0
+        for a in self.actions:
+            t = a.get("type")
+            res = a.get("res")
+            if t not in COORD_TYPES or not res or list(res) == cur:
+                continue
+            if t in AT_TYPES:
+                a.setdefault("tpl_res", list(res))      # ảnh mẫu vẫn ở độ phân giải lúc cắt
+                a["radius"] = max(5, int(round(float(a.get("radius", 60)) * cur[0] / float(res[0]))))
+            if t in ("tap", "long_press", "pixel_if") + AT_TYPES:
+                a["x"], a["y"] = scale_xy(res, cur, a["x"], a["y"])
+            elif t == "swipe":
+                a["x1"], a["y1"] = scale_xy(res, cur, a["x1"], a["y1"])
+                a["x2"], a["y2"] = scale_xy(res, cur, a["x2"], a["y2"])
+            elif t == "tap_random":
+                a["points"] = [list(scale_xy(res, cur, p[0], p[1])) for p in a.get("points", [])]
+            a["res"] = list(cur)
+            n += 1
+        self._refresh_list()
+        self.info_label.config(text=f"Đã đổi {n} lệnh sang {cur[0]}x{cur[1]}.")
+
+    # ------------------------------------------------------------------
+    # Xuất / mở file
+    # ------------------------------------------------------------------
+    def auto_name_script(self):
+        ts = time.strftime("%m%d_%H%M")
+        tags = []
+        names = {"find_tap": "find", "tap_random": "randtap", "if_img": "if", "swipe": "swipe",
+                 "watch_tap": "watch", "tap": "tap", "long_press": "hold", "pixel_if": "pixel", "loop": "loop"}
+        for a in self.actions[:8]:
+            tag = names.get(a.get("type"))
+            if tag and tag not in tags:
+                tags.append(tag)
+        name = f"{'_'.join(tags[:3]) if tags else 'script'}_{ts}"
+        self.script_name_var.set(name)
+        self.info_label.config(text=f"Tên gợi ý: {name}")
+
+    def _build_export(self, out_dir):
+        ctx = {
+            "out_dir": out_dir,
+            "target": self._target_res(),
+            "screen": (self.screen_w, self.screen_h),
+            "serial": self.serial,
+            "random_tap": self.use_random_tap_var.get(),
+            "touch_area": self._int(self.touch_area_var, 8),
+            "unroll": not self.native_loop_var.get(),
+            "native_long": self.native_long_var.get(),
+            "meta": self.meta_var.get(),
+            "warnings": [],
+            "needs": set(),
+        }
+        lines = build_export_lines(self.actions, ctx)
+        warns = list(dict.fromkeys(ctx["warnings"]))
+        if ctx["needs"]:
+            warns.insert(0, "Các lệnh sau cần toolclick hỗ trợ: " + ", ".join(sorted(ctx["needs"])))
+        return lines, warns
+
+    def _write_export(self, path):
+        try:
+            lines, warns = self._build_export(os.path.dirname(path))
+        except ValueError as e:
+            messagebox.showerror("Lỗi", str(e))
+            return False
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                f.write("\n".join(lines) + "\n")
+        except Exception as e:
+            messagebox.showerror("Lỗi", str(e))
+            return False
+        self.current_file = path
+        self._add_recent(path)
+        msg = f"Đã xuất:\n{path}\n\n{len(self.actions)} lệnh"
+        if warns:
+            msg += "\n\n⚠ Lưu ý:\n- " + "\n- ".join(warns[:8])
+        messagebox.showinfo("Thành công", msg)
+        return True
+
+    def _default_dir(self):
+        if self.current_file and os.path.isdir(os.path.dirname(self.current_file)):
+            return os.path.dirname(self.current_file)
+        d = os.path.join(os.path.expanduser("~"), "Desktop")
+        return d if os.path.isdir(d) else os.path.expanduser("~")
+
+    def _default_filename(self, ext):
+        return (self.script_name_var.get().strip() or f"script_{time.strftime('%H%M%S')}") + ext
+
+    def quick_export(self):
+        if not self.actions:
+            messagebox.showinfo("Trống", "Chưa có lệnh nào.")
+            return
+        desktop = os.path.join(os.path.expanduser("~"), "Desktop")
+        if not os.path.isdir(desktop):
+            desktop = os.path.expanduser("~")
+        if self._write_export(os.path.join(desktop, self._default_filename(".txt"))) and os.name == "nt":
+            try:
+                os.startfile(desktop)
+            except Exception:
+                pass
+
+    def export_txt(self):
+        if not self.actions:
+            messagebox.showinfo("Trống", "Chưa có lệnh nào.")
+            return
+        path = filedialog.asksaveasfilename(title="Xuất file .txt cho toolclick", defaultextension=".txt",
+                                            initialdir=self._default_dir(), initialfile=self._default_filename(".txt"),
+                                            filetypes=[("Text", "*.txt"), ("All", "*.*")])
+        if path:
+            self._write_export(path)
+
+    def save_json(self):
+        if not self.actions:
+            messagebox.showinfo("Trống", "Chưa có lệnh nào.")
+            return
+        path = filedialog.asksaveasfilename(title="Lưu kịch bản JSON", defaultextension=".json",
+                                            initialdir=self._default_dir(), initialfile=self._default_filename(".json"),
+                                            filetypes=[("JSON", "*.json")])
+        if not path:
+            return
+        data = {"version": 2, "screen": [self.screen_w, self.screen_h], "device": self.serial,
+                "script_name": self.script_name_var.get(), "actions": self.actions}
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, indent=2, ensure_ascii=False)
+        except Exception as e:
+            messagebox.showerror("Lỗi", str(e))
+            return
+        self._add_recent(path)
+        self.info_label.config(text=f"Đã lưu JSON: {path}")
+
+    def load_json(self, path=None):
+        if not path:
+            path = filedialog.askopenfilename(initialdir=self._default_dir(), filetypes=[("JSON", "*.json")])
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            acts = data.get("actions", []) if isinstance(data, dict) else data
+            acts = [a for a in acts if isinstance(a, dict) and "type" in a]
+            res = data.get("screen") if isinstance(data, dict) else None
+            for a in acts:
+                if res and a["type"] in COORD_TYPES and "res" not in a:
+                    a["res"] = list(res)
+                resolve_paths(a, os.path.dirname(path))
+        except Exception as e:
+            messagebox.showerror("Lỗi", str(e))
+            return
+        self.actions = acts
+        self.script_name_var.set(os.path.splitext(os.path.basename(path))[0])
+        self._add_recent(path)
+        self._refresh_list()
+        self.info_label.config(text=f"Đã mở {os.path.basename(path)} ({len(acts)} lệnh)")
+
+    def open_txt_edit(self, path=None):
+        if not path:
+            path = filedialog.askopenfilename(title="Chọn file script .txt để chỉnh", initialdir=self._default_dir(),
+                                              filetypes=[("Text", "*.txt"), ("All", "*.*")])
+        if not path:
+            return
+        try:
+            acts = parse_script_file(path)
+        except Exception as e:
+            messagebox.showerror("Lỗi", f"Không đọc được file:\n{e}")
+            return
+        if not acts:
+            messagebox.showinfo("Trống", "File không có lệnh hợp lệ.")
+            return
+        self.actions = acts
+        self.current_file = path
+        self.script_name_var.set(os.path.splitext(os.path.basename(path))[0])
+        self._add_recent(path)
+        self._refresh_list()
+        raw = sum(1 for a in acts if a.get("type") == "raw")
+        extra = f" — {raw} dòng không nhận dạng (màu đỏ, vẫn giữ nguyên khi xuất)" if raw else ""
+        self.info_label.config(text=f"Đã mở: {os.path.basename(path)} ({len(acts)} lệnh){extra}")
+
+    def open_old_to_copy(self):
+        path = filedialog.askopenfilename(title="Chọn script cũ để copy lệnh", initialdir=self._default_dir(),
+                                          filetypes=[("Text", "*.txt"), ("All", "*.*")])
+        if not path:
+            return
+        try:
+            old = parse_script_file(path)
+        except Exception as e:
+            messagebox.showerror("Lỗi", str(e))
+            return
+        if not old:
+            messagebox.showinfo("Trống", "Script cũ không có lệnh.")
+            return
+
+        win = tk.Toplevel(self)
+        win.title(f"Copy từ: {os.path.basename(path)}")
+        win.geometry("560x440")
+        win.transient(self)
+        win.grab_set()
+        ttk.Label(win, text="Chọn lệnh muốn copy sang script hiện tại (Ctrl/Shift để chọn nhiều):").pack(
+            anchor="w", padx=8, pady=4)
+        lb = tk.Listbox(win, selectmode="extended", font=("Consolas", 10))
+        lb.pack(fill="both", expand=True, padx=8, pady=4)
+        for i, a in enumerate(old):
+            lb.insert("end", self._action_text(i, a))
+
+        def add(items):
+            start = len(self.actions)
+            self.actions.extend(copy.deepcopy(items))
+            self._refresh_list(select=list(range(start, len(self.actions))))
+            win.destroy()
+            self.info_label.config(text=f"Đã copy {len(items)} lệnh từ {os.path.basename(path)}")
+
+        def do_copy():
+            sel = list(lb.curselection())
+            if not sel:
+                messagebox.showinfo("Chọn lệnh", "Hãy chọn ít nhất 1 lệnh.", parent=win)
+                return
+            add([old[i] for i in sel])
+
+        bf = ttk.Frame(win)
+        bf.pack(fill="x", padx=8, pady=6)
+        ttk.Button(bf, text="Copy mục chọn", command=do_copy).pack(side="left", padx=4)
+        ttk.Button(bf, text="Copy tất cả", command=lambda: add(old)).pack(side="left", padx=4)
+        ttk.Button(bf, text="Đóng", command=win.destroy).pack(side="left", padx=4)
+
+    # ------------------------------------------------------------------
+    # File gần đây
+    # ------------------------------------------------------------------
+    def _add_recent(self, path):
+        p = os.path.abspath(path)
+        lst = [x for x in load_recent() if os.path.normcase(x) != os.path.normcase(p)]
+        lst.insert(0, p)
+        save_recent(lst)
+        self._rebuild_recent_menu()
+
+    def _rebuild_recent_menu(self):
+        m = self.recent_menu
+        m.delete(0, "end")
+        lst = load_recent()
+        if not lst:
+            m.add_command(label="(trống)", state="disabled")
+            return
+        for p in lst:
+            m.add_command(label=p, command=lambda p=p: self._open_recent(p))
+        m.add_separator()
+        m.add_command(label="Xóa danh sách", command=self._clear_recent)
+
+    def _open_recent(self, p):
+        if not os.path.isfile(p):
+            messagebox.showwarning("Không thấy file", f"File không còn tồn tại:\n{p}")
+            save_recent([x for x in load_recent() if x != p])
+            self._rebuild_recent_menu()
+            return
+        if p.lower().endswith(".json"):
+            self.load_json(p)
+        else:
+            self.open_txt_edit(p)
+
+    def _clear_recent(self):
+        save_recent([])
+        self._rebuild_recent_menu()
+
+    # ------------------------------------------------------------------
+    # Tự lưu nháp
+    # ------------------------------------------------------------------
+    def _autosave(self):
+        try:
+            key = json.dumps([self.actions, self.script_name_var.get()], ensure_ascii=False)
+            if key == self._last_autosave_key:
+                return
+            self._last_autosave_key = key
+            if not self.actions:
+                if os.path.exists(AUTOSAVE_FILE):
+                    os.remove(AUTOSAVE_FILE)
+                return
+            data = {"saved": time.strftime("%d/%m/%Y %H:%M"), "script_name": self.script_name_var.get(),
+                    "current_file": self.current_file, "actions": self.actions}
+            tmp = AUTOSAVE_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False)
+            os.replace(tmp, AUTOSAVE_FILE)
+        except Exception as e:
+            print(f"[AUTOSAVE] {e}")
+
+    def _autosave_tick(self):
+        self._autosave()
+        self.after(60000, self._autosave_tick)
+
+    def _offer_restore(self):
+        if self.actions or not os.path.exists(AUTOSAVE_FILE):
+            return
+        try:
+            with open(AUTOSAVE_FILE, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            acts = [a for a in data.get("actions", []) if isinstance(a, dict) and "type" in a]
+        except Exception:
+            return
+        if not acts:
+            return
+        if messagebox.askyesno("Khôi phục bản nháp",
+                               f"Có bản nháp tự lưu lúc {data.get('saved', '?')} ({len(acts)} lệnh).\n\nKhôi phục không?"):
+            self.actions = acts
+            self.script_name_var.set(data.get("script_name", ""))
+            self.current_file = data.get("current_file")
+            self._refresh_list()
+            self.info_label.config(text=f"Đã khôi phục {len(acts)} lệnh từ bản nháp.")
+        else:
+            try:
+                os.replace(AUTOSAVE_FILE, os.path.join(DATA_DIR, "autosave_cu.json"))
+            except Exception:
+                pass
+
+    def on_close(self):
+        self._recording = False
+        if self._rec_proc:
+            try:
+                self._rec_proc.terminate()
+            except Exception:
+                pass
+        self._test_stop.set()
+        self._autosave()
+        if SCRCPY_OK:
+            try:
+                _SL.close_all()
+            except Exception:
+                pass
+        self.destroy()
+
+
+if __name__ == "__main__":
+    try:
+        if not PIL_AVAILABLE:
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showerror("Thiếu thư viện", "Cần cài Pillow:\n\npip install pillow\n\n"
+                                                   "Mở CMD và chạy lệnh trên, rồi mở lại tool.")
+            root.destroy()
+            sys.exit(1)
+        app = RecorderApp()
+        app.mainloop()
+    except Exception:
+        import traceback
+        err = traceback.format_exc()
+        try:
+            root = tk.Tk()
+            root.withdraw()
+            messagebox.showerror("Lỗi mở tool", err[:800])
+            root.destroy()
+        except Exception:
+            print(err)
+            input("Nhan Enter de dong...")

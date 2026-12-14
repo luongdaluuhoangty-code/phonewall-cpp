@@ -1501,6 +1501,8 @@ class RecorderApp(tk.Tk):
         self.ctx_menu.add_command(label="▶ Chạy thử dòng này", command=self.test_selected)
         self.ctx_menu.add_command(label="▶▶ Chạy từ dòng này đến hết", command=self.test_from_selected)
         self.ctx_menu.add_command(label="🔁 Đổi vuốt (SWIPE/CURVE) → TAP", command=self.swipe_to_tap)
+        self.ctx_menu.add_command(label="📷 Lấy lại ảnh mẫu tại điểm này (từ màn hình đang hiện)",
+                                  command=self.recapture_template)
         self.ctx_menu.add_command(label="🔍 Thử template", command=self.test_template)
         self.ctx_menu.add_command(label="🔍 Thử template trên TẤT CẢ máy", command=self.test_template_all)
         self.ctx_menu.add_separator()
@@ -3266,6 +3268,7 @@ class RecorderApp(tk.Tk):
                         return int(fx / k), int(fy / k), sc
             if timeout <= 0 or time.time() - t0 > timeout:
                 self._log(f"Không thấy {os.path.basename(path)} quanh ({x},{y}) — điểm cao nhất {best:.3f}")
+                self._tls.last_best = best
                 return None
             self._sleep(0.4)
         return None
@@ -3345,7 +3348,9 @@ class RecorderApp(tk.Tk):
                 if t == "wait_tap_if" and a.get("fail"):
                     self._run_script(a["fail"], serial, screen, depth)
                 elif t == "wait_tap_if" and not self._test_stop.is_set():
-                    return f"chờ {float(a.get('timeout', 10)):g}s không thấy {name} trên màn hình"
+                    best = getattr(self._tls, "last_best", 0.0)
+                    return (f"chờ {float(a.get('timeout', 10)):g}s không thấy {name} (khớp cao nhất {best:.2f} < "
+                            f"{float(a.get('min_score', 0.75)):.2f}) → chuột phải dòng này: 📷 Lấy lại ảnh mẫu")
                 else:
                     return f"~không thấy {name} (bỏ qua)"
         elif t in ("find_tap", "wait_tap"):
@@ -3627,6 +3632,44 @@ class RecorderApp(tk.Tk):
     # ------------------------------------------------------------------
     # Copy / Paste / Sửa / Xóa / Di chuyển
     # ------------------------------------------------------------------
+    def recapture_template(self):
+        """Ảnh mẫu cũ chụp nhầm khung / dính nền thay đổi → cắt lại quanh điểm bấm từ màn hình đang hiện."""
+        idx = [i for i in self._sel_actions() if self.actions[i].get("type") in AT_TYPES]
+        if not idx:
+            self.info_label.config(text="Chọn dòng TAP_IF / WAIT_TAP_IF / IF_IMG_AT muốn lấy lại ảnh mẫu.")
+            return
+        if self.original_img is None:
+            messagebox.showinfo("Chưa có ảnh", "Chụp màn hình (hoặc bật Xem trực tiếp) trước, "
+                                               "và để máy đang ở đúng màn hình có nút cần bấm.")
+            return
+        box = simpledialog.askinteger("Lấy lại ảnh mẫu",
+                                      "Cỡ ảnh mẫu (px, vuông quanh điểm bấm).\n"
+                                      "Nhỏ hơn = ít dính nền chuyển động (nên 60–90 cho nút như OK).",
+                                      initialvalue=80, minvalue=24, maxvalue=400, parent=self)
+        if not box:
+            return
+        img = self.original_img
+        sw, sh = img.size
+        done = 0
+        for i in idx:
+            a = self.actions[i]
+            x, y = scale_xy(a.get("res"), (sw, sh), a["x"], a["y"])
+            h = box // 2
+            x1, y1, x2, y2 = max(0, x - h), max(0, y - h), min(sw, x + h), min(sh, y + h)
+            if x2 - x1 < 16 or y2 - y1 < 16:
+                continue
+            path = os.path.join(self.templates_dir, f"re_{time.strftime('%m%d_%H%M%S')}_{i + 1:03d}.png")
+            try:
+                img.crop((x1, y1, x2, y2)).save(path, "PNG")
+            except Exception as e:
+                messagebox.showerror("Lỗi", str(e))
+                return
+            a["path"] = os.path.abspath(path)
+            a["tpl_res"] = [sw, sh]
+            done += 1
+        self._refresh_list(select=idx)
+        self.info_label.config(text=f"Đã lấy lại ảnh mẫu cho {done} dòng (cỡ {box}px). Bấm ▶ Mục chọn để thử.")
+
     def swipe_to_tap(self):
         """Chạm tay bị ghi nhầm thành vuốt (ngón tay xê dịch) → đổi thành TAP tại điểm nhấc tay."""
         idx = [i for i in self._sel_actions() if self.actions[i].get("type") == "swipe"]

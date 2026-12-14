@@ -2744,6 +2744,7 @@ class RecorderApp(tk.Tk):
         except OSError:
             pos = 0
         down = None
+        warned = set()
         while self._recording:
             time.sleep(0.1)
             try:
@@ -2767,6 +2768,12 @@ class RecorderApp(tk.Tk):
                 except Exception:
                     continue
                 if serial not in (e.get("serial"), e.get("usb")):
+                    other = e.get("serial") or "?"
+                    if e.get("a") == "up" and other not in warned:
+                        warned.add(other)            # bấm máy khác trên PhoneWall → nói rõ vì sao không ghi
+                        nm = get_nickname(other)
+                        self._log(f"⚠ Bạn đang bấm máy {nm or other} trên PhoneWall, nhưng Coord đang ghi máy "
+                                  f"{serial} → không ghi. Chọn đúng máy ở ô Device rồi bấm lại.")
                     continue
                 x = max(0, min(sw - 1, int(float(e.get("x", 0)) * sw)))
                 y = max(0, min(sh - 1, int(float(e.get("y", 0)) * sh)))

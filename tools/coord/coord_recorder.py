@@ -1203,6 +1203,8 @@ class RecorderApp(tk.Tk):
         self._recording = False
         self._rec_paused = False
         self._rec_proc = None
+        self._run_marks = {}        # dòng → "run" / "done" / "err" / "warn" (tô màu khi chạy thử)
+        self._test_err = None
 
         # Chạy thử
         self._tls = threading.local()
@@ -1294,7 +1296,8 @@ class RecorderApp(tk.Tk):
 
         ttk.Separator(row1, orient="vertical").pack(side="left", fill="y", padx=8)
         ttk.Label(row1, text="Mode:").pack(side="left")
-        for text, val in (("TAP", "tap"), ("SWIPE (kéo)", "swipe"), ("NHẤN GIỮ", "long"), ("MÀU (pixel)", "pixel")):
+        for text, val in (("TAP", "tap"), ("SWIPE (kéo)", "swipe"), ("NHẤN GIỮ", "long"), ("MÀU (pixel)", "pixel"),
+                          ("CHỌN điểm (kéo khung)", "select")):
             ttk.Radiobutton(row1, text=text, variable=self.mode, value=val,
                             command=self._on_mode_change).pack(side="left", padx=3)
         ttk.Button(row1, text="Hủy (Esc)", command=self.cancel_mode).pack(side="left", padx=4)
@@ -1348,6 +1351,9 @@ class RecorderApp(tk.Tk):
         ttk.Button(test, text="▶ Tất cả", command=self.test_all).pack(side="left", padx=2, pady=2)
         ttk.Button(test, text="▶ Nhiều máy...", command=self.test_multi).pack(side="left", padx=2, pady=2)
         ttk.Button(test, text="■ Dừng", command=self.stop_test).pack(side="left", padx=2, pady=2)
+        self.stop_on_err_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(test, text="Lỗi → dừng", variable=self.stop_on_err_var).pack(side="left", padx=2)
+        ttk.Button(test, text="Xoá màu", command=self.clear_run_marks).pack(side="left", padx=2, pady=2)
         ttk.Button(test, text="👁 So máy khác", command=self.open_compare).pack(side="left", padx=6, pady=2)
 
         hist = ttk.LabelFrame(row3, text="Lịch sử")
@@ -1718,6 +1724,8 @@ class RecorderApp(tk.Tk):
             "swipe": "Mode SWIPE: nhấn giữ chuột và kéo trên ảnh để tạo vuốt.",
             "long": "Mode NHẤN GIỮ: click trên ảnh để thêm nhấn giữ (thời gian ở phần Tùy chọn).",
             "pixel": "Mode MÀU: click 1 điểm để tạo PIXEL_IF theo màu tại đó.",
+            "select": "Mode CHỌN: kéo khung quanh các điểm để chọn nhiều lệnh (giữ Ctrl/Shift = chọn thêm). "
+                      "Click 1 điểm = chọn lệnh đó. Kéo điểm ĐANG CHỌN (đỏ) = dời cả nhóm.",
         }
         self.info_label.config(text=hints.get(self.mode.get(), ""))
 
@@ -1989,36 +1997,36 @@ class RecorderApp(tk.Tk):
                 cx, cy = P(a, a.get("x", 0), a.get("y", 0))
                 if t == "pixel_if":
                     c.create_rectangle(cx - r, cy - r, cx + r, cy + r, outline="red" if hi else "magenta",
-                                       width=w, tags="marker")
+                                       width=w, tags=("marker", "msel") if hi else "marker")
                 elif t == "long_press":
-                    c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=col, width=w + 1, dash=(2, 2), tags="marker")
+                    c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=col, width=w + 1, dash=(2, 2), tags=("marker", "msel") if hi else "marker")
                 else:
-                    c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=col, width=w, tags="marker")
+                    c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=col, width=w, tags=("marker", "msel") if hi else "marker")
                 label = f"#{i + 1}" + (f" ({a.get('x')},{a.get('y')})" if hi else "")
-                c.create_text(cx + r + 3, cy - r - 2, text=label, anchor="w", tags="marker",
+                c.create_text(cx + r + 3, cy - r - 2, text=label, anchor="w", tags=("marker", "msel") if hi else "marker",
                               fill="yellow" if hi else "#ddd",
                               font=("Segoe UI", 9, "bold") if hi else ("Segoe UI", 8))
             elif t == "swipe":
                 x1, y1 = P(a, a["x1"], a["y1"])
                 x2, y2 = P(a, a["x2"], a["y2"])
                 c.create_line(x1, y1, x2, y2, fill="red" if hi else "lime", width=3 if hi else 2,
-                              arrow="last", tags="marker")
+                              arrow="last", tags=("marker", "msel") if hi else "marker")
                 c.create_text(x1 + 6, y1 - 8, text=f"#{i + 1}", fill="#ddd", anchor="w",
-                              font=("Segoe UI", 8), tags="marker")
+                              font=("Segoe UI", 8), tags=("marker", "msel") if hi else "marker")
             elif t == "tap_random":
                 for p in a.get("points", []):
                     cx, cy = P(a, p[0], p[1])
-                    c.create_oval(cx - 3, cy - 3, cx + 3, cy + 3, outline=col, width=w, tags="marker")
+                    c.create_oval(cx - 3, cy - 3, cx + 3, cy + 3, outline=col, width=w, tags=("marker", "msel") if hi else "marker")
             elif t in AT_TYPES:
                 # Ô vuông nét đứt = vùng chấp nhận ảnh (bán kính), chấm tròn = điểm chạm
                 cx, cy = P(a, a.get("x", 0), a.get("y", 0))
                 ex, _ = P(a, a.get("x", 0) + float(a.get("radius", 60)), a.get("y", 0))
                 rr = max(4, abs(ex - cx))
                 c.create_rectangle(cx - rr, cy - rr, cx + rr, cy + rr, outline="red" if hi else "#00c8ff",
-                                   width=w, dash=(3, 2), tags="marker")
-                c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=col, width=w, tags="marker")
+                                   width=w, dash=(3, 2), tags=("marker", "msel") if hi else "marker")
+                c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=col, width=w, tags=("marker", "msel") if hi else "marker")
                 label = f"#{i + 1} 🖼" + (f" ({a.get('x')},{a.get('y')})" if hi else "")
-                c.create_text(cx + rr + 3, cy - rr - 2, text=label, anchor="w", tags="marker",
+                c.create_text(cx + rr + 3, cy - rr - 2, text=label, anchor="w", tags=("marker", "msel") if hi else "marker",
                               fill="yellow" if hi else "#9fe8ff",
                               font=("Segoe UI", 9, "bold") if hi else ("Segoe UI", 8))
 
@@ -2101,7 +2109,7 @@ class RecorderApp(tk.Tk):
         self._auto_job = None
         if not self.auto_var.get():
             return
-        busy = self.swipe_start or self.crop_start or self.state() == "iconic"   # đang kéo / thu nhỏ cửa sổ
+        busy = self.swipe_start or self.crop_start or getattr(self, "_sel_drag", None) or self.state() == "iconic"   # đang kéo / thu nhỏ cửa sổ
         if self.serial and not self._capturing and not busy:
             self.capture_screen(silent=True)
         elif not self.serial and not getattr(self, "_rescanning", False) \
@@ -2153,9 +2161,100 @@ class RecorderApp(tk.Tk):
                 self.canvas.delete(self.crop_rect)
             self.crop_rect = self.canvas.create_rectangle(event.x, event.y, event.x, event.y,
                                                           outline="orange", width=2, dash=(4, 2))
+        elif mode == "select":
+            add = bool(event.state & 0x0005)                 # Shift / Ctrl = chọn thêm
+            sel = set(self._sel_actions())
+            hit = self._marker_at(event.x, event.y)
+            if hit is not None and hit in sel and not add:
+                self._sel_drag = {"move": True, "x": event.x, "y": event.y, "sel": sorted(sel)}
+                return
+            self._sel_drag = {"move": False, "x": event.x, "y": event.y, "add": add, "hit": hit,
+                              "rect": self.canvas.create_rectangle(event.x, event.y, event.x, event.y,
+                                                                   outline="#00e5ff", width=1, dash=(3, 3))}
+
+    # ---------- Mode CHỌN: chọn / dời nhiều điểm trên ảnh ----------
+    def _marker_points(self, a):
+        """Các điểm (toạ độ trên canvas) của 1 lệnh."""
+        cur = (self.screen_w, self.screen_h)
+        res = a.get("res")
+        t = a.get("type")
+        pts = []
+        try:
+            if t == "swipe":
+                pts = [(a["x1"], a["y1"]), (a["x2"], a["y2"])]
+            elif t == "tap_random":
+                pts = [tuple(p[:2]) for p in a.get("points", [])]
+            elif a.get("x") is not None and a.get("y") is not None and t in COORD_TYPES:
+                pts = [(a["x"], a["y"])]
+        except Exception:
+            return []
+        return [self._device_to_canvas(*scale_xy(res, cur, x, y)) for x, y in pts]
+
+    def _marker_at(self, cx, cy, r=12):
+        best, bd = None, r * r
+        for i, a in enumerate(self.actions):
+            for px, py in self._marker_points(a):
+                d = (px - cx) ** 2 + (py - cy) ** 2
+                if d <= bd:
+                    best, bd = i, d
+        return best
+
+    def _select_release(self, event):
+        st = getattr(self, "_sel_drag", None)
+        self._sel_drag = None
+        if not st:
+            return
+        if st["move"]:
+            ddx, ddy = (event.x - st["x"]) / self.scale, (event.y - st["y"]) / self.scale
+            if abs(ddx) + abs(ddy) < 2:
+                return
+            sw, sh = self.screen_w, self.screen_h
+            for i in st["sel"]:
+                a = self.actions[i]
+                rw, rh = (a.get("res") or [sw, sh])[:2]
+                kx, ky = rw / float(sw), rh / float(sh)
+
+                def mv(x, y):
+                    return (max(0, min(rw - 1, int(round(x + ddx * kx)))),
+                            max(0, min(rh - 1, int(round(y + ddy * ky)))))
+                if a.get("type") == "swipe":
+                    a["x1"], a["y1"] = mv(a["x1"], a["y1"])
+                    a["x2"], a["y2"] = mv(a["x2"], a["y2"])
+                elif a.get("type") == "tap_random":
+                    a["points"] = [list(mv(p[0], p[1])) for p in a.get("points", [])]
+                elif a.get("x") is not None:
+                    a["x"], a["y"] = mv(a["x"], a["y"])
+            self._refresh_list(select=st["sel"])
+            self.info_label.config(text=f"Đã dời {len(st['sel'])} lệnh ({int(ddx)},{int(ddy)}) — ↶ Hoàn tác nếu nhầm")
+            return
+        if st.get("rect"):
+            self.canvas.delete(st["rect"])
+        x1, x2 = sorted((st["x"], event.x))
+        y1, y2 = sorted((st["y"], event.y))
+        if x2 - x1 < 5 and y2 - y1 < 5:                  # click 1 điểm
+            picked = [st["hit"]] if st["hit"] is not None else []
+        else:
+            picked = [i for i, a in enumerate(self.actions)
+                      if any(x1 <= px <= x2 and y1 <= py <= y2 for px, py in self._marker_points(a))]
+        if st["add"]:
+            cur = set(self._sel_actions())
+            for i in picked:                              # Ctrl/Shift: thêm (click lại điểm đã chọn = bỏ chọn)
+                cur.symmetric_difference_update({i}) if len(picked) == 1 else cur.add(i)
+            picked = sorted(cur)
+        self._select_actions(picked)
+        self.info_label.config(text=f"Đang chọn {len(picked)} lệnh" +
+                               (" — dùng Xóa / Sửa / ▶ Mục chọn, hoặc kéo điểm đỏ để dời cả nhóm" if picked else ""))
 
     def on_canvas_drag(self, event):
         self.on_canvas_motion(event)
+        st = getattr(self, "_sel_drag", None)
+        if self.mode.get() == "select" and st:
+            if st["move"]:
+                self.canvas.move("msel", event.x - st.get("lx", st["x"]), event.y - st.get("ly", st["y"]))
+                st["lx"], st["ly"] = event.x, event.y
+            elif st.get("rect"):
+                self.canvas.coords(st["rect"], st["x"], st["y"], event.x, event.y)
+            return
         if self.mode.get() == "swipe" and self.swipe_start and self.temp_line:
             sx, sy, _, _ = self.swipe_start
             self.canvas.coords(self.temp_line, sx, sy, event.x, event.y)
@@ -2164,6 +2263,9 @@ class RecorderApp(tk.Tk):
             self.canvas.coords(self.crop_rect, sx, sy, event.x, event.y)
 
     def on_canvas_release(self, event):
+        if self.mode.get() == "select":
+            self._select_release(event)
+            return
         if self.mode.get() == "swipe" and self.swipe_start:
             sx, sy, dx1, dy1 = self.swipe_start
             dx2, dy2 = self._canvas_to_device(event.x, event.y)
@@ -2279,6 +2381,7 @@ class RecorderApp(tk.Tk):
                 lb.itemconfig("end", fg=colors[t])
             self._view_map.append(i)
         lb.yview_moveto(top)
+        self._apply_run_marks()
         if select is not None:
             self._select_actions(select)
         self.count_var.set(f"{len(self.actions)} lệnh" + (f" (hiện {len(self._view_map)})" if kw else ""))
@@ -2963,21 +3066,57 @@ class RecorderApp(tk.Tk):
         if not idx:
             messagebox.showinfo("Chạy thử", "Hãy chọn dòng lệnh muốn chạy thử.")
             return
-        self._start_test([self.actions[i] for i in idx])
+        self._start_test(idx)
 
     def test_from_selected(self):
         idx = self._sel_actions()
         start = min(idx) if idx else 0
-        self._start_test(self.actions[start:])
+        self._start_test(list(range(start, len(self.actions))))
 
     def test_all(self):
-        self._start_test(self.actions)
+        self._start_test(list(range(len(self.actions))))
+
+    # tô màu dòng trong danh sách khi chạy thử: xanh = đang chạy / đã chạy, đỏ = lỗi (dừng)
+    RUN_COLORS = {"run": "#7CFC7C", "done": "#d8f5d8", "err": "#ff8080", "warn": "#ffe08a"}
+
+    def _mark_step(self, idx, state):
+        if idx is None:
+            return
+
+        def ui():
+            if state == "run":
+                for k, v in list(self._run_marks.items()):
+                    if v == "run":
+                        self._run_marks[k] = "done"
+            self._run_marks[idx] = state
+            self._apply_run_marks(see=idx)
+        self.after(0, ui)
+
+    def _apply_run_marks(self, see=None):
+        lb = self.actions_list
+        for pos, i in enumerate(self._view_map):
+            st = self._run_marks.get(i)
+            try:
+                lb.itemconfig(pos, bg=self.RUN_COLORS.get(st, "white"))
+            except Exception:
+                pass
+        if see is not None and see in self._view_map:
+            lb.see(self._view_map.index(see))
+
+    def clear_run_marks(self):
+        self._run_marks = {}
+        self._apply_run_marks()
 
     def stop_test(self):
         self._test_stop.set()
         self.info_label.config(text="Đang dừng chạy thử...")
 
-    def _start_test(self, acts):
+    def _start_test(self, idxs):
+        acts = []
+        for i in idxs:                                   # nhớ dòng gốc → tô màu đúng dòng khi chạy
+            a = copy.deepcopy(self.actions[i])
+            a["_src"] = i
+            acts.append(a)
         if not self.serial:
             messagebox.showwarning("Chưa chọn máy", "Chọn thiết bị trước.")
             return
@@ -2988,18 +3127,30 @@ class RecorderApp(tk.Tk):
             self.info_label.config(text="Đang chạy thử rồi. Bấm ■ Dừng để dừng.")
             return
         self._test_stop.clear()
-        args = (copy.deepcopy(acts), self.serial, (self.screen_w, self.screen_h))
+        self._run_marks = {}
+        self._apply_run_marks()
+        args = (acts, self.serial, (self.screen_w, self.screen_h))
         self._test_thread = threading.Thread(target=self._test_main, args=args, daemon=True)
         self._test_thread.start()
 
     def _test_main(self, acts, serial, screen):
         self._log("▶ Bắt đầu chạy thử...")
+        self._test_err = None
+        self._tls.single = True
         try:
             self._run_actions(acts, serial, screen, 0)
         except Exception as e:
             self._log(f"Lỗi khi chạy thử: {e}")
             return
-        self._log("■ Đã dừng chạy thử." if self._test_stop.is_set() else "✔ Chạy thử xong.")
+        self._tls.single = False
+        if self._test_err:
+            step = self._test_err[0]
+            self._log(f"⛔ Dừng ở bước #{(step if step is not None else -1) + 1}: {self._test_err[1]}")
+            self.after(0, lambda: self.bell())
+        else:
+            self._log("■ Đã dừng chạy thử." if self._test_stop.is_set() else "✔ Chạy thử xong.")
+        if self._test_stop.is_set() or self._test_err:
+            return
         if self.auto_var.get() is False and serial == self.serial:
             self.after(300, lambda: self.capture_screen(silent=True))
 
@@ -3035,7 +3186,22 @@ class RecorderApp(tk.Tk):
                 pc += 1
                 continue
             self._log(f"[Thử {pc + 1}/{len(flat)}] {describe_action(a)}")
-            self._exec_one(a, serial, screen, depth)
+            single = getattr(self._tls, "single", False)       # chạy thử 1 máy (không phải "Nhiều máy")
+            src = a.get("_src") if (depth == 0 and single) else None
+            self._mark_step(src, "run")
+            err = self._exec_one(a, serial, screen, depth)
+            if single and not err and depth == 0 and self._test_err and self._test_err[0] is None:
+                err = "trong script con: " + self._test_err[1]        # lỗi xảy ra trong script được gọi
+            if err and single:
+                if err.startswith("~"):                   # không phải lỗi: không thấy ảnh ở lệnh "thấy thì bấm"
+                    self._mark_step(src, "warn")
+                elif self.stop_on_err_var.get():
+                    self._mark_step(src, "err")
+                    self._test_err = (src if depth == 0 else None, err)
+                    self._test_stop.set()
+                    return
+                else:
+                    self._mark_step(src, "err")
             pc += 1
 
     def _find_on_screen(self, serial, path, min_score, timeout):
@@ -3110,10 +3276,22 @@ class RecorderApp(tk.Tk):
         self._run_actions(parse_script_file(path), serial, screen, depth + 1)
 
     def _exec_one(self, a, serial, screen, depth):
+        """Chạy 1 lệnh. Trả về None = ổn, chuỗi = lỗi (dừng), chuỗi bắt đầu '~' = cảnh báo (chạy tiếp)."""
+        self._tls.sh_err = None
+        try:
+            r = self._exec_one_inner(a, serial, screen, depth)
+        except Exception as e:
+            return f"lỗi: {str(e)[:80]}"
+        return r or getattr(self._tls, "sh_err", None)
+
+    def _exec_one_inner(self, a, serial, screen, depth):
         t = a.get("type")
 
         def sh(*args):
-            return adb(serial, "shell", *[str(v) for v in args], timeout=20)
+            r = adb(serial, "shell", *[str(v) for v in args], timeout=20)
+            if r.returncode != 0:
+                self._tls.sh_err = "adb lỗi (máy mất kết nối?): " + ((r.stderr or r.stdout or "").strip()[:80])
+            return r
 
         def XY(x, y):
             return to_device(a, x, y, screen, serial, self._calib_on)
@@ -3144,8 +3322,10 @@ class RecorderApp(tk.Tk):
                 self._log("Lưu ý: 'adb input text' không gõ được tiếng Việt có dấu / emoji.")
             sh("input", "text", adb_text_escape(txt))
         elif t in AT_TYPES:
-            found = self._find_near(a, serial, screen, float(a.get("timeout", 10)) if t == "wait_tap_if" else 0)
             name = os.path.basename(a.get("path", ""))
+            if not os.path.isfile(a.get("path", "")):
+                return f"thiếu ảnh mẫu {name}"
+            found = self._find_near(a, serial, screen, float(a.get("timeout", 10)) if t == "wait_tap_if" else 0)
             if t == "if_img_at":
                 self._log(f"{'CÓ' if found else 'KHÔNG có'} {name} quanh ({a['x']},{a['y']})")
                 self._run_script(a.get("then") if found else a.get("else"), serial, screen, depth)
@@ -3157,12 +3337,24 @@ class RecorderApp(tk.Tk):
                 self._log(f"Không thấy {name} quanh ({a['x']},{a['y']}) → không chạm")
                 if t == "wait_tap_if" and a.get("fail"):
                     self._run_script(a["fail"], serial, screen, depth)
+                elif t == "wait_tap_if" and not self._test_stop.is_set():
+                    return f"chờ {float(a.get('timeout', 10)):g}s không thấy {name} trên màn hình"
+                else:
+                    return f"~không thấy {name} (bỏ qua)"
         elif t in ("find_tap", "wait_tap"):
             timeout = 0 if t == "find_tap" else (a.get("timeout") or 60)
+            if not os.path.isfile(a.get("path", "")):
+                return f"thiếu ảnh mẫu {os.path.basename(a.get('path', ''))}"
             found = self._find_on_screen(serial, a.get("path", ""), float(a.get("min_score", 0.65)), timeout)
             if found:
                 self._log(f"Thấy {os.path.basename(a.get('path', ''))} ({found[2]:.3f}) → tap ({found[0]},{found[1]})")
                 sh("input", "tap", found[0], found[1])
+            elif self._test_stop.is_set():
+                return None
+            elif t == "wait_tap":
+                return f"chờ {timeout}s không thấy {os.path.basename(a.get('path', ''))} trên màn hình"
+            else:
+                return f"~không thấy {os.path.basename(a.get('path', ''))} (bỏ qua)"
         elif t in ("find_include", "if_img"):
             found = self._find_on_screen(serial, a.get("path", ""), float(a.get("min_score", 0.65)), 0)
             if t == "find_include":
@@ -3175,7 +3367,7 @@ class RecorderApp(tk.Tk):
             img = grab_screen(serial)
             if img is None:
                 self._log("Không chụp được màn hình để kiểm tra màu.")
-                return
+                return "không chụp được màn hình"
             x, y = XY(a["x"], a["y"])
             x, y = min(x, img.size[0] - 1), min(y, img.size[1] - 1)
             rgb = img.getpixel((x, y))

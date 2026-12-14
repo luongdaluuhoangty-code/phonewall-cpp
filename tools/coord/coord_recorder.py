@@ -3381,6 +3381,16 @@ class RecorderApp(tk.Tk):
         except OSError:
             pos = 0
         down = None
+        moves = 0                      # số lần PhoneWall báo "move" trong cú chạm đang giữ
+        pw_moves = False               # PhoneWall bản mới có báo "move" → phân biệt chạm / vuốt chắc chắn
+        dbg = os.path.join(DATA_DIR, "ghi_cham_log.txt")
+
+        def note(msg):
+            try:
+                with open(dbg, "a", encoding="utf-8") as f_:
+                    f_.write(time.strftime("%H:%M:%S ") + msg + "\n")
+            except Exception:
+                pass
         warned = set()
         t_start, got_any, hinted = time.time(), False, False
         while self._recording:
@@ -3427,15 +3437,33 @@ class RecorderApp(tk.Tk):
                 x = max(0, min(sw - 1, int(float(e.get("x", 0)) * sw)))
                 y = max(0, min(sh - 1, int(float(e.get("y", 0)) * sh)))
                 t = float(e.get("t", time.time()))
+                if e.get("a") != "move":
+                    note(f"PW {e.get('a')} ({x},{y}) t={t:.2f}")
+                if e.get("a") == "move":
+                    pw_moves = True
+                    if down is not None:
+                        moves += 1
+                    continue
                 if e.get("a") == "down":
-                    down = (x, y, t)
+                    if down is not None:
+                        note("  ⚠ down trước chưa có up → bỏ")
+                    down, moves = (x, y, t), 0
                     continue
                 if e.get("a") != "up" or down is None or self._rec_paused:
                     down = None
                     continue
                 (x1, y1, t1), down = down, None
                 dur = int((t - t1) * 1000)
-                if ((x - x1) ** 2 + (y - y1) ** 2) ** 0.5 > tap_slop(sw, sh):
+                far = ((x - x1) ** 2 + (y - y1) ** 2) ** 0.5 > tap_slop(sw, sh)
+                if far and pw_moves and moves == 0:
+                    # nhấn - nhả ở 2 chỗ khác nhau mà KHÔNG hề kéo chuột → không phải vuốt (mất 1 sự kiện): ghi là chạm
+                    note(f"  ⚠ nhấn ({x1},{y1}) nhả ({x},{y}) không có kéo → ghi TAP tại chỗ nhả")
+                    far, x1, y1, dur = False, x, y, 100
+                if far and dur >= 4000 and moves <= 2:
+                    note(f"  ⚠ 'vuốt' {dur}ms gần như không kéo → ghi TAP tại chỗ nhả")
+                    far, x1, y1, dur = False, x, y, 100
+                note(f"  → {'VUỐT' if far else ('GIỮ' if dur >= 500 else 'TAP')} dur={dur}ms moves={moves}")
+                if far:
                     act = {"type": "swipe", "x1": x1, "y1": y1, "x2": x, "y2": y,
                            "dur": max(80, min(5000, dur)), "curve": curve}
                 elif dur >= 500:

@@ -1642,8 +1642,16 @@ QList<Device *> MainWindow::targets(Device *source) const
 void MainWindow::logTouch(Device *src, int action, double nx, double ny)
 {
     // Coord "Ghi chạm" đọc file này: cú bấm từ PhoneWall đi thẳng vào Android, getevent trên máy không thấy
-    if (!src || (action != ACTION_DOWN && action != ACTION_UP))
+    if (!src || (action != ACTION_DOWN && action != ACTION_UP && action != ACTION_MOVE))
         return;
+    // MOVE: ghi thưa (≤ 20 lần/giây) — Coord cần biết có kéo thật hay không để không ghi nhầm chạm thành vuốt
+    static qint64 lastMove = 0;
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (action == ACTION_MOVE) {
+        if (now - lastMove < 50)
+            return;
+        lastMove = now;
+    }
     static QString path = QFileInfo(Names::file()).absolutePath() + "/touch_log.jsonl";
     QFile f(path);
     if (f.size() > 512 * 1024)
@@ -1651,8 +1659,8 @@ void MainWindow::logTouch(Device *src, int action, double nx, double ny)
     if (!f.open(QIODevice::Append))
         return;
     const QJsonObject o{{"serial", src->serial}, {"usb", Wifi::usbOf(src->serial)},
-                        {"a", action == ACTION_DOWN ? "down" : "up"}, {"x", nx}, {"y", ny},
-                        {"t", double(QDateTime::currentMSecsSinceEpoch()) / 1000.0}};
+                        {"a", action == ACTION_DOWN ? "down" : action == ACTION_UP ? "up" : "move"}, {"x", nx}, {"y", ny},
+                        {"t", double(now) / 1000.0}};
     f.write(QJsonDocument(o).toJson(QJsonDocument::Compact) + "\n");
 }
 

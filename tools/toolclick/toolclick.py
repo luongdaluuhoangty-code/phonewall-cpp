@@ -2671,6 +2671,15 @@ def refresh_display(serial):
     return w, h, changed
 
 # -------------------- Số thứ tự máy (giống View Phone) + hiệu chỉnh theo dòng máy --------------------
+def share_scripts_dir(d):
+    """Báo thư mục script cho Coord Recorder: Coord xuất script thẳng vào đây (khỏi phải tìm trên Desktop)."""
+    try:
+        if d and os.path.isdir(d):
+            with open(os.path.join(_shared_dir(), "scripts_dir.txt"), "w", encoding="utf-8") as f:
+                f.write(os.path.abspath(d))
+    except Exception:
+        pass
+
 def _shared_dir():
     d = os.environ.get("TOOLCLICK_SHARED_DIR") or os.path.join(os.path.expanduser("~"), "toolclick_shared")
     try:
@@ -5194,6 +5203,7 @@ class App(tk.Tk):
         scripts_frame.pack(fill="x", padx=8, pady=2)
         ttk.Label(scripts_frame, text="Thư mục script (.txt):").pack(side="left")
         self.scripts_dir_var = tk.StringVar(value=self.config_data.get("scripts_dir", ""))
+        share_scripts_dir(self.config_data.get("scripts_dir", ""))
         ttk.Entry(scripts_frame, textvariable=self.scripts_dir_var, width=45).pack(side="left", padx=4)
         ttk.Button(scripts_frame, text="Chọn thư mục", command=self.pick_scripts_dir).pack(side="left", padx=2)
         ttk.Button(scripts_frame, text="Reload", command=self.refresh).pack(side="left", padx=2)
@@ -5800,6 +5810,7 @@ class App(tk.Tk):
             self.scripts_dir_var.set(d)
             self.config_data["scripts_dir"] = d
             save_config(self.config_data)
+            share_scripts_dir(d)
             self.refresh()
 
     def _list_script_files(self):
@@ -7130,6 +7141,7 @@ class App(tk.Tk):
                 self.scripts_dir_var.set(os.path.dirname(path))
                 self.config_data["scripts_dir"] = os.path.dirname(path)
                 save_config(self.config_data)
+                share_scripts_dir(os.path.dirname(path))
             self.save_device_configs()
             self.refresh()
 

@@ -1259,7 +1259,7 @@ class RecorderApp(tk.Tk):
         fm.add_command(label="Lưu JSON...", command=self.save_json)
         fm.add_separator()
         fm.add_command(label="Xuất .txt...", command=self.export_txt)
-        fm.add_command(label="Xuất nhanh → Desktop", command=self.quick_export)
+        fm.add_command(label="Xuất nhanh → thư mục toolclick", command=self.quick_export)
         fm.add_separator()
         fm.add_command(label="Thoát", command=self.on_close)
         mb.add_cascade(label="Tệp", menu=fm)
@@ -1526,7 +1526,7 @@ class RecorderApp(tk.Tk):
         ttk.Button(name_fr, text="Tự đặt tên", command=self.auto_name_script).pack(side="left")
 
         ttk.Button(export_frame, text="Xuất .txt (cho toolclick)", command=self.export_txt).pack(fill="x", pady=1)
-        ttk.Button(export_frame, text="Xuất nhanh → Desktop", command=self.quick_export).pack(fill="x", pady=1)
+        ttk.Button(export_frame, text="Xuất nhanh → thư mục toolclick", command=self.quick_export).pack(fill="x", pady=1)
         two = ttk.Frame(export_frame)
         two.pack(fill="x", pady=1)
         ttk.Button(two, text="Mở .txt để chỉnh", command=self.open_txt_edit).pack(side="left", fill="x", expand=True)
@@ -3776,9 +3776,21 @@ class RecorderApp(tk.Tk):
         messagebox.showinfo("Thành công", msg)
         return True
 
+    @staticmethod
+    def _toolclick_scripts_dir():
+        """Thư mục script toolclick đang dùng (toolclick ghi vào toolclick_shared/scripts_dir.txt)."""
+        try:
+            with open(os.path.join(_shared_dir(), "scripts_dir.txt"), "r", encoding="utf-8") as f:
+                d = f.read().strip()
+            return d if os.path.isdir(d) else None
+        except Exception:
+            return None
+
     def _default_dir(self):
         if self.current_file and os.path.isdir(os.path.dirname(self.current_file)):
             return os.path.dirname(self.current_file)
+        if self._toolclick_scripts_dir():
+            return self._toolclick_scripts_dir()
         d = os.path.join(os.path.expanduser("~"), "Desktop")
         return d if os.path.isdir(d) else os.path.expanduser("~")
 
@@ -3789,7 +3801,8 @@ class RecorderApp(tk.Tk):
         if not self.actions:
             messagebox.showinfo("Trống", "Chưa có lệnh nào.")
             return
-        desktop = os.path.join(os.path.expanduser("~"), "Desktop")
+        # xuất thẳng vào thư mục script của toolclick (toolclick thấy ngay sau Reload); chưa biết thì ra Desktop
+        desktop = self._toolclick_scripts_dir() or os.path.join(os.path.expanduser("~"), "Desktop")
         if not os.path.isdir(desktop):
             desktop = os.path.expanduser("~")
         if self._write_export(os.path.join(desktop, self._default_filename(".txt"))) and os.name == "nt":

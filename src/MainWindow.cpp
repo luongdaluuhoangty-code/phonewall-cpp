@@ -1167,6 +1167,7 @@ void MainWindow::applyScan(const QStringList &rawSerials)
         auto *d = new Device(s, m_nextPort++, forSerial(s, startQuality(all.size())), this);
         if (m_autoScreenOff && m_autoScreenOff->isChecked())
             d->screenOff = true;                        // tắt màn ngay khi phiên mở xong
+        applyAutoDisplay(s);                            // 📐 độ phân giải mặc định (nếu đã bật)
         connect(d, &Device::clipboard, this, [this, d](const QString &text) {
             QApplication::clipboard()->setText(text);
             log(QString("Copy từ %1: %2").arg(label(d), text.left(40)));
@@ -2844,6 +2845,17 @@ void MainWindow::syncDisplayDialog()
     auto *nav = new QCheckBox("Đặt thanh điều hướng = 3 nút (máy dùng cử chỉ vuốt bị lệch phần dưới màn hình)");
     nav->setChecked(true);
     v->addWidget(nav);
+    QSettings stAuto("PhoneWall", "PhoneWall");
+    const QStringList autoNow = stAuto.value("auto_display").toString().split(',');
+    if (autoNow.size() >= 3) {                       // đang có mặc định → hiện sẵn số đó
+        sw->setValue(autoNow[0].toInt());
+        sh->setValue(autoNow[1].toInt());
+        sd->setValue(autoNow[2].toInt());
+    }
+    auto *autoCb = new QCheckBox("Luôn tự đặt độ phân giải này cho MỌI máy khi mở PhoneWall và khi cắm máy mới");
+    autoCb->setChecked(autoNow.size() >= 3);
+    autoCb->setStyleSheet("font-weight:bold");
+    v->addWidget(autoCb);
     auto *note = new QLabel("ℹ Màn hình S9+ và Note 8 cùng tỉ lệ 18.5:9 nên đặt chung được. "
                             "Vẫn cần xếp icon trang chủ giống nhau và tắt 'Thu phóng màn hình' khác nhau.");
     note->setWordWrap(true);
@@ -2869,6 +2881,14 @@ void MainWindow::syncDisplayDialog()
     const bool setFont = font->isChecked();
     const bool setNav = nav->isChecked();
     const bool reset = choice == 2;
+    if (!reset && autoCb->isChecked()) {
+        stAuto.setValue("auto_display", QString("%1,%2,%3,%4,%5").arg(want.w).arg(want.h).arg(want.dpi)
+                                            .arg(setFont ? 1 : 0).arg(setNav ? 1 : 0));
+        log(QString("📐 Đã lưu mặc định %1x%2 · %3dpi: mở PhoneWall / cắm máy mới sẽ tự đặt").arg(want.w).arg(want.h).arg(want.dpi));
+    } else if (stAuto.contains("auto_display")) {
+        stAuto.remove("auto_display");
+        log("📐 Đã bỏ tự đặt độ phân giải khi mở PhoneWall");
+    }
     runBatch(reset ? "Trả độ phân giải mặc định" : QString("Đặt %1x%2 · %3dpi").arg(want.w).arg(want.h).arg(want.dpi), devs,
              [want, setFont, setNav, reset](Device *d) -> Outcome {
                  if (!reset && setNav)
@@ -2877,6 +2897,44 @@ void MainWindow::syncDisplayDialog()
                  d->restart(d->quality());          // mở lại phiên hình theo kích thước mới
                  return r;
              }, 10);
+}
+
+// Máy vừa xuất hiện (mở PhoneWall / cắm mới): đặt độ phân giải mặc định đã lưu, nếu máy đang khác
+void MainWindow::applyAutoDisplay(const QString &serial)
+{
+    const QStringList p = QSettings("PhoneWall", "PhoneWall").value("auto_display").toString().split(',');
+    if (p.size() < 5)
+        return;
+    Tools::Display want;
+    want.w = p[0].toInt();
+    want.h = p[1].toInt();
+    want.dpi = p[2].toInt();
+    want.font = 1.0;
+    const bool setFont = p[3] == "1", setNav = p[4] == "1";
+    if (want.w <= 0 || want.h <= 0 || want.dpi <= 0)
+        return;
+    QPointer<MainWindow> self(this);
+    std::thread([self, serial, want, setFont, setNav] {
+        const Tools::Display cur = Tools::readDisplay(serial);
+        if (cur.w <= 0 || cur.h <= 0)
+            return;                                      // chưa đọc được (máy chưa sẵn sàng) → để yên
+        if (std::min(cur.w, cur.h) == std::min(want.w, want.h) && std::max(cur.w, cur.h) == std::max(want.w, want.h)
+            && cur.dpi == want.dpi)
+            return;                                      // đã đúng → không làm gì, không mở lại hình
+        if (setNav)
+            Tools::setNavButtons(serial);
+        const Outcome r = Tools::setDisplay(serial, want, setFont);
+        QMetaObject::invokeMethod(qApp, [self, serial, r, want, cur] {
+            if (!self)
+                return;
+            Device *d = self->m_devices.value(serial);
+            self->log(QString("📐 %1: %2x%3 → tự đặt %4x%5 · %6dpi: %7 %8")
+                          .arg(d ? self->label(d) : serial).arg(cur.w).arg(cur.h).arg(want.w).arg(want.h).arg(want.dpi)
+                          .arg(r.first ? "✔" : "✘", r.second));
+            if (d && r.first)
+                d->restart(d->quality());                // mở lại phiên hình theo kích thước mới
+        }, Qt::QueuedConnection);
+    }).detach();
 }
 
 // ---------------------------------------------------------------- mở app đồng loạt

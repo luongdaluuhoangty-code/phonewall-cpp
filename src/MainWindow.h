@@ -220,6 +220,7 @@ private:
     QString askRemoteDir(const QStringList &paths);
     void uninstallDialog();
     void exportAppDialog();
+    void applyAutoDisplay(const QString &serial);
     void proxyDialog();
     void checkDevices();
     void wakeDevices();

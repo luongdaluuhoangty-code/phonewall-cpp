@@ -2590,6 +2590,12 @@ class RecorderApp(tk.Tk):
         if act.get("type") in COORD_TYPES and "res" not in act:
             act["res"] = [self.screen_w, self.screen_h]
         self.actions.append(act)
+        c = getattr(self, "_rs_auto", None)
+        if c is None:
+            cf = load_config()
+            c = self._rs_auto = (bool(cf.get("rs_auto", False)), float(cf.get("rs_ins_a", 0.5)), float(cf.get("rs_ins_b", 2.0)))
+        if act.get("type") == "sleep" and c[0]:      # tự thêm chờ ngẫu nhiên ngay dưới SLEEP mới
+            self.actions.append({"type": "wait_r", "min": c[1], "max": c[2]})
         if refresh:
             self._refresh_list()
             self.actions_list.see("end")
@@ -2787,9 +2793,21 @@ class RecorderApp(tk.Tk):
         ttk.Label(win, text="vd SLEEP 300 + 200..1500 → chờ 0.5 – 1.8 giây", foreground="gray").grid(row=3, column=0, columnspan=4, sticky="w", padx=30)
         ttk.Label(win, text="Bỏ qua SLEEP ngắn hơn (ms):").grid(row=4, column=0, sticky="w", padx=10, pady=4)
         ttk.Entry(win, textvariable=min_ms, width=6).grid(row=4, column=1, sticky="w")
+        ins_a = tk.StringVar(value=str(cfg.get("rs_ins_a", 0.5)))
+        ins_b = tk.StringVar(value=str(cfg.get("rs_ins_b", 2.0)))
+        ttk.Radiobutton(win, text="THÊM dòng WAIT_R_S ngay dưới mỗi SLEEP, từ (giây):", variable=mode,
+                        value="insert").grid(row=7, column=0, sticky="w", padx=10, pady=(6, 0))
+        ttk.Entry(win, textvariable=ins_a, width=6).grid(row=7, column=1, sticky="w", pady=(6, 0))
+        ttk.Label(win, text="đến").grid(row=7, column=2, sticky="w", padx=4, pady=(6, 0))
+        ttk.Entry(win, textvariable=ins_b, width=6).grid(row=7, column=3, sticky="w", pady=(6, 0))
+        ttk.Label(win, text="SLEEP giữ nguyên, dưới nó có thêm 1 dòng chờ ngẫu nhiên (đã có sẵn thì không thêm lần nữa)",
+                  foreground="gray").grid(row=8, column=0, columnspan=4, sticky="w", padx=30)
+        auto_v = tk.BooleanVar(value=bool(cfg.get("rs_auto", False)))
+        ttk.Checkbutton(win, text="Từ giờ: SLEEP mới (khi ▶ Ghi hoặc bấm nút SLEEP) TỰ có dòng WAIT_R_S này bên dưới",
+                        variable=auto_v).grid(row=9, column=0, columnspan=4, sticky="w", padx=10, pady=(4, 0))
         undo_sleep = tk.BooleanVar(value=False)
         ttk.Checkbutton(win, text="Đổi ngược: WAIT_R_S → SLEEP cố định (lấy giữa khoảng)", variable=undo_sleep).grid(
-            row=5, column=0, columnspan=4, sticky="w", padx=10)
+            row=11, column=0, columnspan=4, sticky="w", padx=10)
 
         def num(v, d):
             try:
@@ -2800,10 +2818,25 @@ class RecorderApp(tk.Tk):
         def apply():
             lo_ms = num(min_ms, 0)
             c = load_config()
+            ia, ib = sorted((max(0.05, num(ins_a, 0.5)), max(0.05, num(ins_b, 2.0))))
             c.update(rs_mode=mode.get(), rs_pct=num(pct, 30), rs_add_a=num(add_a, 200), rs_add_b=num(add_b, 1500),
-                     rs_min_ms=lo_ms)
+                     rs_min_ms=lo_ms, rs_ins_a=ia, rs_ins_b=ib, rs_auto=auto_v.get())
             save_config(c)
+            self._rs_auto = (auto_v.get(), ia, ib)
             n = 0
+            if mode.get() == "insert" and not undo_sleep.get():
+                for i in sorted(cand, reverse=True):
+                    a = self.actions[i]
+                    nxt = self.actions[i + 1] if i + 1 < len(self.actions) else None
+                    if a.get("type") != "sleep" or float(a.get("ms", 0)) < lo_ms or (nxt and nxt.get("type") == "wait_r"):
+                        continue
+                    self.actions.insert(i + 1, {"type": "wait_r", "min": ia, "max": ib})
+                    n += 1
+                win.destroy()
+                self._refresh_list()
+                self.info_label.config(text=f"🎲 Đã thêm {n} dòng WAIT_R_S {ia:g}-{ib:g}s dưới SLEEP"
+                                            + (" · SLEEP mới cũng tự thêm" if auto_v.get() else "") + " (↶ Hoàn tác nếu nhầm).")
+                return
             for i in cand:
                 a = self.actions[i]
                 if undo_sleep.get():
@@ -2835,7 +2868,7 @@ class RecorderApp(tk.Tk):
                                         + " (↶ Hoàn tác nếu nhầm).")
 
         bf = ttk.Frame(win)
-        bf.grid(row=6, column=0, columnspan=4, pady=10)
+        bf.grid(row=12, column=0, columnspan=4, pady=10)
         ttk.Button(bf, text="Áp dụng", command=apply).pack(side="left", padx=4)
         ttk.Button(bf, text="Huỷ", command=win.destroy).pack(side="left", padx=4)
         win.grab_set()

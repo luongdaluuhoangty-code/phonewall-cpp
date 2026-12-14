@@ -2703,6 +2703,7 @@ class RecorderApp(tk.Tk):
             self.auto_var.set(True)              # ghi kèm ảnh cần màn hình cập nhật liên tục
             self._toggle_auto()
         self._rec_last_up = None                 # khoảng chờ dùng chung cho mọi nguồn chạm
+        self._rec_start_n = len(self.actions)
         args = (self.serial, (self.screen_w, self.screen_h), self.use_curve_var.get())
         threading.Thread(target=self._record_touch_loop, args=args, daemon=True).start()
         threading.Thread(target=self._record_pw_loop, args=args, daemon=True).start()
@@ -2745,8 +2746,19 @@ class RecorderApp(tk.Tk):
             pos = 0
         down = None
         warned = set()
+        t_start, got_any, hinted = time.time(), False, False
         while self._recording:
             time.sleep(0.1)
+            # 12 giây chưa nhận cú bấm nào (cả tay lẫn PhoneWall) → nói rõ đang chờ ở đâu
+            if not hinted and not got_any and time.time() - t_start > 12 and not self._rec_paused \
+                    and len(self.actions) == getattr(self, "_rec_start_n", len(self.actions)):
+                hinted = True
+                ok = os.path.exists(path)
+                age = int(time.time() - os.path.getmtime(path)) if ok else -1
+                self._log("Chưa nhận cú bấm nào. Chạm TAY trên máy " + serial + ", hoặc bấm trên PhoneWall "
+                          + ("(PhoneWall chưa ghi lần bấm nào vào " + path + " → mở PhoneWall bản mới)" if not ok
+                             else f"(lần bấm PhoneWall gần nhất cách đây {age} giây)")
+                          + ", hoặc bật 🖱 rồi click ảnh.")
             try:
                 size = os.path.getsize(path)
             except OSError:
@@ -2767,6 +2779,7 @@ class RecorderApp(tk.Tk):
                     e = json.loads(line)
                 except Exception:
                     continue
+                got_any = True
                 if serial not in (e.get("serial"), e.get("usb")):
                     other = e.get("serial") or "?"
                     if e.get("a") == "up" and other not in warned:
@@ -2902,6 +2915,7 @@ class RecorderApp(tk.Tk):
                     break
                 if not nbytes:
                     note(f"nhận dữ liệu cảm ứng đầu tiên ({len(chunk)} byte, {fmt})")
+                    self._log("Đã nhận chạm tay từ máy — đang ghi.")
                 nbytes += len(chunk)
                 buf += chunk
                 while len(buf) >= size:

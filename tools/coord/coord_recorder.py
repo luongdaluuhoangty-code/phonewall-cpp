@@ -1723,8 +1723,10 @@ class RecorderApp(tk.Tk):
         if last is not None and 0.05 < now - last < 120:
             acts.append({"type": "sleep", "ms": round((now - last) * 100) * 10})
         self._ctl_last = now
-        if act.get("type") == "tap":
+        if act.get("type") == "tap" and not act.get("_tp"):
             act["_tp"] = now + 1.0          # click trên ảnh: khung đang hiện chính là màn hình TRƯỚC lúc bấm
+        # bấm trên PhoneWall: đã có _tp = lúc nhấn chuột → lấy ảnh mẫu từ khung TRƯỚC lúc bấm,
+        # không phải khung mới nhất (lúc đó nút có thể đã biến mất / màn hình đã chuyển)
         acts.append(act)
         self._rec_add(acts)
 

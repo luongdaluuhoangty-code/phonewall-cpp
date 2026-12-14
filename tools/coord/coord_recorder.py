@@ -2814,6 +2814,26 @@ class RecorderApp(tk.Tk):
         ttk.Label(win, text="(0 = không giới hạn · vd từ 1000 đến 0 = chỉ sửa SLEEP dài, chừa SLEEP 300 sau lệnh ảnh)",
                   foreground="gray").grid(row=r, column=0, columnspan=4, sticky="w", padx=30)
         r += 1
+        # chọn nhanh 1 giá trị đang có trong script (vd chỉ sửa các SLEEP đúng 300ms)
+        cnt = collections.Counter(int(self.actions[i].get("ms", 0)) for i in pool if self.actions[i].get("type") == "sleep")
+        vals = ["Tất cả"] + [f"{ms}ms ({k} dòng)" for ms, k in sorted(cnt.items(), key=lambda t: (-t[1], t[0]))]
+        ttk.Label(win, text="Chỉ sửa SLEEP đúng bằng:").grid(row=r, column=0, sticky="w", padx=10, pady=(4, 0))
+        pick = ttk.Combobox(win, values=vals, state="readonly", width=22)
+        pick.set("Tất cả" if not (num0 := cfg.get("bs_f_lo", 0)) or num0 != cfg.get("bs_f_hi", 0)
+                 else next((v for v in vals if v.startswith(f"{int(num0)}ms")), "Tất cả"))
+        pick.grid(row=r, column=1, columnspan=3, sticky="w", pady=(4, 0))
+
+        def _on_pick(e=None):
+            v = pick.get()
+            if v == "Tất cả":
+                f_lo.set("0")
+                f_hi.set("0")
+            else:
+                ms = v.split("ms")[0]
+                f_lo.set(ms)
+                f_hi.set(ms)
+        pick.bind("<<ComboboxSelected>>", _on_pick)
+        r += 1
         inc_wr = tk.BooleanVar(value=bool(cfg.get("bs_wr", True)))
         ttk.Checkbutton(win, text="Sửa luôn WAIT_R_S (sửa cả 2 số min / max)", variable=inc_wr).grid(
             row=r, column=0, columnspan=4, sticky="w", padx=10, pady=(4, 0))

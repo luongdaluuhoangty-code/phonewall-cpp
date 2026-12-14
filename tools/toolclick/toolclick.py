@@ -3834,6 +3834,92 @@ def _resolve_script(path, base_dir=None):
             return cand
     return path
 
+class ScriptStop(Exception):
+    """Lệnh bắt buộc thất bại (vd WAIT_TAP_IF hết giờ không thấy ảnh) → dừng script, không bấm bừa tiếp."""
+
+
+def _parse_at_tokens(tokens):
+    """TAP_IF tpl x y [r] [score] [XY] | WAIT_TAP_IF tpl x y [timeout] [r] [score] [XY] [fail.txt]
+    | IF_IMG_AT tpl x y [r] [score] [XY] then.txt [else.txt]  (đúng định dạng Coord Recorder xuất)."""
+    op = tokens[0].upper()
+    a = {"tpl": tokens[1], "x": int(float(tokens[2])), "y": int(float(tokens[3])), "exact": False}
+    nums, files = [], []
+    for t in tokens[4:]:
+        if t.upper() == "XY":
+            a["exact"] = True
+        elif t.lower().endswith(".txt"):
+            files.append(t)
+        else:
+            nums.append(float(t))
+    keys = ("timeout", "radius", "min_score") if op == "WAIT_TAP_IF" else ("radius", "min_score")
+    dfl = {"timeout": 10.0, "radius": 60.0, "min_score": 0.75}
+    for i, k in enumerate(keys):
+        a[k] = nums[i] if i < len(nums) else dfl[k]
+    a["files"] = files
+    return a
+
+
+def _template_size(path):
+    try:
+        if OPENCV_AVAILABLE:
+            im = cv2.imread(path, cv2.IMREAD_GRAYSCALE)
+            if im is not None:
+                return im.shape[1], im.shape[0]
+        if PIL_AVAILABLE:
+            with Image.open(path) as im:
+                return im.size
+    except Exception:
+        pass
+    return None
+
+
+def find_template_at(serial, tmpl, x, y, radius, min_score, base_dir=None):
+    """Tìm ảnh CHỈ quanh toạ độ (x, y) của script (giống Coord Recorder).
+    Trả về (dx, dy, fx, fy, score): dx,dy = điểm script đã quy đổi sang máy; fx,fy = tâm ảnh tìm thấy (None nếu không thấy)."""
+    path = resolve_template_path(tmpl, base_dir)
+    if not path or not os.path.isfile(path):
+        raise FileNotFoundError(f"Không tìm thấy template: {path}")
+    dx, dy = _adapt_xy(serial, x, y)
+    dw, _ = get_screen_size(serial)
+    src = _script_src(serial)
+    k = (dw / float(src[0])) if src else 1.0
+    rr = max(5.0, float(radius) * k)
+    sz = _template_size(path) or (0, 0)
+    ratio = _template_ratio(serial)
+    tw, th = sz[0] * ratio, sz[1] * ratio
+    old = _SEARCH_REGION.get(serial)
+    _SEARCH_REGION[serial] = (int(dx - tw / 2 - rr), int(dy - th / 2 - rr),
+                              int(dx + tw / 2 + rr) + 1, int(dy + th / 2 + rr) + 1)
+    try:
+        cx, cy, score, _, _ = find_template_on_screen(serial, path, min_score, 1.0, 1.0, 1, base_dir=base_dir)
+    finally:
+        if old is None:
+            _SEARCH_REGION.pop(serial, None)
+        else:
+            _SEARCH_REGION[serial] = old
+    if cx is not None and abs(cx - dx) <= rr + 2 and abs(cy - dy) <= rr + 2:
+        return dx, dy, cx, cy, score
+    return dx, dy, None, None, (score or 0.0)
+
+
+def _run_script_file(serial, path, delay_mul, global_rand, log_fn):
+    global INCLUDE_DEPTH
+    if not path or not os.path.isfile(path):
+        if log_fn: log_fn(serial, f"[WARN] Không thấy script: {path}")
+        return
+    if INCLUDE_DEPTH >= MAX_INCLUDE_DEPTH:
+        if log_fn: log_fn(serial, "[WARN] INCLUDE depth limit reached")
+        return
+    INCLUDE_DEPTH += 1
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                tokens = parse_script_line(line)
+                if tokens:
+                    exec_command_on_device(serial, tokens, delay_mul, global_rand, log_fn, base_dir=os.path.dirname(path))
+    finally:
+        INCLUDE_DEPTH -= 1
+
 def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), log_fn=None, base_dir=None):
     """Thực thi lệnh trên thiết bị."""
     global INCLUDE_DEPTH
@@ -3943,6 +4029,50 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
                             nline = nline.strip()
                             if nline and not nline.startswith("#"):
                                 exec_command_on_device(serial, nline.split(), delay_mul, global_rand, log_fn, base_dir=os.path.dirname(next_script))
+
+        elif op in ("TAP_IF", "WAIT_TAP_IF", "IF_IMG_AT") and len(tokens) >= 4:
+            # Ảnh phải hiện ĐÚNG chỗ (quanh x,y trong bán kính r) mới bấm — lệnh do Coord Recorder xuất
+            a = _parse_at_tokens(tokens)
+            name = os.path.basename(a["tpl"])
+            timeout = a.get("timeout", 0) if op == "WAIT_TAP_IF" else 0
+            start = time.time()
+            best = 0.0
+            hit = None
+            while True:
+                dx, dy, fx, fy, score = find_template_at(serial, a["tpl"], a["x"], a["y"], a["radius"],
+                                                         a["min_score"], base_dir=base_dir)
+                best = max(best, score or 0.0)
+                if fx is not None:
+                    hit = (dx, dy, fx, fy, score)
+                    break
+                if timeout <= 0 or time.time() - start >= timeout:
+                    break
+                time.sleep(0.4)
+            if op == "IF_IMG_AT":
+                files = a["files"]
+                target = files[0] if hit and files else (files[1] if not hit and len(files) > 1 else None)
+                if log_fn: log_fn(serial, f"IF_IMG_AT {'THẤY' if hit else 'KHÔNG thấy'} {name} (điểm {best:.3f})"
+                                          + (f" → {os.path.basename(target)}" if target else ""))
+                if target:
+                    _run_script_file(serial, _resolve_script(target, base_dir), delay_mul, global_rand, log_fn)
+            elif hit:
+                dx, dy, fx, fy, score = hit
+                tx, ty = (dx, dy) if a["exact"] else (fx, fy)
+                human_tap(serial, tx, ty, log_fn)
+                if log_fn: log_fn(serial, f"{op}: thấy {name} điểm {score:.3f} → chạm ({tx},{ty})")
+                log_ok(f"({tx},{ty}) score={score:.3f}")
+            elif op == "TAP_IF":
+                if log_fn: log_fn(serial, f"TAP_IF: không thấy {name} quanh ({a['x']},{a['y']}) — điểm cao nhất {best:.3f} → bỏ qua")
+            else:
+                msg = (f"WAIT_TAP_IF: đợi {timeout:g}s không thấy {name} quanh ({a['x']},{a['y']}) — "
+                       f"điểm cao nhất {best:.3f}")
+                fail = a["files"][0] if a["files"] else None
+                if fail:
+                    if log_fn: log_fn(serial, msg + f" → chạy {os.path.basename(fail)}")
+                    _run_script_file(serial, _resolve_script(fail, base_dir), delay_mul, global_rand, log_fn)
+                else:
+                    raise ScriptStop(msg + (" (điểm gần đạt → giảm min_score hoặc lấy lại ảnh mẫu nhỏ hơn)"
+                                            if best >= a["min_score"] - 0.15 else ""))
 
         elif op == "TAP" and len(tokens) >= 3:
             x, y = _adapt_xy(serial, int(tokens[1]), int(tokens[2]))
@@ -4463,6 +4593,8 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
         else:
             if log_fn: log_fn(serial, f"[WARN] Unknown cmd: {' '.join(tokens)}")
 
+    except ScriptStop:
+        raise
     except Exception as e:
         if log_fn: log_fn(serial, f"[ERROR] {op}: {e}")
         log_csv(serial, {"time": ts, "cmd": op, "x": "", "y": "", "x2": "", "y2": "", "w": "", "h": "",
@@ -4661,6 +4793,16 @@ class DeviceWorker:
                                 base_dir=os.path.dirname(path)
                             )
                             consecutive_fail = 0
+                        except ScriptStop as e:
+                            self.log(self.serial, f"⛔ DỪNG script: {e}")
+                            if self.app_ref:
+                                self.app_ref.notify_master(self.serial, f"Dừng script: {e}")
+                                try:
+                                    self.app_ref.after(0, lambda s=self.serial, t=str(e): self.app_ref._show_corner_notify(s, "⛔ " + t))
+                                except Exception:
+                                    pass
+                            self._stop.set()
+                            break
                         except Exception as e:
                             consecutive_fail += 1
                             self.log(self.serial, f"[WARN] Command failed ({consecutive_fail}): {e}")

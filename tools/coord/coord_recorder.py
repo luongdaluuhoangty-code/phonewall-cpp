@@ -1480,7 +1480,8 @@ class RecorderApp(tk.Tk):
         for text, cmd in (("SLEEP", self.add_sleep), ("WAIT random", self.add_wait_r), ("KEY", self.add_key),
                           ("KEY ESC", self.add_key_esc), ("TEXT", self.add_sample_text),
                           ("TAP thủ công", self.add_tap_manual), ("Hẹn Telegram", self.add_notify_after),
-                          ("Nhân bản", self.repeat_selected), ("🎲 Random SLEEP", self.randomize_sleeps)):
+                          ("Nhân bản", self.repeat_selected), ("🎲 Random SLEEP", self.randomize_sleeps),
+                          ("✏ Sửa SLEEP hàng loạt", self.bulk_edit_sleeps)):
             ttk.Button(basic, text=text, command=cmd).pack(side="left", padx=2, pady=2)
 
         img = ttk.LabelFrame(row2, text="Nhận diện ảnh")
@@ -1660,6 +1661,7 @@ class RecorderApp(tk.Tk):
         self.ctx_menu.add_command(label="▶▶ Chạy từ dòng này đến hết", command=self.test_from_selected)
         self.ctx_menu.add_command(label="🔁 Đổi vuốt (SWIPE/CURVE) → TAP", command=self.swipe_to_tap)
         self.ctx_menu.add_command(label="🎲 Random thời gian SLEEP (các dòng đang chọn)", command=self.randomize_sleeps)
+        self.ctx_menu.add_command(label="✏ Sửa SLEEP hàng loạt (các dòng đang chọn)", command=self.bulk_edit_sleeps)
         self.ctx_menu.add_command(label="🖼 Xem ảnh mẫu của dòng này", command=self.view_template)
         self.ctx_menu.add_command(label="↪ Không thấy ảnh vẫn bấm toạ độ: BẬT / TẮT (các dòng đang chọn)",
                                   command=self.toggle_fallback)
@@ -2762,6 +2764,126 @@ class RecorderApp(tk.Tk):
         mx = simpledialog.askfloat("WAIT random", "Max giây:", initialvalue=max(1.5, mn), minvalue=mn)
         if mx:
             self._add_action({"type": "wait_r", "min": mn, "max": mx})
+
+    def bulk_edit_sleeps(self):
+        """Sửa 1 lần nhiều dòng SLEEP (và WAIT_R_S nếu muốn): đặt bằng, nhân, cộng/trừ, giới hạn."""
+        sel = self._sel_actions()
+        pool = sel if sel else list(range(len(self.actions)))
+        n_sleep = sum(1 for i in pool if self.actions[i].get("type") == "sleep")
+        n_wr = sum(1 for i in pool if self.actions[i].get("type") == "wait_r")
+        if not n_sleep and not n_wr:
+            messagebox.showinfo("Sửa SLEEP", "Không có dòng SLEEP / WAIT_R_S nào trong các dòng đang chọn.")
+            return
+        cfg = load_config()
+        win = tk.Toplevel(self)
+        win.title("✏ Sửa SLEEP hàng loạt")
+        win.transient(self)
+        win.resizable(False, False)
+        ttk.Label(win, text=f"{n_sleep} dòng SLEEP, {n_wr} dòng WAIT_R_S "
+                            + ("trong các dòng đang chọn" if sel else "trong CẢ script (chưa chọn dòng nào)"),
+                  font=("Segoe UI", 9, "bold")).grid(row=0, column=0, columnspan=4, sticky="w", padx=10, pady=(10, 4))
+        mode = tk.StringVar(value=cfg.get("bs_mode", "set"))
+        v_set = tk.StringVar(value=str(cfg.get("bs_set", 1000)))
+        v_mul = tk.StringVar(value=str(cfg.get("bs_mul", 0.8)))
+        v_add = tk.StringVar(value=str(cfg.get("bs_add", -200)))
+        v_lo = tk.StringVar(value=str(cfg.get("bs_lo", 300)))
+        v_hi = tk.StringVar(value=str(cfg.get("bs_hi", 5000)))
+        rows = (("set", "Đặt tất cả bằng (ms):", v_set, "vd 1000 → mọi SLEEP = 1000ms"),
+                ("mul", "Nhân với:", v_mul, "vd 0.5 = nhanh gấp đôi · 1.5 = chậm hơn 50%"),
+                ("add", "Cộng / trừ (ms):", v_add, "vd -500 bớt 0.5 giây · 1000 thêm 1 giây (tối thiểu 50ms)"))
+        r = 1
+        for val, text, var, hint in rows:
+            ttk.Radiobutton(win, text=text, variable=mode, value=val).grid(row=r, column=0, sticky="w", padx=10)
+            ttk.Entry(win, textvariable=var, width=8).grid(row=r, column=1, sticky="w")
+            ttk.Label(win, text=hint, foreground="gray").grid(row=r, column=2, columnspan=2, sticky="w", padx=6)
+            r += 1
+        ttk.Radiobutton(win, text="Giới hạn trong khoảng (ms):", variable=mode, value="clamp").grid(row=r, column=0, sticky="w", padx=10)
+        ttk.Entry(win, textvariable=v_lo, width=8).grid(row=r, column=1, sticky="w")
+        ttk.Label(win, text="đến").grid(row=r, column=2, sticky="w", padx=4)
+        ttk.Entry(win, textvariable=v_hi, width=8).grid(row=r, column=3, sticky="w")
+        r += 1
+        ttk.Label(win, text="(ngắn hơn → kéo lên, dài hơn → cắt xuống)", foreground="gray").grid(row=r, column=0, columnspan=4, sticky="w", padx=30)
+        r += 1
+        f_lo = tk.StringVar(value=str(cfg.get("bs_f_lo", 0)))
+        f_hi = tk.StringVar(value=str(cfg.get("bs_f_hi", 0)))
+        ttk.Label(win, text="Chỉ sửa SLEEP từ (ms):").grid(row=r, column=0, sticky="w", padx=10, pady=(6, 0))
+        ttk.Entry(win, textvariable=f_lo, width=8).grid(row=r, column=1, sticky="w", pady=(6, 0))
+        ttk.Label(win, text="đến").grid(row=r, column=2, sticky="w", padx=4, pady=(6, 0))
+        ttk.Entry(win, textvariable=f_hi, width=8).grid(row=r, column=3, sticky="w", pady=(6, 0))
+        r += 1
+        ttk.Label(win, text="(0 = không giới hạn · vd từ 1000 đến 0 = chỉ sửa SLEEP dài, chừa SLEEP 300 sau lệnh ảnh)",
+                  foreground="gray").grid(row=r, column=0, columnspan=4, sticky="w", padx=30)
+        r += 1
+        inc_wr = tk.BooleanVar(value=bool(cfg.get("bs_wr", True)))
+        ttk.Checkbutton(win, text="Sửa luôn WAIT_R_S (sửa cả 2 số min / max)", variable=inc_wr).grid(
+            row=r, column=0, columnspan=4, sticky="w", padx=10, pady=(4, 0))
+        r += 1
+
+        def num(v, d):
+            try:
+                return float(v.get())
+            except Exception:
+                return d
+
+        def apply():
+            m = mode.get()
+            lo_f, hi_f = num(f_lo, 0), num(f_hi, 0)
+            c = load_config()
+            c.update(bs_mode=m, bs_set=num(v_set, 1000), bs_mul=num(v_mul, 0.8), bs_add=num(v_add, -200),
+                     bs_lo=num(v_lo, 300), bs_hi=num(v_hi, 5000), bs_f_lo=lo_f, bs_f_hi=hi_f, bs_wr=inc_wr.get())
+            save_config(c)
+            lo_c, hi_c = sorted((num(v_lo, 300), num(v_hi, 5000)))
+
+            def change(ms):
+                if m == "set":
+                    ms = num(v_set, ms)
+                elif m == "mul":
+                    ms = ms * num(v_mul, 1.0)
+                elif m == "add":
+                    ms = ms + num(v_add, 0)
+                else:
+                    ms = min(max(ms, lo_c), hi_c)
+                return max(50, int(round(ms / 10.0)) * 10)
+
+            def in_filter(ms):
+                return ms >= lo_f and (hi_f <= 0 or ms <= hi_f)
+
+            n = 0
+            changed = []
+            for i in pool:
+                a = self.actions[i]
+                if a.get("type") == "sleep" and in_filter(float(a.get("ms", 0))):
+                    new = change(float(a.get("ms", 0)))
+                    if new != a.get("ms"):
+                        a["ms"] = new
+                        n += 1
+                        changed.append(i)
+                elif a.get("type") == "wait_r" and inc_wr.get():
+                    mn, mx = float(a.get("min", 0.5)) * 1000, float(a.get("max", 1.5)) * 1000
+                    if not in_filter((mn + mx) / 2):
+                        continue
+                    if m == "set":                 # giữ độ rộng khoảng, dời tâm về số mới
+                        half = (mx - mn) / 2
+                        mid = num(v_set, (mn + mx) / 2)
+                        mn2, mx2 = mid - half, mid + half
+                    else:
+                        mn2, mx2 = change(mn), change(mx)
+                    mn2, mx2 = max(0.05, round(mn2 / 1000.0, 2)), max(0.05, round(mx2 / 1000.0, 2))
+                    if mx2 < mn2:
+                        mn2, mx2 = mx2, mn2
+                    if (mn2, mx2) != (a.get("min"), a.get("max")):
+                        a["min"], a["max"] = mn2, mx2
+                        n += 1
+                        changed.append(i)
+            win.destroy()
+            self._refresh_list(select=changed or None)
+            self.info_label.config(text=f"✏ Đã sửa {n} dòng chờ (↶ Hoàn tác nếu nhầm).")
+
+        bf = ttk.Frame(win)
+        bf.grid(row=r, column=0, columnspan=4, pady=10)
+        ttk.Button(bf, text="Áp dụng", command=apply).pack(side="left", padx=4)
+        ttk.Button(bf, text="Huỷ", command=win.destroy).pack(side="left", padx=4)
+        win.grab_set()
 
     def randomize_sleeps(self):
         """SLEEP cố định → WAIT_R_S (chờ ngẫu nhiên trong khoảng) cho giống người thật, đỡ bị game nghi bot."""

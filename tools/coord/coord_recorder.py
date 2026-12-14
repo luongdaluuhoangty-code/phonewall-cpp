@@ -1328,7 +1328,8 @@ class RecorderApp(tk.Tk):
                           ("Đợi ảnh rồi click", self.add_wait_tap), ("WATCH click", self.add_watch_tap),
                           ("IF ảnh", self.add_if), ("Thấy ảnh → chạy", self.add_image_trigger),
                           ("🔍 Thử template", self.test_template),
-                          ("🔍 Thử trên TẤT CẢ máy", self.test_template_all)):
+                          ("🔍 Thử trên TẤT CẢ máy", self.test_template_all),
+                          ("🧹 Kiểm tra script", self.check_script)):
             ttk.Button(img, text=text, command=cmd).pack(side="left", padx=2, pady=2)
 
         # ===== Hàng 3 =====
@@ -3923,6 +3924,189 @@ class RecorderApp(tk.Tk):
     # ------------------------------------------------------------------
     # File gần đây
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # 🧹 Kiểm tra script: thiếu ảnh / điểm bấm hỏng / ảnh trùng / ảnh dư
+    # ------------------------------------------------------------------
+    IMG_EXT = (".png", ".jpg", ".jpeg", ".bmp")
+
+    def _script_issues(self):
+        """Trả về (danh sách (mức, bước, nội dung), danh sách ảnh có thể dư)."""
+        from PIL import ImageStat
+        issues = []
+        acts = self.actions
+        used_imgs = {}
+        sw, sh = self.screen_w or 0, self.screen_h or 0
+
+        def add(level, i, msg):
+            issues.append((level, i, msg))
+
+        for i, a in enumerate(acts):
+            t = a.get("type")
+            # 1. file ảnh / script bị thiếu
+            for k in PATH_KEYS:
+                pth = a.get(k)
+                if not pth or not isinstance(pth, str):
+                    continue
+                is_img = pth.lower().endswith(self.IMG_EXT)
+                if not os.path.isfile(pth):
+                    add("❌ Lỗi", i, f"Thiếu {'ảnh' if is_img else 'script'}: {os.path.basename(pth)} ({k})")
+                elif is_img:
+                    used_imgs.setdefault(os.path.normcase(os.path.abspath(pth)), []).append(i)
+            # 2. điểm bấm hỏng / thiếu
+            res = a.get("res") or [sw, sh]
+            rw, rh = (res[0] or sw), (res[1] or sh)
+
+            def out(x, y):
+                try:
+                    return rw and rh and not (0 <= float(x) < rw and 0 <= float(y) < rh)
+                except Exception:
+                    return True
+            if t in ("tap", "long_press", "pixel_if") + AT_TYPES:
+                if a.get("x") is None or a.get("y") is None:
+                    add("❌ Lỗi", i, "Thiếu toạ độ điểm bấm")
+                elif out(a["x"], a["y"]):
+                    add("❌ Lỗi", i, f"Điểm bấm ({a['x']},{a['y']}) nằm NGOÀI màn hình {rw}x{rh}")
+            if t == "swipe":
+                if out(a.get("x1", -1), a.get("y1", -1)) or out(a.get("x2", -1), a.get("y2", -1)):
+                    add("❌ Lỗi", i, "Điểm vuốt nằm ngoài màn hình")
+                elif abs(a.get("x1", 0) - a.get("x2", 0)) + abs(a.get("y1", 0) - a.get("y2", 0)) < 15:
+                    add("⚠ Nên sửa", i, "Vuốt quá ngắn (gần như 1 cú bấm)")
+            if t == "tap_random" and not a.get("points"):
+                add("❌ Lỗi", i, "TAP_RANDOM không có điểm nào")
+            if t == "if_img" and not a.get("then"):
+                add("❌ Lỗi", i, "IF ảnh nhưng thiếu script chạy khi thấy (THEN)")
+            if t == "wait_tap" and not (a.get("timeout") or 0):
+                add("⚠ Nên sửa", i, "WAIT_TAP chờ vô hạn: ảnh không hiện là script đứng mãi → đặt thời gian chờ")
+            if t == "tap" and str(a.get("note", "")).startswith("rec"):
+                add("⚠ Nên sửa", i, "TAP mù theo toạ độ (không kèm ảnh) → lag/popup là bấm sai; nên đổi thành lệnh ảnh")
+            # 3. bấm liền nhau không chờ (máy lag dễ mất cú bấm)
+            if i > 0 and t in ("tap", "long_press") + AT_TYPES[:1] and acts[i - 1].get("type") in ("tap", "long_press"):
+                add("⚠ Nên sửa", i, "2 cú bấm liền nhau không có chờ → máy lag dễ mất cú bấm thứ 2")
+            # 4. bước trùng y hệt bước trước
+            if i > 0 and t not in ("sleep", "wait_r", "note", "end_loop") and \
+                    {k: v for k, v in a.items() if k != "note"} == {k: v for k, v in acts[i - 1].items() if k != "note"}:
+                add("♻ Dư", i, f"Trùng y hệt bước #{i} → có thể xoá")
+
+        # 5. ảnh: trơn / quá to / nhiều file giống nhau
+        thumbs = {}
+        for pth, steps in used_imgs.items():
+            try:
+                im = Image.open(pth)
+                w, h = im.size
+                g = im.convert("L")
+                if ImageStat.Stat(g).stddev[0] < 8:
+                    add("⚠ Nên sửa", steps[0], f"Ảnh {os.path.basename(pth)} gần như một màu → dễ nhận nhầm, cắt lại chỗ có chữ/hình")
+                if sw and sh and w * h > 0.35 * sw * sh:
+                    add("⚠ Nên sửa", steps[0], f"Ảnh {os.path.basename(pth)} quá to ({w}x{h}) → chậm, dễ trượt khi màn hình đổi")
+                thumbs[pth] = (w / max(1, h), list(g.resize((16, 16)).getdata()))
+            except Exception:
+                add("❌ Lỗi", steps[0], f"Không mở được ảnh {os.path.basename(pth)}")
+        keys = list(thumbs)
+        for x in range(len(keys)):
+            for y in range(x + 1, len(keys)):
+                (ra, da), (rb, db) = thumbs[keys[x]], thumbs[keys[y]]
+                if abs(ra - rb) / max(ra, rb) < 0.15 and sum(abs(p - q) for p, q in zip(da, db)) / 256 < 6:
+                    add("♻ Dư", used_imgs[keys[y]][0],
+                        f"Ảnh {os.path.basename(keys[y])} giống hệt {os.path.basename(keys[x])} (bước #{used_imgs[keys[x]][0] + 1}) → dùng chung 1 file")
+
+        # 6. ảnh trong thư mục mẫu mà KHÔNG script nào dùng (script đang mở + script gần đây + .txt cùng thư mục)
+        # chỉ xét thư mục ảnh mẫu (không đụng Desktop / thư mục ảnh riêng của người dùng)
+        dirs = {os.path.normcase(os.path.abspath(TEMPLATES_DIR))}
+        dirs |= {os.path.dirname(p) for p in used_imgs
+                 if os.path.basename(os.path.dirname(p)).lower() in ("templates", "img", "images", "anh", "toolclick_templates")}
+        texts = []
+        scripts = set(load_recent())
+        if self.current_file:
+            scripts.add(self.current_file)
+        for d in list(dirs) + [os.path.dirname(x) for x in scripts if x]:
+            try:
+                for fn in os.listdir(d):
+                    if fn.lower().endswith((".txt", ".json")):
+                        scripts.add(os.path.join(d, fn))
+            except Exception:
+                pass
+        for sp in scripts:
+            try:
+                with open(sp, "r", encoding="utf-8", errors="ignore") as f:
+                    texts.append(f.read().lower())
+            except Exception:
+                pass
+        blob = "\n".join(texts)
+        unused = []
+        for d in dirs:
+            try:
+                names = os.listdir(d)
+            except Exception:
+                continue
+            for fn in names:
+                full = os.path.normcase(os.path.abspath(os.path.join(d, fn)))
+                if fn.lower().endswith(self.IMG_EXT) and full not in used_imgs and fn.lower() not in blob:
+                    unused.append(os.path.join(d, fn))
+        return issues, sorted(set(unused))
+
+    def check_script(self):
+        if not self.actions:
+            messagebox.showinfo("Trống", "Chưa có lệnh nào để kiểm tra.")
+            return
+        issues, unused = self._script_issues()
+        win = tk.Toplevel(self)
+        win.title("🧹 Kiểm tra script")
+        win.geometry("860x520")
+        nerr = sum(1 for x in issues if x[0].startswith("❌"))
+        ttk.Label(win, text=f"{len(self.actions)} bước · {nerr} lỗi · {len(issues) - nerr} gợi ý · "
+                            f"{len(unused)} ảnh không script nào dùng.   Bấm đúp 1 dòng để nhảy tới bước đó.").pack(
+            anchor="w", padx=8, pady=6)
+        tv = ttk.Treeview(win, columns=("lv", "step", "msg"), show="headings", height=14)
+        for c, txt, w in (("lv", "Mức", 90), ("step", "Bước", 60), ("msg", "Nội dung", 680)):
+            tv.heading(c, text=txt)
+            tv.column(c, width=w, anchor="w")
+        tv.pack(fill="both", expand=True, padx=8)
+        order = {"❌": 0, "⚠": 1, "♻": 2}
+        for lv, i, msg in sorted(issues, key=lambda x: (order.get(x[0][0], 3), x[1])):
+            tv.insert("", "end", iid=f"{len(tv.get_children())}", values=(lv, f"#{i + 1}", msg), tags=(str(i),))
+        if not issues:
+            tv.insert("", "end", values=("✅", "", "Không thấy lỗi nào trong các bước."))
+        for f in unused[:300]:
+            tv.insert("", "end", values=("♻ Ảnh dư", "", f"Không script nào dùng: {f}"))
+
+        def jump(_e=None):
+            sel = tv.selection()
+            if not sel:
+                return
+            tags = tv.item(sel[0], "tags")
+            if tags:
+                self._select_actions([int(tags[0])])
+        tv.bind("<Double-1>", jump)
+
+        bf = ttk.Frame(win)
+        bf.pack(fill="x", padx=8, pady=8)
+
+        def move_unused():
+            if not unused:
+                return
+            if not messagebox.askyesno("Chuyển ảnh dư",
+                                       f"Chuyển {len(unused)} ảnh không script nào dùng vào thư mục con '_du_thua'?\n"
+                                       "(Không xoá — cần thì chép lại ra.)\n\n"
+                                       "Lưu ý: chỉ tìm trong script đang mở, script gần đây và các file .txt cùng thư mục. "
+                                       "Script để ở chỗ khác mà dùng ảnh này thì sẽ báo thiếu ảnh.", parent=win):
+                return
+            moved = 0
+            for f in unused:
+                try:
+                    dst = os.path.join(os.path.dirname(f), "_du_thua")
+                    os.makedirs(dst, exist_ok=True)
+                    shutil.move(f, os.path.join(dst, os.path.basename(f)))
+                    moved += 1
+                except Exception:
+                    pass
+            messagebox.showinfo("Xong", f"Đã chuyển {moved} ảnh vào '_du_thua'.", parent=win)
+            win.destroy()
+
+        ttk.Button(bf, text=f"♻ Chuyển {len(unused)} ảnh dư vào _du_thua", command=move_unused,
+                   state="normal" if unused else "disabled").pack(side="left")
+        ttk.Button(bf, text="🔄 Kiểm tra lại", command=lambda: (win.destroy(), self.check_script())).pack(side="left", padx=6)
+        ttk.Button(bf, text="Đóng", command=win.destroy).pack(side="right")
+
     def _add_recent(self, path):
         p = os.path.abspath(path)
         lst = [x for x in load_recent() if os.path.normcase(x) != os.path.normcase(p)]

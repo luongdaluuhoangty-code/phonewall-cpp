@@ -82,6 +82,65 @@ try:
 except Exception:
     OPENCV_AVAILABLE = False
 
+def offer_pip_install(app, pkgs, why, on_done):
+    """Thiếu thư viện → hỏi rồi tự cài bằng pip của chính Python đang chạy tool (không cần mở CMD)."""
+    if getattr(sys, "frozen", False):
+        messagebox.showwarning("Thiếu thư viện", why + "\n\nCần cài: " + " ".join(pkgs))
+        return
+    if not messagebox.askyesno("Thiếu thư viện",
+                               why + "\n\nCài ngay bây giờ? (cần mạng, khoảng 1-2 phút)\n\n"
+                               + sys.executable + " -m pip install " + " ".join(pkgs)):
+        return
+    win = tk.Toplevel(app)
+    win.title("Đang cài thư viện")
+    win.geometry("+200+200")
+    lab = ttk.Label(win, text="Đang cài " + ", ".join(pkgs) + " ...\nĐừng tắt tool.", padding=16)
+    lab.pack()
+
+    def work():
+        cmd = [sys.executable, "-m", "pip", "install", "--upgrade"] + list(pkgs)
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=900,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            ok, out = p.returncode == 0, (p.stdout or "") + (p.stderr or "")
+        except Exception as e:
+            ok, out = False, str(e)
+
+        def done():
+            try:
+                win.destroy()
+            except Exception:
+                pass
+            good = False
+            if ok:
+                try:
+                    good = bool(on_done())
+                except Exception as e:
+                    out2 = str(e)
+                    messagebox.showerror("Cài xong nhưng chưa dùng được", out2[:600] + "\n\nHãy tắt tool và mở lại.")
+                    return
+            if good:
+                messagebox.showinfo("Xong", "Đã cài " + ", ".join(pkgs) + ". Dùng được luôn, không cần mở lại.")
+            elif ok:
+                messagebox.showinfo("Xong", "Đã cài xong. Hãy tắt tool và mở lại.")
+            else:
+                messagebox.showerror("Cài lỗi", out[-900:] + "\n\nThử mở CMD và chạy:\n" + " ".join(cmd))
+        app.after(0, done)
+    threading.Thread(target=work, daemon=True).start()
+
+
+def _reload_image_libs():
+    global PIL_AVAILABLE, OPENCV_AVAILABLE, Image, np, cv2
+    import importlib
+    importlib.invalidate_caches()
+    from PIL import Image
+    import numpy as np
+    PIL_AVAILABLE = True
+    import cv2
+    OPENCV_AVAILABLE = True
+    return True
+
+
 # Optional OCR (EasyOCR preferred, pytesseract fallback)
 try:
     import easyocr
@@ -8753,6 +8812,12 @@ if __name__ == "__main__":
     print("Đang mở giao diện...")
     try:
         app = App()
+        if not (OPENCV_AVAILABLE and PIL_AVAILABLE):
+            app.after(1500, lambda: offer_pip_install(
+                app, ["opencv-python", "numpy", "pillow"],
+                "ToolClick chưa có OpenCV / Pillow → không tìm được ảnh: WAIT_TAP_IF / TAP_IF / FIND_TAP / WAIT_TAP "
+                "luôn 'không thấy' và script dừng.",
+                _reload_image_libs))
         print("Giao dien da mo.")
         app.mainloop()
     except Exception as e:

@@ -1285,6 +1285,44 @@ class RecorderApp(tk.Tk):
         self.config(menu=mb)
         self._rebuild_recent_menu()
 
+    def _flow(self, frame):
+        """Hàng nút tự xuống dòng khi cửa sổ hẹp (không bị che mất nút ở bên phải)."""
+        kids = frame.pack_slaves()
+        infos = []
+        for k in kids:
+            info = dict(k.pack_info())
+            info.pop("in", None)
+            infos.append(info)
+            k.pack_forget()
+        st = {"w": 0, "lines": []}
+
+        def reflow():
+            w = frame.winfo_width()
+            if w <= 1 or w == st["w"]:
+                return
+            st["w"] = w
+            for k in kids:
+                k.pack_forget()
+            for ln in st["lines"]:
+                ln.destroy()
+            st["lines"] = []
+            line, x = None, 0
+            for k, info in zip(kids, infos):
+                px = info.get("padx", 0)
+                px = sum(px) if isinstance(px, (tuple, list)) else 2 * int(px or 0)
+                kw = k.winfo_reqwidth() + px
+                if line is None or (x + kw > w and x > 0):
+                    line = ttk.Frame(frame)
+                    line.pack(fill="x", anchor="w")
+                    st["lines"].append(line)
+                    x = 0
+                k.pack(in_=line, **info)
+                k.lift()                       # nằm trên khung hàng mới tạo (không bị che)
+                x += kw
+
+        frame.bind("<Configure>", lambda e: frame.after_idle(reflow), add="+")
+        frame.after_idle(reflow)
+
     def _build_ui(self):
         # ===== Hàng 1: Device + Mode + Ghi chạm =====
         row1 = ttk.Frame(self)
@@ -1366,6 +1404,9 @@ class RecorderApp(tk.Tk):
         hist.pack(side="left", padx=4, pady=2)
         ttk.Button(hist, text="↶ Hoàn tác", command=self.undo).pack(side="left", padx=2, pady=2)
         ttk.Button(hist, text="↷ Làm lại", command=self.redo).pack(side="left", padx=2, pady=2)
+
+        for r_ in (row1, row2, row3):
+            self._flow(r_)
 
         # ===== Vùng chính =====
         main = ttk.PanedWindow(self, orient="horizontal")
@@ -1466,8 +1507,8 @@ class RecorderApp(tk.Tk):
 
         list_frame = ttk.Frame(right)
         list_frame.pack(fill="both", expand=True, padx=4)
-        self.actions_list = tk.Listbox(list_frame, font=("Consolas", 10), selectmode="extended",
-                                       activestyle="none", exportselection=False)
+        self.actions_list = tk.Listbox(list_frame, font=("Consolas", 10), selectmode="extended", height=4,
+                                       activestyle="none", exportselection=False)   # height nhỏ: màn thấp vẫn thấy phần dưới
         scrollbar = ttk.Scrollbar(list_frame, orient="vertical", command=self.actions_list.yview)
         self.actions_list.configure(yscrollcommand=scrollbar.set)
         self.actions_list.pack(side="left", fill="both", expand=True)
@@ -1552,8 +1593,62 @@ class RecorderApp(tk.Tk):
         ttk.Button(three, text="Lưu JSON", command=self.save_json).pack(side="left", fill="x", expand=True)
         ttk.Button(three, text="Mở JSON", command=self.load_json).pack(side="left", fill="x", expand=True)
 
-        opt = ttk.LabelFrame(right, text="Tùy chọn")
-        opt.pack(fill="x", padx=4, pady=4)
+        # Tùy chọn: khung cuộn được (màn hình thấp vẫn thấy hết), bấm tiêu đề để ẩn/hiện
+        opt_head = ttk.Frame(right)
+        opt_head.pack(fill="x", padx=4, pady=(4, 0))
+        opt_wrap = ttk.Frame(right)
+        opt_cv = tk.Canvas(opt_wrap, highlightthickness=0, height=180)
+        opt_sb = ttk.Scrollbar(opt_wrap, orient="vertical", command=opt_cv.yview)
+        opt_cv.configure(yscrollcommand=opt_sb.set)
+        opt_sb.pack(side="right", fill="y")
+        opt_cv.pack(side="left", fill="both", expand=True)
+        opt = ttk.LabelFrame(opt_cv, text="Tùy chọn")
+        opt_win = opt_cv.create_window((0, 0), window=opt, anchor="nw")
+
+        def _opt_fit(e=None):
+            opt_cv.configure(scrollregion=opt_cv.bbox("all"))
+            want = min(opt.winfo_reqheight(), max(100, min(220, int(self.winfo_height() * 0.2))))
+            if abs(int(opt_cv.cget("height")) - want) > 4:
+                opt_cv.configure(height=want)
+        opt.bind("<Configure>", _opt_fit)
+        opt_cv.bind("<Configure>", lambda e: (opt_cv.itemconfigure(opt_win, width=e.width), _opt_fit()))
+
+        def _opt_wheel(e):
+            if getattr(e, "num", None) == 4:
+                opt_cv.yview_scroll(-3, "units")
+            elif getattr(e, "num", None) == 5:
+                opt_cv.yview_scroll(3, "units")
+            else:
+                opt_cv.yview_scroll(int(-e.delta / 40) or (-1 if e.delta > 0 else 1), "units")
+            return "break"
+
+        def _opt_enter(e):
+            for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.bind_all(ev, _opt_wheel)
+
+        def _opt_leave(e):
+            for ev in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+                self.unbind_all(ev)
+        opt_wrap.bind("<Enter>", _opt_enter)
+        opt_wrap.bind("<Leave>", _opt_leave)
+
+        cfg_o = load_config()
+        self.opt_shown = tk.BooleanVar(value=cfg_o.get("opt_shown", True))
+
+        def _opt_toggle(save=True):
+            if self.opt_shown.get():
+                opt_wrap.pack(fill="both", padx=4, pady=(0, 4), after=opt_head)
+                opt_btn.config(text="⚙ Tùy chọn ▾  (cuộn chuột để xem hết)")
+            else:
+                opt_wrap.pack_forget()
+                opt_btn.config(text="⚙ Tùy chọn ▸  (bấm để mở)")
+            if save:
+                c = load_config()
+                c["opt_shown"] = self.opt_shown.get()
+                save_config(c)
+        opt_btn = ttk.Button(opt_head, command=lambda: (self.opt_shown.set(not self.opt_shown.get()), _opt_toggle()))
+        opt_btn.pack(fill="x")
+        _opt_toggle(save=False)
         self.use_curve_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(opt, text="SWIPE mới dùng SWIPE_CURVE (human-like)", variable=self.use_curve_var).pack(anchor="w")
         self.use_random_tap_var = tk.BooleanVar(value=True)

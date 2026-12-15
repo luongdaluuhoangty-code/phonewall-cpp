@@ -1269,6 +1269,156 @@ class ListHoverTip:
         self.idx = None
 
 
+
+# Chú thích nút / ô chọn trên thanh công cụ (rê chuột vào là hiện)
+BTN_HELP = {
+    "Refresh": "Tải lại danh sách máy đang cắm (adb devices).",
+    "Restart ADB": "Khởi động lại kết nối ADB khi máy bị mất / không nhận.",
+    "Đặt tên máy": "Đặt tên dễ nhớ cho máy đang chọn (te1, te2...).",
+    "Chụp màn hình": "Chụp màn hình máy đang chọn để lấy toạ độ / cắt ảnh mẫu.",
+    "TAP": "Chế độ TAP: click lên ảnh → thêm lệnh chạm tại điểm đó.",
+    "SWIPE (kéo)": "Chế độ SWIPE: kéo chuột trên ảnh → thêm lệnh vuốt từ điểm đầu tới điểm cuối.",
+    "NHẤN GIỮ": "Chế độ NHẤN GIỮ: click lên ảnh → thêm lệnh nhấn giữ (LONG_PRESS).",
+    "MÀU (pixel)": "Chế độ MÀU: click lên ảnh → lấy màu điểm đó (PIXEL_IF: đúng màu thì chạy script).\n⚠ ToolClick chưa hỗ trợ PIXEL_IF.",
+    "CHỌN điểm (kéo khung)": "Kéo 1 khung trên ảnh → chọn các lệnh có toạ độ nằm trong khung.",
+    "Hủy (Esc)": "Huỷ thao tác đang làm (cắt ảnh, chọn điểm...).",
+    "🖱 Click ảnh = bấm thật trên máy": "Bật: click / kéo trên ảnh = bấm / vuốt THẬT trên máy (điều khiển từ xa).\nKết hợp ▶ Ghi để vừa bấm vừa ghi lệnh.",
+    "▶ Ghi": "Bắt đầu GHI: mọi lần bấm / vuốt (trên máy, trên PhoneWall hoặc trên ảnh) đều thành lệnh, tự chèn SLEEP theo thời gian chờ thật.",
+    "❚❚": "Tạm dừng ghi (bấm lại ▶ Ghi để ghi tiếp).",
+    "■": "Dừng ghi.",
+    "📷 Kèm ảnh": "Bật: mỗi TAP khi ghi sẽ kèm ảnh mẫu quanh chỗ bấm (TAP_IF / WAIT_TAP_IF) → chạy chỉ bấm khi thấy đúng nút.\nTắt: chỉ ghi toạ độ (nhanh, ổn định với game có ảnh động).",
+    "📷+ Ảnh cho TAP vừa ghi": "Đang ghi không kèm ảnh → gắn ảnh mẫu cho lần TAP vừa ghi (dùng cho các nút quan trọng).",
+    "📝 Ghi chú": "Thêm 1 dòng ghi chú (# ...) vào script, không chạy.",
+    "SLEEP": "Thêm lệnh đợi (mili-giây). 1000 ms = 1 giây.",
+    "WAIT random": "Thêm lệnh đợi ngẫu nhiên từ min tới max GIÂY (WAIT_R_S).",
+    "KEY": "Thêm lệnh bấm phím Android (Back = 4, Home = 3, Enter = 66...).",
+    "KEY ESC": "Thêm lệnh bấm phím ESC / Back.",
+    "TEXT": "Thêm lệnh gõ chữ vào ô đang chọn trên máy.",
+    "TAP thủ công": "Nhập tay toạ độ X, Y để thêm lệnh TAP.",
+    "Hẹn Telegram": "Thêm lệnh hẹn giờ: sau khoảng thời gian đó sẽ báo về Telegram / điện thoại.",
+    "Nhân bản": "Nhân bản các dòng đang chọn thêm N lần.",
+    "🎲 Random SLEEP": "Làm SLEEP ngẫu nhiên (±%, +ms) hoặc chèn WAIT random dưới mỗi SLEEP cho giống người.",
+    "✏ Sửa SLEEP hàng loạt": "Sửa nhiều SLEEP cùng lúc: đặt bằng / nhân / cộng / giới hạn; có thể chỉ sửa SLEEP đúng 1 giá trị.",
+    "Cắt template": "Kéo khung trên ảnh để cắt ảnh mẫu (template) dùng cho các lệnh nhận diện ảnh.",
+    "FIND_TAP": "Chọn ảnh mẫu → thêm lệnh: tìm ảnh trên cả màn hình, thấy thì bấm vào giữa ảnh.",
+    "Đợi ảnh rồi click": "Chọn ảnh mẫu → thêm lệnh WAIT_TAP: chờ tới khi ảnh xuất hiện rồi bấm.",
+    "WATCH click": "Chọn ảnh mẫu → canh nền: trước mỗi lệnh sau đó, hễ thấy ảnh này (vd nút X quảng cáo) là bấm.",
+    "IF ảnh": "Thêm lệnh IF: thấy ảnh → chạy script A, không thấy → script B.",
+    "Thấy ảnh → chạy": "Thấy ảnh → chạy 1 script .txt (không thấy → script khác, tuỳ chọn).",
+    "🔍 Thử template": "Thử tìm ảnh mẫu trên màn hình máy đang chọn: xem có thấy không, độ khớp bao nhiêu.",
+    "🔍 Thử trên TẤT CẢ máy": "Thử tìm ảnh mẫu trên tất cả máy đang cắm, để biết máy nào nhận ra / không.",
+    "🧹 Kiểm tra script": "Soát lỗi từng bước của script (thiếu ảnh, sai thông số...) + tìm ảnh mẫu dư không script nào dùng.\nBấm đúp 1 dòng lỗi để nhảy tới bước đó.",
+    "Bọc LOOP": "Bọc các dòng đang chọn trong vòng lặp N lần.",
+    "LABEL": "Thêm nhãn (đánh dấu chỗ) để GOTO nhảy về.",
+    "GOTO": "Thêm lệnh nhảy về 1 LABEL (N lần hoặc mãi mãi).",
+    "Gọi script": "Thêm lệnh INCLUDE: chạy 1 file script .txt khác rồi quay lại.",
+    "TAP random": "Gộp các TAP đang chọn thành 1 lệnh: mỗi lần chạy bấm ngẫu nhiên 1 trong các điểm.",
+    "▶ Mục chọn": "Chạy thử trên máy các dòng đang chọn.",
+    "▶ Từ dòng chọn": "Chạy thử trên máy từ dòng đang chọn tới hết.",
+    "▶ Tất cả": "Chạy thử cả script trên máy đang chọn.",
+    "▶ Nhiều máy...": "Chạy thử script trên nhiều máy cùng lúc.",
+    "■ Dừng": "Dừng chạy thử.",
+    "Lỗi → dừng": "Bật: lệnh nào lỗi (vd không thấy ảnh) thì dừng chạy thử ngay.",
+    "Xoá màu": "Xoá màu xanh / đỏ (đúng / lỗi) của lần chạy thử trước trong danh sách lệnh.",
+    "👁 So máy khác": "Mở cửa sổ xem màn hình 1 máy khác để so với máy đang ghi.",
+    "↶ Hoàn tác": "Huỷ thao tác vừa làm (Ctrl+Z).",
+    "↷ Làm lại": "Làm lại thao tác vừa huỷ (Ctrl+Y).",
+    "Xóa lọc": "Xoá ô tìm, hiện lại toàn bộ lệnh.",
+    "Start": "Bấm giờ: bắt đầu đếm (để đo thời gian chờ cần cho SLEEP).",
+    "Stop": "Bấm giờ: dừng đếm.",
+    "Reset": "Bấm giờ: về 0.",
+    "🔴 Xem trực tiếp, mỗi": "Tự chụp lại màn hình máy liên tục (xem gần như trực tiếp), mỗi N mili-giây.",
+    "Hiện điểm đã ghi:": "Vẽ các điểm / đường vuốt đã ghi lên ảnh màn hình.",
+    "▲ Lên": "Đưa dòng đang chọn lên trên 1 bậc.",
+    "▼ Xuống": "Đưa dòng đang chọn xuống dưới 1 bậc.",
+    "Chèn script": "Chèn toàn bộ lệnh của 1 file .txt khác vào dưới dòng đang chọn.",
+    "Copy": "Copy các dòng đang chọn.",
+    "Paste": "Dán các dòng đã copy vào dưới dòng đang chọn.",
+    "Xóa tất cả": "Xoá hết lệnh trong danh sách (có thể Hoàn tác).",
+    "Đặt tên": "Đặt tên riêng cho dòng đang chọn (dễ nhìn, không ảnh hưởng khi chạy).",
+    "Sửa": "Sửa thông số dòng đang chọn (cũng có thể bấm đúp vào dòng).",
+    "Xóa (Del)": "Xoá các dòng đang chọn.",
+    "Tự đặt tên": "Tự đặt tên file script theo ngày giờ / nội dung.",
+    "Xuất .txt (cho toolclick)": "Lưu script thành file .txt cho ToolClick chạy (ảnh mẫu được chép vào thư mục templates/ bên cạnh).",
+    "Xuất nhanh → thư mục toolclick": "Xuất .txt thẳng vào thư mục script của ToolClick (không phải chọn chỗ lưu).",
+    "Mở .txt để chỉnh": "Mở 1 file .txt đã xuất để sửa tiếp trong Coord.",
+    "Mở script cũ → copy": "Mở script cũ ở cửa sổ riêng để chọn lệnh copy sang script đang làm.",
+    "Mở JSON": "Mở file dự án JSON (lưu đầy đủ mọi thông tin của Coord).",
+    "Lưu JSON": "Lưu dự án thành JSON để mở lại chính xác sau này.",
+    "⚙ Tùy chọn ▾  (cuộn chuột để xem hết)": "Mở / đóng bảng tuỳ chọn xuất file và ghi.",
+    "🔄 Tự cập nhật file .txt đã xuất mỗi khi sửa (toolclick luôn chạy bản mới)": "Bật: mỗi lần sửa trong Coord, file .txt đã xuất tự được ghi lại → ToolClick luôn chạy bản mới nhất.",
+    "📷 Không thấy ảnh → vẫn bấm theo toạ độ (không dừng script)": "Bật: lệnh có ảnh mà không thấy ảnh thì vẫn bấm theo toạ độ đã ghi (FB) thay vì dừng script.",
+    "Xuất TAP thành TAP_RANDOM_POINTS (5 điểm quanh)": "Bật: mỗi TAP xuất thành 5 điểm lệch vài px, mỗi lần chạy bấm 1 điểm (giống người).\nTắt: bấm đúng tuyệt đối toạ độ.",
+    "SWIPE mới dùng SWIPE_CURVE (human-like)": "Bật: lệnh vuốt mới là vuốt cong giống tay người (đường đi hơi khác mỗi lần).",
+    "Xuất LOOP dạng lệnh LOOP/END_LOOP (cần toolclick hỗ trợ)": "Tắt (nên tắt): Coord tự trải LOOP thành các lệnh lặp lại → ToolClick chạy được.\nBật: giữ lệnh LOOP/END_LOOP (ToolClick chưa hiểu).",
+    "Xuất nhấn giữ dạng LONG_PRESS (cần toolclick hỗ trợ)": "Bật: nhấn giữ xuất thành LONG_PRESS. Tắt: xuất thành SWIPE tại chỗ (cũng là nhấn giữ).",
+    "Lưu thông tin để mở lại chính xác (#@acts)": "Bật: ghi thêm dòng ẩn '#@acts' vào .txt để mở lại trong Coord y nguyên (ToolClick coi là ghi chú).",
+    "Chạy thử / So máy: áp dụng hiệu chỉnh 📐 của toolclick": "Bật: khi chạy thử trong Coord cũng cộng khoản bù 'hiệu chỉnh dòng máy' của ToolClick.\nMáy đã đồng bộ độ phân giải thì nên tắt.",
+    "Lấy từ máy": "Điền độ phân giải đang đặt của máy đang chọn vào ô 'Xuất theo độ phân giải'.",
+    "FHD+ đồng bộ": "Điền 1080x2220: xuất script theo độ phân giải này (toạ độ + ảnh mẫu tự quy đổi).",
+}
+
+
+class WidgetTip:
+    """Rê chuột vào nút → hiện chú thích sau 0.5 giây."""
+
+    def __init__(self, w, text, delay=500):
+        self.w, self.text, self.delay = w, text, delay
+        self.tip = self.job = None
+        w.bind("<Enter>", self._enter, add="+")
+        w.bind("<Leave>", self._hide, add="+")
+        w.bind("<ButtonPress>", self._hide, add="+")
+
+    def _enter(self, e):
+        self._hide()
+        self.job = self.w.after(self.delay, self._show)
+
+    def _show(self):
+        self.job = None
+        x = self.w.winfo_rootx() + 10
+        y = self.w.winfo_rooty() + self.w.winfo_height() + 4
+        self.tip = tw = tk.Toplevel(self.w)
+        tw.wm_overrideredirect(True)
+        try:
+            tw.attributes("-topmost", True)
+        except Exception:
+            pass
+        tk.Label(tw, text=self.text, justify="left", bg="#ffffe0", relief="solid", bd=1,
+                 font=("Segoe UI", 9), wraplength=420, padx=6, pady=3).pack()
+        tw.wm_geometry(f"+{x}+{y}")
+
+    def _hide(self, e=None):
+        if self.job:
+            try:
+                self.w.after_cancel(self.job)
+            except Exception:
+                pass
+            self.job = None
+        if self.tip:
+            try:
+                self.tip.destroy()
+            except Exception:
+                pass
+            self.tip = None
+
+
+def attach_button_tips(root, table=BTN_HELP):
+    """Gắn chú thích cho mọi nút / ô chọn có chữ trùng trong bảng."""
+    n = 0
+    stack = [root]
+    while stack:
+        w = stack.pop()
+        stack.extend(w.winfo_children())
+        try:
+            t = str(w.cget("text")).strip()
+        except Exception:
+            continue
+        if t in table and w.winfo_class() in ("TButton", "TCheckbutton", "TRadiobutton", "Button",
+                                                "Checkbutton", "Radiobutton"):
+            WidgetTip(w, table[t])
+            n += 1
+    return n
+
 def _alive(w):
     try:
         return bool(w.winfo_exists())
@@ -1641,6 +1791,7 @@ class RecorderApp(tk.Tk):
 
         for r_ in (row1, row2, row3):
             self._flow(r_)
+        self.after(300, lambda: attach_button_tips(self))   # rê chuột vào nút → chú thích (đợi dựng xong UI)
 
         # ===== Vùng chính =====
         main = ttk.PanedWindow(self, orient="horizontal")

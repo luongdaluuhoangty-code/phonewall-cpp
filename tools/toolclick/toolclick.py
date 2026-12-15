@@ -4979,6 +4979,123 @@ class DeviceWorker:
         if self.app_ref:
             self.app_ref.notify_master(self.serial, "Đã dừng script")
 
+
+# -------------------- Chú thích lệnh khi rê chuột (dùng chung Coord + ToolClick) --------------------
+CMD_HELP = {
+    "TAP": "TAP x y — Chạm 1 cái tại toạ độ (x, y).",
+    "TAP_RANDOM_POINTS": "TAP_RANDOM_POINTS x1 y1 x2 y2 ... — Chọn ngẫu nhiên 1 trong các điểm rồi chạm (cho giống người).",
+    "TAP_RANDOM": "TAP_RANDOM — Chạm ngẫu nhiên 1 trong các điểm đã ghi.",
+    "SWIPE": "SWIPE x1 y1 x2 y2 ms — Vuốt thẳng từ điểm 1 tới điểm 2 trong ms mili-giây.\nVuốt tại chỗ (x1=x2, y1=y2) = nhấn giữ.",
+    "SWIPE_CURVE": "SWIPE_CURVE x1 y1 x2 y2 ms — Vuốt theo đường cong giống tay người (đường đi hơi khác mỗi lần).",
+    "CURVE": "CURVE (vuốt cong) — Vuốt theo đường cong giống tay người; xuất ra ToolClick thành SWIPE_CURVE.",
+    "LONG_PRESS": "LONG_PRESS x y ms — Nhấn giữ tại (x, y) trong ms mili-giây.",
+    "SLEEP": "SLEEP ms — Thời gian đợi, tính bằng mili-giây (1000 ms = 1 giây, 60000 = 1 phút, 3600000 = 1 giờ).",
+    "WAIT_R_S": "WAIT_R_S min max — Đợi ngẫu nhiên từ min tới max GIÂY (cho giống người).",
+    "WAIT_S": "WAIT_S giây — Đợi số giây.",
+    "TEXT": "TEXT nội_dung — Gõ chữ vào ô đang chọn (dấu _ = khoảng trắng).",
+    "KEY": "KEY mã — Bấm phím Android: 4 = Back, 3 = Home, 187 = Đa nhiệm, 66 = Enter.",
+    "TAP_IF": "TAP_IF ảnh x y r điểm [XY] [OFF=dx,dy] [FB] — Chụp màn hình, tìm ảnh quanh (x, y) trong bán kính r.\n"
+              "Thấy → bấm. Không thấy → bỏ qua (có FB thì vẫn bấm theo toạ độ).\n"
+              "XY = bấm đúng toạ độ ghi; OFF = ảnh lệch so với điểm bấm.",
+    "WAIT_TAP_IF": "WAIT_TAP_IF ảnh x y giây r điểm [XY] [OFF] [FB] [lỗi.txt] — Chờ tối đa 'giây' cho tới khi thấy ảnh quanh (x, y) rồi bấm.\n"
+                   "Hết giờ: có FB → bấm theo toạ độ; có lỗi.txt → chạy file đó; không có → DỪNG script.",
+    "IF_IMG_AT": "IF_IMG_AT ảnh x y r điểm [XY] [OFF] a.txt [b.txt] — Thấy ảnh quanh (x, y) → chạy a.txt, không thấy → chạy b.txt.",
+    "IF_IMG": "IF_IMG ảnh a.txt [b.txt] — Thấy ảnh (cả màn hình) → chạy a.txt, không thấy → b.txt.",
+    "IF": "IF ảnh a.txt [b.txt] — Thấy ảnh → chạy a.txt, không thấy → b.txt.",
+    "FIND_TAP": "FIND_TAP ảnh [điểm] — Tìm ảnh trên cả màn hình, thấy thì bấm vào giữa ảnh.",
+    "FIND_TAP_IF": "FIND_TAP_IF ảnh [điểm] — Tìm ảnh, thấy thì bấm, không thấy bỏ qua.",
+    "WAIT_TAP": "WAIT_TAP ảnh [giây] — Chờ tới khi thấy ảnh rồi bấm (0 = chờ mãi).",
+    "WATCH_TAP": "WATCH_TAP ảnh [điểm] — Canh nền: trước MỖI lệnh sau đó, thấy ảnh này (vd nút X quảng cáo) là bấm.",
+    "INCLUDE": "INCLUDE file.txt — Chạy hết file script khác rồi quay lại chạy tiếp.",
+    "FIND_INCLUDE": "FIND_INCLUDE ảnh a.txt [b.txt] — Thấy ảnh → chạy a.txt, không thấy → b.txt.",
+    "NOTIFY_AFTER": "NOTIFY_AFTER thời_gian nội_dung — Hẹn giờ: sau khoảng thời gian đó sẽ báo về điện thoại/Telegram.",
+    "NOTIFY": "NOTIFY nội_dung — Gửi thông báo ngay (Telegram).",
+    "PIXEL_IF": "PIXEL_IF x y màu sai_số a.txt — Điểm (x, y) đúng màu → chạy a.txt.\n⚠ ToolClick CHƯA hỗ trợ (bỏ qua).",
+    "LOOP": "LOOP n — Lặp các lệnh tới END_LOOP n lần.\n⚠ ToolClick chưa hiểu: bỏ tick 'Xuất LOOP dạng lệnh LOOP/END_LOOP' để Coord tự trải ra.",
+    "END_LOOP": "END_LOOP — Kết thúc khối LOOP.",
+    "LABEL": "LABEL tên — Đánh dấu chỗ để GOTO nhảy về.\n⚠ ToolClick chưa hỗ trợ.",
+    "GOTO": "GOTO tên n — Nhảy về LABEL tên, n lần (0 = mãi mãi).\n⚠ ToolClick chưa hỗ trợ.",
+    "#": "# ... — Ghi chú, không chạy.",
+}
+
+
+def cmd_help_for(text):
+    """Dòng trong danh sách lệnh ('  12. SLEEP 300ms ...') → chú thích của lệnh đó."""
+    import re as _re
+    s = text.strip()
+    s = _re.sub(r"^[^\w#]*\d+[.)]?\s*", "", s)          # bỏ số thứ tự / dấu đánh dấu ở đầu
+    if s.startswith("#"):
+        return CMD_HELP["#"]
+    m = _re.search(r"\b([A-Z][A-Z_]{1,})\b", s)
+    if not m:
+        return ""
+    return CMD_HELP.get(m.group(1), "")
+
+
+class ListHoverTip:
+    """Rê chuột vào 1 dòng của Listbox → hiện chú thích lệnh sau 0.4 giây."""
+
+    def __init__(self, lb, get_text=None, delay=400):
+        self.lb, self.delay = lb, delay
+        self.get_text = get_text or cmd_help_for
+        self.tip = None
+        self.job = None
+        self.idx = None
+        lb.bind("<Motion>", self._move, add="+")
+        lb.bind("<Leave>", self._hide, add="+")
+        lb.bind("<ButtonPress>", self._hide, add="+")
+        lb.bind("<MouseWheel>", self._hide, add="+")
+
+    def _move(self, e):
+        try:
+            i = self.lb.nearest(e.y)
+            bb = self.lb.bbox(i)
+        except Exception:
+            return
+        if i < 0 or not bb or not (bb[1] <= e.y <= bb[1] + bb[3]):
+            self._hide()
+            return
+        if i == self.idx and (self.tip or self.job):
+            return
+        self._hide()
+        self.idx = i
+        self.job = self.lb.after(self.delay, lambda: self._show(i, e.x_root, e.y_root))
+
+    def _show(self, i, x, y):
+        self.job = None
+        try:
+            txt = self.get_text(self.lb.get(i))
+        except Exception:
+            txt = ""
+        if not txt:
+            return
+        import tkinter as _tk
+        self.tip = tw = _tk.Toplevel(self.lb)
+        tw.wm_overrideredirect(True)
+        try:
+            tw.attributes("-topmost", True)
+        except Exception:
+            pass
+        _tk.Label(tw, text=txt, justify="left", bg="#ffffe0", relief="solid", bd=1,
+                  font=("Segoe UI", 9), wraplength=460, padx=6, pady=3).pack()
+        tw.wm_geometry(f"+{x + 16}+{y + 14}")
+
+    def _hide(self, e=None):
+        if self.job:
+            try:
+                self.lb.after_cancel(self.job)
+            except Exception:
+                pass
+            self.job = None
+        if self.tip:
+            try:
+                self.tip.destroy()
+            except Exception:
+                pass
+            self.tip = None
+        self.idx = None
+
+
 # -------------------- WebSocket --------------------
 def start_ws_server(port=8765, log_fn=None):
     """Tính năng WebSocket chưa được viết trong bản này."""
@@ -7288,6 +7405,7 @@ class App(tk.Tk):
         sb.pack(side="right", fill="y")
         for i, c in enumerate(cmds, 1):
             lb.insert("end", f"{i:3d}. {c}")
+        ListHoverTip(lb)   # rê chuột vào lệnh → chú thích lệnh đó
         bot = ttk.Frame(win)
         bot.pack(fill="x", padx=8, pady=6)
         ttk.Label(bot, text="Lệnh số:").pack(side="left")

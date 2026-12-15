@@ -5190,6 +5190,128 @@ class ListHoverTip:
         self.idx = None
 
 
+
+# -------------------- Đo độ lệch bấm (chẩn đoán) --------------------
+def _raw_adb(serial, args, timeout=10, binary=False):
+    """adb THUẦN (không qua scrcpy, không qua shell mở sẵn)."""
+    try:
+        r = subprocess.run([*adb_prefix(serial), *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=timeout, creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0)
+        return r.stdout if binary else (r.stdout or b"").decode("utf-8", "replace")
+    except Exception:
+        return b"" if binary else ""
+
+
+_MOTION_RE = (re.compile(r"pointers=\[0:\s*\(([-\d.]+),\s*([-\d.]+)\)"),
+              re.compile(r"\bx=([-\d.]+),\s*y=([-\d.]+)"))
+
+
+def last_touch_xy(serial):
+    """Toạ độ cú chạm gần nhất mà Android nhận được (dumpsys input → RecentQueue). None nếu không đọc được."""
+    out = _raw_adb(serial, ["shell", "dumpsys", "input"], timeout=12)
+    i = out.find("RecentQueue")
+    if i < 0:
+        return None
+    seg = out[i:i + 20000]
+    j = seg.find("PendingEvent")
+    if j > 0:
+        seg = seg[:j]
+    for rx in _MOTION_RE:
+        m = rx.findall(seg)
+        if m:
+            x, y = m[-1]
+            return float(x), float(y)
+    return None
+
+
+def measure_tap_offset(serial, log, shot_dir=None):
+    """Bấm thử 3 điểm bằng 2 đường (đường ToolClick đang dùng / adb thuần), đọc lại toạ độ Android nhận được.
+    Trả về dict kết quả để hiện cho người dùng."""
+    res = {"rows": [], "shots": []}
+    wm = " / ".join(x.strip() for x in _raw_adb(serial, ["shell", "wm", "size"]).splitlines() if x.strip())
+    dens = _raw_adb(serial, ["shell", "wm", "density"]).strip().replace("\r", "")
+    dw, dh = refresh_display(serial)[:2]
+    res["wm"], res["dens"], res["size"] = wm, dens, (dw, dh)
+    fr = _scrcpy_frame(serial) if PERF.get("scrcpy") else None
+    res["frame"] = (fr.shape[1], fr.shape[0]) if fr is not None else None
+    res["scrcpy"] = bool(PERF.get("scrcpy") and _SL is not None)
+    try:
+        res["calib"] = calib_for(serial)
+    except Exception:
+        res["calib"] = None
+    log(f"wm size: {wm} | {dens} | ToolClick hiểu màn hình = {dw}x{dh}"
+        + (f" | khung scrcpy = {res['frame'][0]}x{res['frame'][1]}" if res["frame"] else ""))
+    old_pl = _raw_adb(serial, ["shell", "settings", "get", "system", "pointer_location"]).strip()
+    _raw_adb(serial, ["shell", "settings", "put", "system", "pointer_location", "1"])
+    pts = [(dw // 2, dh // 2), (dw // 4, dh // 4), (dw * 3 // 4, dh * 3 // 4)]
+    ways = [("ToolClick (" + ("🚀scrcpy" if res["scrcpy"] else "adb") + ")",
+             lambda x, y: adb_fast_shell(serial, f"input tap {x} {y}")),
+            ("adb thuần", lambda x, y: _raw_adb(serial, ["shell", "input", "tap", str(x), str(y)]))]
+    try:
+        for wname, fn in ways:
+            for k, (x, y) in enumerate(pts):
+                fn(x, y)
+                time.sleep(0.8)
+                got = last_touch_xy(serial)
+                res["rows"].append((wname, (x, y), got))
+                log(f"{wname}: bấm ({x},{y}) → Android nhận "
+                    + (f"({got[0]:.0f},{got[1]:.0f}), lệch {got[0] - x:+.0f},{got[1] - y:+.0f}" if got else "không đọc được"))
+                if k == 0 and shot_dir:
+                    png = _raw_adb(serial, ["exec-out", "screencap", "-p"], timeout=15, binary=True)
+                    if png and png[:4] == b"\x89PNG":
+                        os.makedirs(shot_dir, exist_ok=True)
+                        fp = os.path.join(shot_dir, f"do_lech_{serial[-6:]}_{len(res['shots']) + 1}.png")
+                        with open(fp, "wb") as f:
+                            f.write(png)
+                        res["shots"].append((wname, (x, y), fp))
+    finally:
+        _raw_adb(serial, ["shell", "settings", "put", "system", "pointer_location", old_pl if old_pl in ("0", "1") else "0"])
+    return res
+
+
+def offset_verdict(res, script_res=None):
+    """Kết luận dễ hiểu từ kết quả đo."""
+    lines = []
+
+    def err(name):
+        e = [max(abs(g[0] - p[0]), abs(g[1] - p[1])) for w, p, g in res["rows"] if w.startswith(name) and g]
+        return (max(e) if e else None), len(e)
+    fast, nf = err("ToolClick")
+    raw, nr = err("adb thuần")
+    dw, dh = res["size"]
+    if nf == 0 and nr == 0:
+        lines.append("⚠ Máy này không cho đọc toạ độ chạm (dumpsys). Xem ảnh chụp: dấu thập xanh (pointer location) "
+                     "phải nằm đúng giữa vòng đỏ.")
+    else:
+        if fast is not None and raw is not None and fast > 15 and raw <= 15:
+            if res.get("scrcpy"):
+                lines.append(f"❌ Đường 🚀scrcpy bấm LỆCH tới {fast:.0f}px, adb thuần thì đúng → TẮT ô 🚀scrcpy (thanh hiệu năng) "
+                             "hoặc bấm nút 'Tắt 🚀scrcpy' bên dưới, rồi chạy lại.")
+            else:
+                lines.append(f"❌ Đường bấm nhanh của ToolClick lệch tới {fast:.0f}px, adb thuần thì đúng → mở lại ToolClick rồi đo lại.")
+        elif fast is not None and fast > 15 and (raw is None or raw > 15):
+            lines.append(f"❌ Cả 2 đường đều lệch (tới {max(fast, raw or 0):.0f}px) → độ phân giải máy đổi sau khi mở kết nối. "
+                         "Bấm 'Refresh' / mở lại ToolClick, và đừng đổi độ phân giải lúc đang chạy.")
+        else:
+            lines.append(f"✅ ToolClick bấm ĐÚNG toạ độ được giao (lệch ≤ {max(fast or 0, raw or 0):.0f}px).")
+            lines.append("→ Nếu vẫn bấm trượt nút thì lệch nằm ở TOẠ ĐỘ TRONG SCRIPT (lúc ghi) hoặc màn hình game "
+                         "lúc chạy khác lúc ghi (cảnh chưa hiện, bản đồ trôi, nút đổi chỗ).")
+    if res.get("frame") and tuple(res["frame"]) != (dw, dh):
+        lines.append(f"⚠ Khung scrcpy {res['frame'][0]}x{res['frame'][1]} khác màn hình {dw}x{dh} → ảnh mẫu / màu có thể lệch.")
+    if script_res:
+        sw, sh = script_res
+        if (min(sw, sh), max(sw, sh)) != (min(dw, dh), max(dw, dh)):
+            lines.append(f"⚠ Script ghi ở {sw}x{sh} nhưng máy đang {dw}x{dh} → toạ độ được quy đổi theo tỉ lệ (dễ lệch vài px). "
+                         "Nên đặt mọi máy cùng độ phân giải với máy lúc ghi.")
+        else:
+            lines.append(f"✓ Script ghi ở {sw}x{sh} = độ phân giải máy → không phải quy đổi.")
+    if res.get("calib"):
+        c = res["calib"]
+        lines.append(f"ℹ Máy có 'hiệu chỉnh dòng máy' (ax={c.get('ax', 1):.3f} bx={c.get('bx', 0):+.3f} "
+                     f"ay={c.get('ay', 1):.3f} by={c.get('by', 0):+.3f}). Script của Coord bỏ qua nó; script khác thì vẫn cộng.")
+    return lines
+
+
 # -------------------- WebSocket --------------------
 def start_ws_server(port=8765, log_fn=None):
     """Tính năng WebSocket chưa được viết trong bản này."""
@@ -7469,6 +7591,86 @@ class App(tk.Tk):
                          f"(lúc {time.strftime('%H:%M:%S', time.localtime(time.time() + delay_sec))}): {msg}")
         self._tick_schedules(once=True)
 
+    def measure_offset_ui(self, serial):
+        """🎯 Đo độ lệch bấm: bấm thử vài điểm, đọc lại toạ độ Android nhận được → chỉ ra lệch ở đâu."""
+        nick = self.config_data.get("nicknames", {}).get(serial, serial)
+        if not messagebox.askyesno("🎯 Đo độ lệch bấm",
+                                   f"Máy {nick} sẽ bị BẤM THỬ 6 lần (giữa màn hình và 2 góc chéo).\n\n"
+                                   "Hãy để máy ở màn hình an toàn (màn hình chính / chỗ bấm không sao) "
+                                   "và DỪNG script của máy này trước.\n\nĐo luôn?"):
+            return
+        win = tk.Toplevel(self)
+        win.title(f"🎯 Đo độ lệch bấm — {nick}")
+        win.geometry("760x520")
+        out = tk.Text(win, wrap="word", font=("Consolas", 10))
+        out.pack(fill="both", expand=True, padx=6, pady=6)
+        bot = ttk.Frame(win)
+        bot.pack(fill="x", padx=6, pady=4)
+        shot_dir = os.path.join(os.path.expanduser("~"), "toolclick_do_lech")
+
+        def put(t):
+            try:
+                win.after(0, lambda: (out.insert("end", t + "\n"), out.see("end")))
+            except Exception:
+                pass
+
+        def done(res):
+            script_res = None
+            info = self.rows.get(serial) or {}
+            try:
+                fp = info["worker"].file_var.get().strip()
+                if fp and os.path.isfile(fp):
+                    with open(fp, encoding="utf-8") as f:
+                        script_res = script_res_from_lines(f.readlines()[:15])
+                    put(f"\nScript đang chọn: {os.path.basename(fp)}")
+            except Exception:
+                pass
+            put("\n===== KẾT LUẬN =====")
+            for ln in offset_verdict(res, script_res):
+                put(ln)
+            if res["shots"]:
+                put(f"\nẢnh chụp lúc bấm (vòng đỏ = chỗ định bấm, dấu thập = chỗ máy nhận): {shot_dir}")
+
+                def show():
+                    for wname, (x, y), fp in res["shots"]:
+                        try:
+                            from PIL import Image as _I, ImageDraw as _D, ImageTk as _T
+                            im = _I.open(fp).convert("RGB")
+                            sx = im.width / float(res["size"][0] or im.width)
+                            d = _D.Draw(im)
+                            r = max(12, im.width // 40)
+                            cx, cy = x * sx, y * sx
+                            d.ellipse((cx - r, cy - r, cx + r, cy + r), outline=(255, 0, 0), width=4)
+                            im.thumbnail((420, 860))
+                            tw = tk.Toplevel(win)
+                            tw.title(f"{wname} — bấm ({x},{y})")
+                            ph = _T.PhotoImage(im)
+                            lb = tk.Label(tw, image=ph)
+                            lb.image = ph
+                            lb.pack()
+                        except Exception:
+                            try:
+                                os.startfile(shot_dir)
+                            except Exception:
+                                pass
+                            return
+                win.after(0, lambda: ttk.Button(bot, text="🖼 Xem ảnh", command=show).pack(side="left", padx=4))
+            if res.get("scrcpy"):
+                def off():
+                    self.scrcpy_var.set(False)
+                    self._apply_perf()
+                    put("→ Đã tắt 🚀scrcpy. Đo lại để kiểm tra.")
+                win.after(0, lambda: ttk.Button(bot, text="Tắt 🚀scrcpy", command=off).pack(side="left", padx=4))
+
+        def work():
+            try:
+                res = measure_tap_offset(serial, put, shot_dir)
+                done(res)
+            except Exception as e:
+                put(f"Lỗi khi đo: {e}")
+        put("Đang đo... (bật 'Vị trí con trỏ' trên máy tạm thời)")
+        threading.Thread(target=work, daemon=True).start()
+
     def run_from_line_ui(self, serial):
         """Chọn lệnh số N trong script của máy → chạy từ đó (đang chạy thì nhảy tới)."""
         info = self.rows.get(serial) if hasattr(self, "rows") else None
@@ -7942,6 +8144,7 @@ class App(tk.Tk):
         ttk.Button(r3, text="🔔 Rung", command=lambda: identify_device(serial)).pack(side="left", padx=2)
         ttk.Button(r3, text="⏰ Hẹn giờ", command=lambda: self.schedule_device_ui(serial)).pack(side="left", padx=2)
         ttk.Button(r3, text="⏭ Chạy từ dòng...", command=lambda: self.run_from_line_ui(serial)).pack(side="left", padx=2)
+        ttk.Button(r3, text="🎯 Đo độ lệch bấm", command=lambda: self.measure_offset_ui(serial)).pack(side="left", padx=2)
 
         # Ghi chú
         edit_fr = ttk.LabelFrame(win, text="Ghi chú")

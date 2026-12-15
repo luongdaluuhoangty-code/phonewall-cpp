@@ -3979,6 +3979,47 @@ def find_template_at(serial, tmpl, x, y, radius, min_score, base_dir=None):
     return dx, dy, None, None, (score or 0.0)
 
 
+def _screen_rgb_at(serial, x, y, r=2):
+    """Màu trung bình ô 5x5 quanh (x, y) (toạ độ máy) trên ảnh chụp mới nhất → (R, G, B) hoặc None."""
+    data = screencap_bytes(serial, force_fresh=True)
+    if not data:
+        return None
+    dw, dh = get_screen_size(serial)
+    try:
+        if OPENCV_AVAILABLE:
+            img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+            if img is None:
+                return None
+            h, w = img.shape[:2]
+            cx, cy = int(round(x * w / float(dw or w))), int(round(y * h / float(dh or h)))
+            cx, cy = max(0, min(w - 1, cx)), max(0, min(h - 1, cy))
+            box = img[max(0, cy - r):cy + r + 1, max(0, cx - r):cx + r + 1].reshape(-1, 3)
+            b_, g_, r_ = [int(round(v)) for v in box.mean(axis=0)]
+            return r_, g_, b_
+        if True:                                       # không có OpenCV → dùng Pillow
+            import io as _io
+            from PIL import Image as _Image
+            img = _Image.open(_io.BytesIO(data)).convert("RGB")
+            w, h = img.size
+            cx, cy = int(round(x * w / float(dw or w))), int(round(y * h / float(dh or h)))
+            cx, cy = max(0, min(w - 1, cx)), max(0, min(h - 1, cy))
+            px = list(img.crop((max(0, cx - r), max(0, cy - r), min(w, cx + r + 1), min(h, cy + r + 1))).getdata())
+            n = max(1, len(px))
+            return tuple(int(round(sum(p[k] for p in px) / n)) for k in range(3))
+    except Exception:
+        return None
+    return None
+
+
+def _color_diff(rgb, hexc):
+    try:
+        c = hexc.lstrip("#")
+        r2, g2, b2 = int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16)
+    except Exception:
+        return 999
+    return max(abs(rgb[0] - r2), abs(rgb[1] - g2), abs(rgb[2] - b2))
+
+
 def _run_script_file(serial, path, delay_mul, global_rand, log_fn):
     global INCLUDE_DEPTH
     if not path or not os.path.isfile(path):
@@ -4116,6 +4157,55 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
                             nline = nline.strip()
                             if nline and not nline.startswith("#"):
                                 exec_command_on_device(serial, nline.split(), delay_mul, global_rand, log_fn, base_dir=os.path.dirname(next_script))
+
+        elif op in ("TAP_COLOR", "WAIT_TAP_COLOR") and len(tokens) >= 5:
+            # TAP_COLOR x y RRGGBB sai_số [FB]  |  WAIT_TAP_COLOR x y RRGGBB sai_số giây [FB] [lỗi.txt]
+            # Điểm (x, y) đúng màu (lệch mỗi kênh ≤ sai_số) → bấm. Do Coord Recorder xuất (chế độ MÀU → bấm).
+            col = tokens[3].lstrip("#").upper()[:6]
+            tol = int(float(tokens[4]))
+            rest = tokens[5:]
+            timeout = 0.0
+            if op == "WAIT_TAP_COLOR" and rest:
+                try:
+                    timeout = float(rest[0])
+                    rest = rest[1:]
+                except ValueError:
+                    pass
+            fb = any(t.upper() == "FB" for t in rest)
+            fail = next((t for t in rest if t.lower().endswith(".txt")), "")
+            px, py = _adapt_xy(serial, int(float(tokens[1])), int(float(tokens[2])))
+            end = time.time() + timeout
+            best, rgb = 999, None
+            stop_ev = _STOP_EVENTS.get(serial)
+            while True:
+                rgb = _screen_rgb_at(serial, px, py) or rgb
+                if rgb:
+                    dif = _color_diff(rgb, col)
+                    best = min(best, dif)
+                    if dif <= tol:
+                        tx, ty = precise_tap(serial, px, py, jitter=3)
+                        if log_fn:
+                            log_fn(serial, f"{op} đúng màu #{col} (lệch {dif}) → TAP {tx},{ty}")
+                        break
+                if time.time() >= end or (stop_ev is not None and stop_ev.is_set()):
+                    seen = f"#{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X}" if rgb else "không chụp được màn hình"
+                    msg = f"{op} ({px},{py}): đang là {seen}, cần #{col} ±{tol} (lệch nhỏ nhất {best})"
+                    if stop_ev is not None and stop_ev.is_set():
+                        break
+                    if fb:
+                        tx, ty = precise_tap(serial, px, py, jitter=3)
+                        if log_fn:
+                            log_fn(serial, msg + f" → vẫn bấm toạ độ {tx},{ty}")
+                    elif op == "WAIT_TAP_COLOR" and fail:
+                        if log_fn:
+                            log_fn(serial, msg + f" → chạy {os.path.basename(fail)}")
+                        _run_script_file(serial, _resolve_script(fail, base_dir), delay_mul, global_rand, log_fn)
+                    elif op == "WAIT_TAP_COLOR":
+                        raise ScriptStop(f"chờ {timeout:g}s — " + msg)
+                    elif log_fn:
+                        log_fn(serial, msg + " → bỏ qua")
+                    break
+                _isleep(serial, 0.4)
 
         elif op in ("TAP_IF", "WAIT_TAP_IF", "IF_IMG_AT") and len(tokens) >= 4:
             # Ảnh phải hiện ĐÚNG chỗ (quanh x,y trong bán kính r) mới bấm — lệnh do Coord Recorder xuất
@@ -5010,6 +5100,10 @@ CMD_HELP = {
     "FIND_INCLUDE": "FIND_INCLUDE ảnh a.txt [b.txt] — Thấy ảnh → chạy a.txt, không thấy → b.txt.",
     "NOTIFY_AFTER": "NOTIFY_AFTER thời_gian nội_dung — Hẹn giờ: sau khoảng thời gian đó sẽ báo về điện thoại/Telegram.",
     "NOTIFY": "NOTIFY nội_dung — Gửi thông báo ngay (Telegram).",
+    "TAP_COLOR": "TAP_COLOR x y màu sai_số [FB] — Chụp màn hình, màu quanh (x, y) đúng màu đã lưu (lệch ≤ sai_số) → bấm.\n"
+                 "Sai màu → bỏ qua (có FB thì vẫn bấm theo toạ độ).",
+    "WAIT_TAP_COLOR": "WAIT_TAP_COLOR x y màu sai_số giây [FB] [lỗi.txt] — Chờ tối đa 'giây' tới khi điểm (x, y) đúng màu rồi bấm.\n"
+                      "Hết giờ: có FB → bấm theo toạ độ; có lỗi.txt → chạy file đó; không có → DỪNG script.",
     "PIXEL_IF": "PIXEL_IF x y màu sai_số a.txt — Điểm (x, y) đúng màu → chạy a.txt.\n⚠ ToolClick CHƯA hỗ trợ (bỏ qua).",
     "LOOP": "LOOP n — Lặp các lệnh tới END_LOOP n lần.\n⚠ ToolClick chưa hiểu: bỏ tick 'Xuất LOOP dạng lệnh LOOP/END_LOOP' để Coord tự trải ra.",
     "END_LOOP": "END_LOOP — Kết thúc khối LOOP.",

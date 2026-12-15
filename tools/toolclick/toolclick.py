@@ -3996,6 +3996,16 @@ def _run_script_file(serial, path, delay_mul, global_rand, log_fn):
     finally:
         INCLUDE_DEPTH -= 1
 
+_STOP_EVENTS = {}   # serial -> threading.Event của worker (để SLEEP dài bấm Stop là dừng ngay)
+
+def _isleep(serial, sec):
+    """time.sleep nhưng thoát ngay khi worker của máy bị Stop."""
+    ev = _STOP_EVENTS.get(serial)
+    if ev is None:
+        time.sleep(sec)
+    else:
+        ev.wait(max(0.0, sec))
+
 def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), log_fn=None, base_dir=None):
     """Thực thi lệnh trên thiết bị."""
     global INCLUDE_DEPTH
@@ -4380,8 +4390,10 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
             log_ok(f"scroll {direction}")
 
         elif op in ("SLEEP", "DELAY", "WAIT") and len(tokens) >= 2:
-            ms = int(int(tokens[1]) * delay_mul)
-            time.sleep(ms / 1000.0)
+            ms = int(float(tokens[1]) * delay_mul)
+            if ms >= 60000 and log_fn:
+                log_fn(serial, f"SLEEP {ms // 60000} phút {ms % 60000 // 1000} giây...")
+            _isleep(serial, ms / 1000.0)
             slept_ms += ms
             if log_fn: log_fn(serial, f"DELAY {ms}ms")
 
@@ -4389,13 +4401,13 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
             mn, mx = float(tokens[1]), float(tokens[2])
             if mn > mx: mn, mx = mx, mn
             sec = random.uniform(mn, mx) * delay_mul
-            time.sleep(sec)
+            _isleep(serial, sec)
             slept_ms += int(sec * 1000)
             if log_fn: log_fn(serial, f"WAIT_R_S {sec:.2f}s")
 
         elif op in ("WAIT_S", "SLEEP_S") and len(tokens) >= 2:
             sec = float(tokens[1]) * delay_mul
-            time.sleep(sec)
+            _isleep(serial, sec)
             slept_ms += int(sec * 1000)
             if log_fn: log_fn(serial, f"WAIT_S {sec:.2f}s")
 
@@ -4728,6 +4740,7 @@ class DeviceWorker:
         self.start_line = 1        # chạy từ lệnh số mấy (chỉ lượt đầu; Loop quay lại từ lệnh 1)
         self.cur_line = 0          # lệnh đang chạy (đếm như danh sách lệnh của Coord: bỏ dòng trống / #)
         self._jump = None          # đang chạy mà muốn nhảy sang lệnh khác
+        self.end_reason = ""       # lý do lần chạy gần nhất kết thúc (hiện trong cửa sổ Chạy từ dòng)
 
     def start_from(self, n):
         """Chạy script từ lệnh số n. Đang chạy thì nhảy ngay sau khi lệnh hiện tại xong."""
@@ -4778,8 +4791,11 @@ class DeviceWorker:
         
         path = self.file_var.get().strip()
         if not path or not os.path.isfile(path):
-            self.log(self.serial, f"Không có file")
+            self.end_reason = f"Không tìm thấy file: {path or '(chưa chọn)'}"
+            self.log(self.serial, "Không có file: " + (path or "(chưa chọn file cho máy này)"))
             return
+        self.end_reason = ""
+        _STOP_EVENTS[self.serial] = self._stop
         
         self._stop.clear()
         self._thread = threading.Thread(target=self._run, daemon=True)
@@ -4827,6 +4843,7 @@ class DeviceWorker:
                 if not is_device_connected(self.serial):
                     self.log(self.serial, "[CONN] Kiểm tra kết nối...")
                     if not ensure_device_connected(self.serial, self.log, max_wait=3):
+                        self.end_reason = "Mất kết nối ADB"
                         self.log(self.serial, "[CONN] Mất kết nối. Dừng.")
                         break
 
@@ -4888,6 +4905,7 @@ class DeviceWorker:
                         # Quick check every few commands
                         if consecutive_fail > 3:
                             if not is_device_connected(self.serial):
+                                self.end_reason = "Máy mất kết nối ADB"
                                 break
                             consecutive_fail = 0
                         line = raw.strip()
@@ -4920,6 +4938,7 @@ class DeviceWorker:
                             )
                             consecutive_fail = 0
                         except ScriptStop as e:
+                            self.end_reason = f"Lệnh {k}: {e}"
                             self.log(self.serial, f"⛔ DỪNG script: {e}")
                             if self.app_ref:
                                 self.app_ref.notify_master(self.serial, f"Dừng script: {e}")
@@ -4931,20 +4950,24 @@ class DeviceWorker:
                             break
                         except Exception as e:
                             consecutive_fail += 1
-                            self.log(self.serial, f"[WARN] Command failed ({consecutive_fail}): {e}")
+                            self.log(self.serial, f"[WARN] Lệnh {k} lỗi ({consecutive_fail}): {line[:50]} → {e}")
                             if consecutive_fail >= 5:
+                                self.end_reason = f"5 lệnh lỗi liên tiếp, lệnh {k}: {e}"
                                 self.log(self.serial, "[CONN] Too many failures, checking connection...")
                                 break
                 if not loop:
                     break
             except Exception as e:
+                self.end_reason = f"Lỗi đọc/chạy file: {e}"
                 self.log(self.serial, f"[ERROR] While running: {e}")
                 consecutive_fail += 1
                 if consecutive_fail >= 3:
                     break
                 time.sleep(2)
         self.status_var.set("Idle")
-        self.log(self.serial, "Worker stopped.")
+        if not self.end_reason:
+            self.end_reason = ("Bấm Stop" if self._stop.is_set() else "Chạy hết script") + f" (lệnh {self.cur_line})"
+        self.log(self.serial, f"Worker stopped — {self.end_reason}")
         if self.app_ref:
             self.app_ref.notify_master(self.serial, "Đã dừng script")
 
@@ -7264,7 +7287,7 @@ class App(tk.Tk):
         ent = ttk.Entry(bot, textvariable=num, width=6)
         ent.pack(side="left", padx=4)
         state = tk.StringVar()
-        ttk.Label(bot, textvariable=state, foreground="#27ae60").pack(side="right")
+        ttk.Label(win, textvariable=state, foreground="#c0392b", wraplength=600).pack(side="bottom", anchor="w", padx=8)
 
         def pick(e=None):
             sel = lb.curselection()
@@ -7293,7 +7316,8 @@ class App(tk.Tk):
             if not win.winfo_exists():
                 return
             n = worker.cur_line if worker.is_running() else 0
-            state.set(f"Đang chạy lệnh {n}" if n else "Không chạy")
+            state.set(f"Đang chạy lệnh {n}" if n else
+                      ("Không chạy — " + worker.end_reason)[:90] if worker.end_reason else "Không chạy")
             for i in range(lb.size()):
                 want = "#c8f7c5" if i + 1 == n else ""
                 if lb.itemcget(i, "background") != want:

@@ -3026,10 +3026,11 @@ def _adapt_xy(serial, x, y):
         x, y = x * dw / float(src[0]), y * dh / float(src[1])
     elif getattr(_TL, "src", None) is None and _AUTO_SCALE and (dw, dh) != _SOURCE_RES:
         x, y = scale_between_devices(x, y, _SOURCE_RES, (dw, dh))
-    try:
-        x, y = apply_calib(serial, x, y, dw, dh)      # bù lệch riêng của dòng máy (S9 / S9+ / Note 8...)
-    except Exception:
-        pass
+    if not getattr(_TL, "no_calib", False):           # script của Coord: toạ độ đã đúng, không bù thêm
+        try:
+            x, y = apply_calib(serial, x, y, dw, dh)  # bù lệch riêng của dòng máy (S9 / S9+ / Note 8...)
+        except Exception:
+            pass
     return max(0, min(dw - 1, int(round(x)))), max(0, min(dh - 1, int(round(y))))
 
 def _template_ratio(serial):
@@ -4205,7 +4206,11 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
             if pairs:
                 rx, ry = random.choice(pairs)
                 rx, ry = scale_coord_device(serial, rx, ry)
-                human_tap(serial, rx, ry, log_fn)
+                # các điểm đã lệch ngẫu nhiên sẵn → bấm gọn đúng điểm, KHÔNG lệch thêm / rê như human_tap
+                # (human_tap lệch thêm tới 30px + DOWN/MOVE/UP → game hiểu là kéo, bấm trượt)
+                rx, ry = precise_tap(serial, rx, ry, jitter=0)
+                if log_fn:
+                    log_fn(serial, f"TAP {rx},{ry}")
                 log_ok(f"random from {len(pairs)} pts → ({rx},{ry})")
             else:
                 if log_fn: log_fn(serial, "[WARN] TAP_RANDOM_POINTS no valid points")
@@ -4877,6 +4882,9 @@ class DeviceWorker:
                 self.log(self.serial, f"[RUN] {len(lines)} dòng")
                 src_res = script_res_from_lines(lines)
                 set_script_res(src_res)
+                _TL.no_calib = any("Coordinate Recorder" in ln for ln in lines[:5])
+                if _TL.no_calib and calib_for(self.serial):
+                    self.log(self.serial, "[SCALE] Script của Coord → bỏ qua 'hiệu chỉnh dòng máy' (bấm đúng toạ độ Coord)")
                 # độ phân giải có thể vừa bị tool khác đổi (View Phone) → không dùng số nhớ cũ
                 dw, dh, changed = refresh_display(self.serial)
                 if changed:

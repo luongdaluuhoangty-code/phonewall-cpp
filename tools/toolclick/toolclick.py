@@ -3197,7 +3197,58 @@ def find_with_vision_model(serial, template_path, min_score=0.6, base_dir=None):
     # Hiện tại dùng template matching đã tối ưu làm baseline
     return find_template_on_screen(serial, template_path, min_score, base_dir=base_dir)
 
-def find_template_on_screen(serial, template_path, min_score=0.6, scale_min=0.8, scale_max=1.25, num_scales=7, base_dir=None):
+def _mask_path(path):
+    """Mặt nạ của ảnh mẫu: cùng tên + '.mask.png' (trắng = so, đen = bỏ qua phần hình động)."""
+    return os.path.splitext(path)[0] + ".mask.png"
+
+
+_MASK_CACHE = {}
+
+
+def _get_mask(path, shape):
+    """Mặt nạ đã thu về đúng cỡ ảnh mẫu (h, w) hoặc None (không có / còn quá ít phần đứng yên)."""
+    if not OPENCV_AVAILABLE or not path:
+        return None
+    mp = _mask_path(path)
+    try:
+        mt = os.path.getmtime(mp)
+    except OSError:
+        return None
+    key = (mp, mt, tuple(shape[:2]))
+    m = _MASK_CACHE.get(key)
+    if m is None:
+        try:
+            m0 = cv2.imdecode(np.fromfile(mp, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+        except Exception:
+            m0 = None
+        if m0 is None:
+            return None
+        m = cv2.resize(m0, (int(shape[1]), int(shape[0])), interpolation=cv2.INTER_NEAREST)
+        m = np.where(m > 127, 255, 0).astype(np.uint8)
+        if len(_MASK_CACHE) > 300:
+            _MASK_CACHE.clear()
+        _MASK_CACHE[key] = m
+    return m if (m > 0).mean() >= 0.15 else None
+
+
+def _match_one(screen, t, mask=None):
+    """cv2.matchTemplate (có mặt nạ nếu có) → (điểm, vị trí)."""
+    if mask is not None and mask.shape == t.shape:
+        try:
+            res = cv2.matchTemplate(screen, t, cv2.TM_CCOEFF_NORMED, mask=mask)
+            res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
+            _, mv, _, ml = cv2.minMaxLoc(res)
+            return min(1.0, float(mv)), ml
+        except Exception:
+            pass                                       # OpenCV cũ không hỗ trợ → so không mặt nạ
+    res = cv2.matchTemplate(screen, t, cv2.TM_CCOEFF_NORMED)
+    res = np.nan_to_num(res, nan=-1.0, posinf=-1.0, neginf=-1.0)
+    _, mv, _, ml = cv2.minMaxLoc(res)
+    return float(mv), ml
+
+
+def find_template_on_screen(serial, template_path, min_score=0.6, scale_min=0.8, scale_max=1.25, num_scales=7, base_dir=None,
+                            fresh=False):
     """Fast template matching. Returns (cx, cy, score, tw, th) or (None, None, best_score, None, None)"""
     template_path = resolve_template_path(template_path, base_dir)
     if not PIL_AVAILABLE and not OPENCV_AVAILABLE:
@@ -3211,13 +3262,14 @@ def find_template_on_screen(serial, template_path, min_score=0.6, scale_min=0.8,
     if arr is not None:
         screen = _get_screen_gray_arr(serial, arr, factor)
     else:
-        raw = screencap_bytes(serial)
+        raw = screencap_bytes(serial, force_fresh=fresh)
         if not raw:
             return None, None, 0.0, None, None
         screen = _get_screen_gray(serial, raw, factor)
     tmpl = _get_template_gray(template_path, factor * _template_ratio(serial))
     if screen is None or tmpl is None:
         return None, None, 0.0, None, None
+    tmask = _get_mask(template_path, tmpl.shape)
 
     # Chỉ tìm trong vùng REGION (nếu có)
     ox = oy = 0
@@ -3238,21 +3290,22 @@ def find_template_on_screen(serial, template_path, min_score=0.6, scale_min=0.8,
     scales = [1.0] if fast else np.linspace(scale_min, scale_max, max(1, num_scales))
     with _MATCH_SEM:
         for sc in scales:
+            m = tmask
             if abs(sc - 1.0) < 1e-3:
                 t = tmpl
             else:
                 tw_, th_ = max(1, int(tmpl.shape[1] * sc)), max(1, int(tmpl.shape[0] * sc))
                 if OPENCV_AVAILABLE:
                     t = cv2.resize(tmpl, (tw_, th_), interpolation=cv2.INTER_AREA)
+                    if tmask is not None:
+                        m = cv2.resize(tmask, (tw_, th_), interpolation=cv2.INTER_NEAREST)
                 else:
                     t = np.array(Image.fromarray(tmpl).resize((tw_, th_)), dtype=np.uint8)
             th, tw = t.shape[0], t.shape[1]
             if th > screen.shape[0] or tw > screen.shape[1]:
                 continue
             if OPENCV_AVAILABLE:
-                res = cv2.matchTemplate(screen, t, cv2.TM_CCOEFF_NORMED)
-                _, max_val, _, max_loc = cv2.minMaxLoc(res)
-                score, loc = float(max_val), max_loc
+                score, loc = _match_one(screen, t, m)
             else:
                 score, loc = _numpy_match(t, screen)
                 if score is None:
@@ -3934,6 +3987,10 @@ def _parse_at_tokens(tokens):
         elif t.upper().startswith("OFF="):           # ảnh mẫu nằm lệch khỏi điểm chạm (Coord né hình động)
             ox, oy = t[4:].split(",")
             a["off"] = (int(float(ox)), int(float(oy)))
+        elif t.upper() == "STILL":                   # chờ vùng quanh nút đứng yên rồi mới tìm
+            a["still"] = True
+        elif t.upper().startswith("LEAD="):          # vật đang chạy: bấm đón đầu sau LEAD mili-giây
+            a["lead"] = max(0, int(float(t[5:])))
         elif t.upper().startswith("COL="):           # HOẶC điểm chạm đúng màu này cũng bấm
             cv_ = t[4:].split(",")
             a["col"] = (cv_[0].lstrip("#").upper()[:6], int(float(cv_[1])) if len(cv_) > 1 else 30)
@@ -3975,7 +4032,7 @@ def precise_tap(serial, x, y, jitter=None):
     return tx, ty
 
 
-def find_template_at(serial, tmpl, x, y, radius, min_score, base_dir=None):
+def find_template_at(serial, tmpl, x, y, radius, min_score, base_dir=None, fresh=False):
     """Tìm ảnh CHỈ quanh toạ độ (x, y) của script (giống Coord Recorder).
     Trả về (dx, dy, fx, fy, score): dx,dy = điểm script đã quy đổi sang máy; fx,fy = tâm ảnh tìm thấy (None nếu không thấy)."""
     path = resolve_template_path(tmpl, base_dir)
@@ -3993,7 +4050,8 @@ def find_template_at(serial, tmpl, x, y, radius, min_score, base_dir=None):
     _SEARCH_REGION[serial] = (int(dx - tw / 2 - rr), int(dy - th / 2 - rr),
                               int(dx + tw / 2 + rr) + 1, int(dy + th / 2 + rr) + 1)
     try:
-        cx, cy, score, _, _ = find_template_on_screen(serial, path, min_score, 1.0, 1.0, 1, base_dir=base_dir)
+        cx, cy, score, _, _ = find_template_on_screen(serial, path, min_score, 1.0, 1.0, 1, base_dir=base_dir,
+                                                      fresh=fresh)
     finally:
         if old is None:
             _SEARCH_REGION.pop(serial, None)
@@ -4034,6 +4092,96 @@ def _screen_rgb_at(serial, x, y, r=2):
     except Exception:
         return None
     return None
+
+
+def _gray_now(serial, factor=0.5):
+    """Ảnh xám mới nhất (thu nhỏ) + hệ số đổi toạ độ máy → ảnh: (ảnh, s, thời điểm) hoặc (None, 0, 0)."""
+    if not OPENCV_AVAILABLE:
+        return None, 0, 0
+    arr = _scrcpy_frame(serial)
+    if arr is None:
+        raw = screencap_bytes(serial, force_fresh=True)
+        if not raw:
+            return None, 0, 0
+        arr = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR)
+        if arr is None:
+            return None, 0, 0
+    t = time.time()
+    g = cv2.cvtColor(arr, cv2.COLOR_BGR2GRAY)
+    g = cv2.resize(g, None, fx=factor, fy=factor, interpolation=cv2.INTER_AREA)
+    dw, _ = get_screen_size(serial)
+    return g, g.shape[1] / float(dw or g.shape[1]), t
+
+
+def _crop_xy(g, s, x, y, r):
+    """Cắt vùng tròn-vuông bán kính r (toạ độ máy) quanh (x, y); r <= 0 = cả màn hình → (ảnh, x1, y1)."""
+    if r <= 0:
+        return g, 0, 0
+    h, w = g.shape[:2]
+    x1, y1 = max(0, int((x - r) * s)), max(0, int((y - r) * s))
+    x2, y2 = min(w, int((x + r) * s) + 1), min(h, int((y + r) * s) + 1)
+    return g[y1:y2, x1:x2], x1, y1
+
+
+def wait_still(serial, x, y, r, timeout=5.0, thr=0.1, still_s=0.5):
+    """Chờ vùng quanh (x, y) (r = 0: cả màn hình) đứng yên ≥ still_s giây.
+    thr = % điểm ảnh được phép đổi giữa 2 khung. → (đứng yên?, % đổi cuối, số giây đã chờ)."""
+    if not OPENCV_AVAILABLE:
+        return True, 0.0, 0.0
+    t0 = time.time()
+    prev, since, diff = None, None, 999.0
+    stop_ev = _STOP_EVENTS.get(serial)
+    while True:
+        g, s, t = _gray_now(serial, 0.25)
+        if g is not None:
+            c, _, _ = _crop_xy(g, s, x, y, r)
+            if prev is not None and prev.shape == c.shape and c.size:
+                diff = float((cv2.absdiff(prev, c) > 20).mean() * 100.0)
+                if diff < thr:
+                    since = since or t
+                    if t - since >= still_s:
+                        return True, diff, time.time() - t0
+                else:
+                    since = None
+            prev = c
+        if time.time() - t0 >= timeout or (stop_ev is not None and stop_ev.is_set()):
+            return False, diff, time.time() - t0
+        _isleep(serial, 0.1)
+
+
+def find_motion(serial, x, y, r, min_area=150):
+    """Vật đang chuyển động trong vùng quanh (x, y): so 2 khung cách ~0.1 giây.
+    → (cx, cy, diện tích, thời điểm) theo toạ độ máy, hoặc None."""
+    if not OPENCV_AVAILABLE:
+        return None
+    g1, s, t1 = _gray_now(serial, 0.5)
+    if g1 is None:
+        return None
+    time.sleep(0.1)
+    g2, s2, t2 = _gray_now(serial, 0.5)
+    if g2 is None or g2.shape != g1.shape:
+        return None
+    c1, x1, y1 = _crop_xy(g1, s, x, y, r)
+    c2, _, _ = _crop_xy(g2, s, x, y, r)
+    if not c1.size or c1.shape != c2.shape:
+        return None
+    d = cv2.absdiff(c1, c2)
+    d = cv2.GaussianBlur(d, (5, 5), 0)
+    _, bw = cv2.threshold(d, 25, 255, cv2.THRESH_BINARY)
+    bw = cv2.dilate(bw, None, iterations=2)
+    cnts = cv2.findContours(bw, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)[-2]
+    best = None
+    for c in cnts:
+        a = cv2.contourArea(c)
+        if a >= min_area * s * s and (best is None or a > best[0]):
+            best = (a, c)
+    if best is None:
+        return None
+    mo = cv2.moments(best[1])
+    if not mo["m00"]:
+        return None
+    cx, cy = mo["m10"] / mo["m00"] + x1, mo["m01"] / mo["m00"] + y1
+    return int(cx / s), int(cy / s), int(best[0] / (s * s)), t2
 
 
 def _color_diff(rgb, hexc):
@@ -4183,6 +4331,76 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
                             if nline and not nline.startswith("#"):
                                 exec_command_on_device(serial, nline.split(), delay_mul, global_rand, log_fn, base_dir=os.path.dirname(next_script))
 
+        elif op == "WAIT_STILL" and len(tokens) >= 4:
+            # WAIT_STILL x y r [giây=5] [ngưỡng=0.1 (% điểm ảnh đổi)] — chờ vùng quanh (x, y) hết chuyển động (r = 0: cả màn hình)
+            nums = [float(t_) for t_ in tokens[1:] if re.match(r"^-?[\d.]+$", t_)]
+            x_, y_ = _adapt_xy(serial, int(nums[0]), int(nums[1]))
+            src = _script_src(serial)
+            k_ = (get_screen_size(serial)[0] / float(src[0])) if src else 1.0
+            r_ = nums[2] * k_ if len(nums) > 2 else 0
+            to_ = nums[3] if len(nums) > 3 else 5.0
+            thr = nums[4] if len(nums) > 4 else 0.1
+            ok_s, d_s, w_s = wait_still(serial, x_, y_, r_, timeout=to_ * delay_mul, thr=thr)
+            slept_ms += int(w_s * 1000)
+            if log_fn:
+                log_fn(serial, f"WAIT_STILL {'đứng yên' if ok_s else f'hết {to_:g}s vẫn còn động ({d_s:.1f}% điểm ảnh đổi) → chạy tiếp'}"
+                               f" sau {w_s:.1f}s")
+
+        elif op == "TAP_MOTION" and len(tokens) >= 4:
+            # TAP_MOTION x y r [giây=5] [diện_tích=150] [LEAD=ms] [FB] [lỗi.txt] — bấm vào vật ĐANG CHUYỂN ĐỘNG quanh (x, y)
+            nums, lead, fb, fail = [], 0, False, ""
+            for t_ in tokens[1:]:
+                if t_.upper().startswith("LEAD="):
+                    lead = max(0, int(float(t_[5:])))
+                elif t_.upper() == "FB":
+                    fb = True
+                elif t_.lower().endswith(".txt"):
+                    fail = t_
+                else:
+                    try:
+                        nums.append(float(t_))
+                    except ValueError:
+                        pass
+            x_, y_ = _adapt_xy(serial, int(nums[0]), int(nums[1]))
+            src = _script_src(serial)
+            k_ = (get_screen_size(serial)[0] / float(src[0])) if src else 1.0
+            r_ = (nums[2] if len(nums) > 2 else 200) * k_
+            to_ = nums[3] if len(nums) > 3 else 5.0
+            area = (nums[4] if len(nums) > 4 else 150) * k_ * k_
+            end = time.time() + to_
+            stop_ev = _STOP_EVENTS.get(serial)
+            m1 = None
+            while True:
+                m1 = find_motion(serial, x_, y_, r_, area)
+                if m1 or time.time() >= end or (stop_ev is not None and stop_ev.is_set()):
+                    break
+                _isleep(serial, 0.1)
+            if stop_ev is not None and stop_ev.is_set():
+                return slept_ms
+            if m1:
+                cx_, cy_ = m1[0], m1[1]
+                lead_txt = ""
+                if lead:
+                    m2 = find_motion(serial, x_, y_, r_, area)
+                    if m2 and m2[3] > m1[3]:
+                        vx, vy = (m2[0] - m1[0]) / (m2[3] - m1[3]), (m2[1] - m1[1]) / (m2[3] - m1[3])
+                        cx_, cy_ = int(m2[0] + vx * lead / 1000.0), int(m2[1] + vy * lead / 1000.0)
+                        lead_txt = f" (đón đầu {lead}ms, tốc độ {vx:+.0f},{vy:+.0f} px/s)"
+                w_, h_ = get_screen_size(serial)
+                tx, ty = precise_tap(serial, max(0, min(w_ - 1, cx_)), max(0, min(h_ - 1, cy_)), jitter=0)
+                if log_fn:
+                    log_fn(serial, f"TAP_MOTION: vật động ~{m1[2]}px² → chạm ({tx},{ty}){lead_txt}")
+            elif fb:
+                tx, ty = precise_tap(serial, x_, y_)
+                if log_fn:
+                    log_fn(serial, f"TAP_MOTION: {to_:g}s không thấy gì chuyển động → vẫn bấm toạ độ ({tx},{ty})")
+            elif fail:
+                if log_fn:
+                    log_fn(serial, f"TAP_MOTION: {to_:g}s không thấy gì chuyển động → chạy {os.path.basename(fail)}")
+                _run_script_file(serial, _resolve_script(fail, base_dir), delay_mul, global_rand, log_fn)
+            elif log_fn:
+                log_fn(serial, f"TAP_MOTION: {to_:g}s không thấy gì chuyển động quanh ({x_},{y_}) → bỏ qua")
+
         elif op in ("TAP_COLOR", "WAIT_TAP_COLOR") and len(tokens) >= 5:
             # TAP_COLOR x y RRGGBB sai_số [FB]  |  WAIT_TAP_COLOR x y RRGGBB sai_số giây [FB] [lỗi.txt]
             # Điểm (x, y) đúng màu (lệch mỗi kênh ≤ sai_số) → bấm. Do Coord Recorder xuất (chế độ MÀU → bấm).
@@ -4235,7 +4453,9 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
         elif op in ("TAP_IF", "WAIT_TAP_IF", "IF_IMG_AT") and len(tokens) >= 4:
             # Ảnh phải hiện ĐÚNG chỗ (quanh x,y trong bán kính r) mới bấm — lệnh do Coord Recorder xuất
             a = _parse_at_tokens(tokens)
-            name = os.path.basename(a["tpl"])
+            tpls = [t_ for t_ in a["tpl"].split("|") if t_]    # nhiều ảnh cho 1 nút: a.png|b.png
+            a["tpl"] = tpls[0]
+            name = os.path.basename(a["tpl"]) + (f" (+{len(tpls) - 1} ảnh)" if len(tpls) > 1 else "")
             ox, oy = a["off"]
             px, py = _adapt_xy(serial, a["x"], a["y"])          # điểm chạm trên máy
             sx_, sy_ = a["x"] + ox, a["y"] + oy                 # tâm ảnh mẫu (toạ độ script)
@@ -4247,9 +4467,38 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
             col = a.get("col")
             col_best, col_seen = 999, None
             stop_ev = _STOP_EVENTS.get(serial)
+
+            used = [os.path.basename(tpls[0])]
+
+            def find_any(fresh=False):
+                """Thử lần lượt các ảnh của nút → (dx, dy, fx, fy, score) — fx None nếu không ảnh nào khớp."""
+                r0 = None
+                for k_, tp_ in enumerate(tpls):
+                    try:
+                        r_ = find_template_at(serial, tp_, sx_, sy_, a["radius"], a["min_score"],
+                                              base_dir=base_dir, fresh=fresh)
+                    except FileNotFoundError:
+                        if k_ == 0:
+                            raise
+                        continue
+                    if r_[2] is not None:
+                        used[0] = os.path.basename(tp_)
+                        return r_
+                    if r0 is None or (r_[4] or 0) > (r0[4] or 0):
+                        r0 = r_
+                return r0
+
+            if a.get("still"):                         # chờ hiệu ứng / chuyển cảnh dừng rồi mới tìm
+                k_ = (get_screen_size(serial)[0] / float(_script_src(serial)[0])) if _script_src(serial) else 1.0
+                ok_s, d_s, w_s = wait_still(serial, px + ox * k_, py + oy * k_, a["radius"] * k_ + 60,
+                                            timeout=max(3.0, min(8.0, timeout or 3.0)))
+                if log_fn:
+                    log_fn(serial, f"{op}: {'màn hình đứng yên' if ok_s else 'chờ đứng yên quá lâu (vẫn tìm tiếp)'} "
+                                   f"sau {w_s:.1f}s ({d_s:.1f}% đổi)")
+            tries = 0
             while True:
-                dx, dy, fx, fy, score = find_template_at(serial, a["tpl"], sx_, sy_, a["radius"],
-                                                         a["min_score"], base_dir=base_dir)
+                dx, dy, fx, fy, score = find_any(fresh=tries > 0)
+                tries += 1
                 best = max(best, score or 0.0)
                 if fx is not None:
                     hit = (dx, dy, fx, fy, score)
@@ -4263,7 +4512,14 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
                         if dif <= col[1]:
                             col_hit = dif
                             break
-                if timeout <= 0 or time.time() - start >= timeout or (stop_ev is not None and stop_ev.is_set()):
+                if stop_ev is not None and stop_ev.is_set():
+                    break
+                if timeout <= 0:                       # TAP_IF: thử 3 khung hình liên tiếp (hiệu ứng nhấp nháy)
+                    if tries >= 3:
+                        break
+                    _isleep(serial, 0.15)
+                    continue
+                if time.time() - start >= timeout:
                     break
                 _isleep(serial, 0.4)
             if stop_ev is not None and stop_ev.is_set() and not hit and col_hit is None:
@@ -4282,9 +4538,24 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
                     _run_script_file(serial, _resolve_script(target, base_dir), delay_mul, global_rand, log_fn)
             elif hit:
                 dx, dy, fx, fy, score = hit
+                lead_txt = ""
+                if a.get("lead") and not a["exact"]:   # vật đang chạy → đo vận tốc qua khung sau, bấm đón đầu
+                    t1 = time.time()
+                    time.sleep(0.1)
+                    h2 = find_any(fresh=True)
+                    if h2 and h2[2] is not None:
+                        t2 = time.time()
+                        vx, vy = (h2[2] - fx) / (t2 - t1), (h2[3] - fy) / (t2 - t1)
+                        fx, fy = h2[2], h2[3]
+                        if abs(vx) + abs(vy) > 20:     # > 20 px/giây mới coi là đang chạy
+                            lt = a["lead"] / 1000.0
+                            fx, fy = int(fx + vx * lt), int(fy + vy * lt)
+                            lead_txt = f" (đón đầu {a['lead']}ms, tốc độ {vx:+.0f},{vy:+.0f} px/s)"
                 tx, ty = (px, py) if a["exact"] else (fx - (dx - px), fy - (dy - py))
-                tx, ty = precise_tap(serial, tx, ty)
-                if log_fn: log_fn(serial, f"{op}: thấy {name} điểm {score:.3f} → chạm ({tx},{ty})")
+                w_, h_ = get_screen_size(serial)
+                tx, ty = max(0, min(w_ - 1, tx)), max(0, min(h_ - 1, ty))
+                tx, ty = precise_tap(serial, tx, ty, jitter=0 if a.get("lead") else None)
+                if log_fn: log_fn(serial, f"{op}: thấy {used[0]} điểm {score:.3f} → chạm ({tx},{ty}){lead_txt}")
                 log_ok(f"({tx},{ty}) score={score:.3f}")
             elif col_hit is not None:
                 tx, ty = precise_tap(serial, px, py, jitter=3)
@@ -5134,7 +5405,8 @@ CMD_HELP = {
     "TEXT": "TEXT nội_dung — Gõ chữ vào ô đang chọn (dấu _ = khoảng trắng).",
     "KEY": "KEY mã — Bấm phím Android: 4 = Back, 3 = Home, 187 = Đa nhiệm, 66 = Enter.",
     "TAP_IF": "TAP_IF ảnh x y r điểm [XY] [OFF=dx,dy] [COL=màu,sai_số] [FB] — Chụp màn hình, tìm ảnh quanh (x, y) trong bán kính r.\n"
-              "Có COL: thấy ảnh HOẶC (x, y) đúng màu là bấm.\n"
+              "Có COL: thấy ảnh HOẶC (x, y) đúng màu là bấm. Ảnh có thể là a.png|b.png (nhiều trạng thái).\n"
+              "STILL: chờ đứng yên rồi mới tìm. LEAD=ms: vật đang chạy → bấm đón đầu. Ảnh có file .mask.png thì bỏ qua phần động.\n"
               "Thấy → bấm. Không thấy → bỏ qua (có FB thì vẫn bấm theo toạ độ).\n"
               "XY = bấm đúng toạ độ ghi; OFF = ảnh lệch so với điểm bấm.",
     "WAIT_TAP_IF": "WAIT_TAP_IF ảnh x y giây r điểm [XY] [OFF] [FB] [lỗi.txt] — Chờ tối đa 'giây' cho tới khi thấy ảnh quanh (x, y) rồi bấm.\n"
@@ -5154,6 +5426,10 @@ CMD_HELP = {
                  "Sai màu → bỏ qua (có FB thì vẫn bấm theo toạ độ).",
     "WAIT_TAP_COLOR": "WAIT_TAP_COLOR x y màu sai_số giây [FB] [lỗi.txt] — Chờ tối đa 'giây' tới khi điểm (x, y) đúng màu rồi bấm.\n"
                       "Hết giờ: có FB → bấm theo toạ độ; có lỗi.txt → chạy file đó; không có → DỪNG script.",
+    "WAIT_STILL": "WAIT_STILL x y r [giây] [ngưỡng %] — Chờ vùng quanh (x, y) hết chuyển động (r = 0: cả màn hình) rồi mới chạy tiếp.\n"
+                  "Dùng sau chuyển cảnh / hiệu ứng nhận thưởng thay cho SLEEP đoán mò. Hết giờ vẫn chạy tiếp.",
+    "TAP_MOTION": "TAP_MOTION x y r [giây] [diện_tích] [LEAD=ms] [FB] — Bấm vào vật ĐANG CHUYỂN ĐỘNG trong vùng quanh (x, y).\n"
+                  "LEAD = bấm đón đầu (vật chạy tới đâu sau LEAD ms). Không thấy gì động → bỏ qua (FB: bấm toạ độ).",
     "PIXEL_IF": "PIXEL_IF x y màu sai_số a.txt — Điểm (x, y) đúng màu → chạy a.txt.\n⚠ ToolClick CHƯA hỗ trợ (bỏ qua).",
     "LOOP": "LOOP n — Lặp các lệnh tới END_LOOP n lần.\n⚠ ToolClick chưa hiểu: bỏ tick 'Xuất LOOP dạng lệnh LOOP/END_LOOP' để Coord tự trải ra.",
     "END_LOOP": "END_LOOP — Kết thúc khối LOOP.",

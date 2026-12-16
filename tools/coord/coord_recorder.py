@@ -4172,21 +4172,34 @@ class RecorderApp(tk.Tk):
         if self.original_img is None:
             messagebox.showwarning("Chưa có ảnh", "Hãy chụp màn hình trước.")
             return
-        path, min_score = None, 0.65
+        path, min_score, tres = None, 0.65, None
         idx = self._sel_actions()
         if idx:
             a = self.actions[idx[0]]
             if a.get("type") in IMAGE_TYPES and a.get("path"):
                 path, min_score = a["path"], float(a.get("min_score", 0.65))
+                tres = a.get("tpl_res") or a.get("res")
         if not path or not os.path.isfile(path):
             path = self._ask_image("Chọn ảnh template để thử")
             if not path:
                 return
-        r = match_template(self.original_img, path)
+        sw = self.original_img.size[0]
+        k0 = sw / float(tres[0]) if tres and tres[0] else 1.0
+        # Thử đúng tỉ lệ lúc cắt ảnh trước, rồi dò thêm vài tỉ lệ (máy đổi độ phân giải / DPI)
+        best, best_k = None, k0
+        for k in [k0] + [k0 * f for f in (0.75, 0.8, 0.9, 1.1, 1.25, 1.333)] + [1.0, 1440 / 1080.0, 1080 / 1440.0]:
+            r = match_template(self.original_img, path, k)
+            if r is not None and (best is None or r[0] > best[0] + 0.02):
+                best, best_k = r, k
+            if best is not None and best[0] >= max(min_score, 0.9):
+                break
+        r = best
         if r is None:
             messagebox.showerror("Lỗi", "Không đọc được template, hoặc template lớn hơn ảnh màn hình.")
             return
         score, (x, y, w, h) = r
+        r0 = match_template(self.original_img, path, k0)
+        score0 = r0[0] if r0 else 0.0
         self._display_image()
         ok = score >= min_score
         col = "#00ff66" if ok else "red"
@@ -4196,8 +4209,14 @@ class RecorderApp(tk.Tk):
         self.canvas.create_text(cx1, cy1 - 4, text=f"{score:.3f}", fill=col, anchor="sw",
                                 font=("Segoe UI", 11, "bold"), tags="tplmatch")
         verdict = "TÌM THẤY" if ok else "KHÔNG đạt ngưỡng"
-        self.info_label.config(text=f"Template {os.path.basename(path)}: score {score:.3f} (ngưỡng {min_score}) → "
-                                    f"{verdict}, tâm tại ({x + w // 2},{y + h // 2})")
+        msg = (f"Template {os.path.basename(path)}: score {score:.3f} (ngưỡng {min_score}) → "
+               f"{verdict}, tâm tại ({x + w // 2},{y + h // 2})")
+        if tres:
+            msg += f" · ảnh cắt ở {tres[0]}x{tres[1]}, màn hiện {sw}x{self.original_img.size[1]}"
+        if abs(best_k - k0) > 0.01 and score - score0 > 0.05:
+            msg += (f" · ⚠ đúng tỉ lệ chỉ {score0:.3f}, phải phóng x{best_k / k0:.2f} mới khớp → "
+                    f"máy đã đổi độ phân giải/DPI so với lúc cắt ảnh: đặt lại độ phân giải cũ hoặc cắt lại ảnh")
+        self.info_label.config(text=msg)
 
     # ------------------------------------------------------------------
     # Ghi chạm thật trên máy

@@ -4064,10 +4064,21 @@ def find_template_at(serial, tmpl, x, y, radius, min_score, base_dir=None, fresh
 
 def _screen_rgb_at(serial, x, y, r=2):
     """Màu trung bình ô 5x5 quanh (x, y) (toạ độ máy) trên ảnh chụp mới nhất → (R, G, B) hoặc None."""
+    dw, dh = get_screen_size(serial)
+    arr = _scrcpy_frame(serial)            # 🚀 có luồng scrcpy: đọc thẳng khung hình, không nén/giải nén PNG
+    if arr is not None:
+        try:
+            h, w = arr.shape[:2]
+            cx, cy = int(round(x * w / float(dw or w))), int(round(y * h / float(dh or h)))
+            cx, cy = max(0, min(w - 1, cx)), max(0, min(h - 1, cy))
+            box = arr[max(0, cy - r):cy + r + 1, max(0, cx - r):cx + r + 1].reshape(-1, 3)
+            b_, g_, r_ = [int(round(float(v))) for v in box.mean(axis=0)]
+            return r_, g_, b_
+        except Exception:
+            pass
     data = screencap_bytes(serial, force_fresh=True)
     if not data:
         return None
-    dw, dh = get_screen_size(serial)
     try:
         if OPENCV_AVAILABLE:
             img = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)

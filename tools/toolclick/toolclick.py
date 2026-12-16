@@ -3912,6 +3912,9 @@ def _parse_at_tokens(tokens):
         elif t.upper().startswith("OFF="):           # ảnh mẫu nằm lệch khỏi điểm chạm (Coord né hình động)
             ox, oy = t[4:].split(",")
             a["off"] = (int(float(ox)), int(float(oy)))
+        elif t.upper().startswith("COL="):           # HOẶC điểm chạm đúng màu này cũng bấm
+            cv_ = t[4:].split(",")
+            a["col"] = (cv_[0].lstrip("#").upper()[:6], int(float(cv_[1])) if len(cv_) > 1 else 30)
         elif t.lower().endswith(".txt"):
             files.append(t)
         else:
@@ -4218,6 +4221,10 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
             start = time.time()
             best = 0.0
             hit = None
+            col_hit = None
+            col = a.get("col")
+            col_best, col_seen = 999, None
+            stop_ev = _STOP_EVENTS.get(serial)
             while True:
                 dx, dy, fx, fy, score = find_template_at(serial, a["tpl"], sx_, sy_, a["radius"],
                                                          a["min_score"], base_dir=base_dir)
@@ -4225,13 +4232,29 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
                 if fx is not None:
                     hit = (dx, dy, fx, fy, score)
                     break
-                if timeout <= 0 or time.time() - start >= timeout:
+                if col:                                # không thấy ảnh → thử màu tại điểm chạm
+                    rgb = _screen_rgb_at(serial, px, py)
+                    if rgb:
+                        dif = _color_diff(rgb, col[0])
+                        if dif < col_best:
+                            col_best, col_seen = dif, rgb
+                        if dif <= col[1]:
+                            col_hit = dif
+                            break
+                if timeout <= 0 or time.time() - start >= timeout or (stop_ev is not None and stop_ev.is_set()):
                     break
-                time.sleep(0.4)
+                _isleep(serial, 0.4)
+            if stop_ev is not None and stop_ev.is_set() and not hit and col_hit is None:
+                return slept_ms                        # bấm Stop lúc đang chờ → thoát êm
+            if col and not hit and col_hit is None and col_seen:
+                best_col_txt = f"; màu đang #{col_seen[0]:02X}{col_seen[1]:02X}{col_seen[2]:02X} cần #{col[0]} ±{col[1]}"
+            else:
+                best_col_txt = ""
             if op == "IF_IMG_AT":
                 files = a["files"]
-                target = files[0] if hit and files else (files[1] if not hit and len(files) > 1 else None)
-                if log_fn: log_fn(serial, f"IF_IMG_AT {'THẤY' if hit else 'KHÔNG thấy'} {name} (điểm {best:.3f})"
+                ok_ = bool(hit or col_hit is not None)
+                target = files[0] if ok_ and files else (files[1] if not ok_ and len(files) > 1 else None)
+                if log_fn: log_fn(serial, f"IF_IMG_AT {'THẤY' if hit else ('ĐÚNG MÀU' if ok_ else 'KHÔNG thấy')} {name} (điểm {best:.3f})"
                                           + (f" → {os.path.basename(target)}" if target else ""))
                 if target:
                     _run_script_file(serial, _resolve_script(target, base_dir), delay_mul, global_rand, log_fn)
@@ -4241,15 +4264,19 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
                 tx, ty = precise_tap(serial, tx, ty)
                 if log_fn: log_fn(serial, f"{op}: thấy {name} điểm {score:.3f} → chạm ({tx},{ty})")
                 log_ok(f"({tx},{ty}) score={score:.3f}")
+            elif col_hit is not None:
+                tx, ty = precise_tap(serial, px, py, jitter=3)
+                if log_fn: log_fn(serial, f"{op}: không thấy {name} nhưng ĐÚNG MÀU #{col[0]} (lệch {col_hit}) → chạm ({tx},{ty})")
+                log_ok(f"({tx},{ty}) theo màu")
             elif a.get("fb"):
                 px, py = precise_tap(serial, px, py)
-                if log_fn: log_fn(serial, f"{op}: không thấy {name} (điểm cao nhất {best:.3f}) → vẫn bấm toạ độ ({px},{py})")
+                if log_fn: log_fn(serial, f"{op}: không thấy {name} (điểm cao nhất {best:.3f}){best_col_txt} → vẫn bấm toạ độ ({px},{py})")
                 log_ok(f"({px},{py}) theo toạ độ")
             elif op == "TAP_IF":
-                if log_fn: log_fn(serial, f"TAP_IF: không thấy {name} quanh ({a['x']},{a['y']}) — điểm cao nhất {best:.3f} → bỏ qua")
+                if log_fn: log_fn(serial, f"TAP_IF: không thấy {name} quanh ({a['x']},{a['y']}) — điểm cao nhất {best:.3f}{best_col_txt} → bỏ qua")
             else:
                 msg = (f"WAIT_TAP_IF: đợi {timeout:g}s không thấy {name} quanh ({a['x']},{a['y']}) — "
-                       f"điểm cao nhất {best:.3f}")
+                       f"điểm cao nhất {best:.3f}{best_col_txt}")
                 try:                                   # ảnh có nằm chỗ khác trên màn hình không? (bản đồ bị kéo lệch...)
                     old_r = _SEARCH_REGION.pop(serial, None)
                     try:
@@ -5084,7 +5111,8 @@ CMD_HELP = {
     "WAIT_S": "WAIT_S giây — Đợi số giây.",
     "TEXT": "TEXT nội_dung — Gõ chữ vào ô đang chọn (dấu _ = khoảng trắng).",
     "KEY": "KEY mã — Bấm phím Android: 4 = Back, 3 = Home, 187 = Đa nhiệm, 66 = Enter.",
-    "TAP_IF": "TAP_IF ảnh x y r điểm [XY] [OFF=dx,dy] [FB] — Chụp màn hình, tìm ảnh quanh (x, y) trong bán kính r.\n"
+    "TAP_IF": "TAP_IF ảnh x y r điểm [XY] [OFF=dx,dy] [COL=màu,sai_số] [FB] — Chụp màn hình, tìm ảnh quanh (x, y) trong bán kính r.\n"
+              "Có COL: thấy ảnh HOẶC (x, y) đúng màu là bấm.\n"
               "Thấy → bấm. Không thấy → bỏ qua (có FB thì vẫn bấm theo toạ độ).\n"
               "XY = bấm đúng toạ độ ghi; OFF = ảnh lệch so với điểm bấm.",
     "WAIT_TAP_IF": "WAIT_TAP_IF ảnh x y giây r điểm [XY] [OFF] [FB] [lỗi.txt] — Chờ tối đa 'giây' cho tới khi thấy ảnh quanh (x, y) rồi bấm.\n"

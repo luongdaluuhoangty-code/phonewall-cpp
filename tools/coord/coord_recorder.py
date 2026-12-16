@@ -769,6 +769,11 @@ def parse_line(line):
                 elif tk_.upper().startswith("OFF="):        # ảnh mẫu nằm lệch khỏi điểm chạm (né hình động)
                     ox, oy = tk_[4:].split(",")
                     a["off"] = [int(float(ox)), int(float(oy))]
+                elif tk_.upper().startswith("COL="):        # hoặc đúng màu tại điểm chạm cũng bấm
+                    cv_ = tk_[4:].split(",")
+                    int(cv_[0].lstrip("#"), 16)
+                    a["color"] = cv_[0].lstrip("#").upper()[:6]
+                    a["ctol"] = int(float(cv_[1])) if len(cv_) > 1 else 30
                 elif tk_.lower().endswith(".txt"):
                     files.append(tk_)
                 else:
@@ -996,6 +1001,8 @@ def action_lines(a, ctx):
             ox_, oy_ = S(a["x"] + a["off"][0], a["y"] + a["off"][1])
             if (ox_ - x, oy_ - y) != (0, 0):
                 xy += f" OFF={ox_ - x},{oy_ - y}"
+        if a.get("color"):
+            xy += f" COL={a['color']},{int(a.get('ctol', 30))}"
         if a.get("fallback") and t in ("tap_if", "wait_tap_if"):
             xy += " FB"
         ctx["needs"].add("TAP_IF / WAIT_TAP_IF / IF_IMG_AT (toolclick v2.5 trở lên)")
@@ -1139,6 +1146,8 @@ def describe_action(a):
             s += f" → {b(a.get('then', ''))}" + (f" | ELSE → {b(a['else'])}" if a.get("else") else "")
         if a.get("off"):
             s += f" ⊕ảnh lệch {a['off'][0]},{a['off'][1]}"
+        if a.get("color"):
+            s += f" 🎨#{a['color']}±{a.get('ctol', 30)}"
         if a.get("fallback"):
             s += " ↪không thấy vẫn bấm"
         return s + (" XY" if a.get("exact") else "")
@@ -1222,7 +1231,8 @@ CMD_HELP = {
     "WAIT_S": "WAIT_S giây — Đợi số giây.",
     "TEXT": "TEXT nội_dung — Gõ chữ vào ô đang chọn (dấu _ = khoảng trắng).",
     "KEY": "KEY mã — Bấm phím Android: 4 = Back, 3 = Home, 187 = Đa nhiệm, 66 = Enter.",
-    "TAP_IF": "TAP_IF ảnh x y r điểm [XY] [OFF=dx,dy] [FB] — Chụp màn hình, tìm ảnh quanh (x, y) trong bán kính r.\n"
+    "TAP_IF": "TAP_IF ảnh x y r điểm [XY] [OFF=dx,dy] [COL=màu,sai_số] [FB] — Chụp màn hình, tìm ảnh quanh (x, y) trong bán kính r.\n"
+              "Có COL: thấy ảnh HOẶC (x, y) đúng màu là bấm.\n"
               "Thấy → bấm. Không thấy → bỏ qua (có FB thì vẫn bấm theo toạ độ).\n"
               "XY = bấm đúng toạ độ ghi; OFF = ảnh lệch so với điểm bấm.",
     "WAIT_TAP_IF": "WAIT_TAP_IF ảnh x y giây r điểm [XY] [OFF] [FB] [lỗi.txt] — Chờ tối đa 'giây' cho tới khi thấy ảnh quanh (x, y) rồi bấm.\n"
@@ -1348,6 +1358,8 @@ BTN_HELP = {
     "❚❚": "Tạm dừng ghi (bấm lại ▶ Ghi để ghi tiếp).",
     "■": "Dừng ghi.",
     "📷 Kèm ảnh": "Bật: mỗi TAP khi ghi sẽ kèm ảnh mẫu quanh chỗ bấm (TAP_IF / WAIT_TAP_IF) → chạy chỉ bấm khi thấy đúng nút.\nTắt: chỉ ghi toạ độ (nhanh, ổn định với game có ảnh động).",
+    "🎨 Kèm màu": "Bật: lệnh ảnh khi ghi lưu thêm MÀU tại điểm chạm → khi chạy thấy ảnh HOẶC đúng màu là bấm (ít trượt hơn).\n"
+                 "Chỗ chạm trơn (không có hình) sẽ thành lệnh MÀU → bấm.",
     "📷+ Ảnh cho TAP vừa ghi": "Đang ghi không kèm ảnh → gắn ảnh mẫu cho lần TAP vừa ghi (dùng cho các nút quan trọng).",
     "📝 Ghi chú": "Thêm 1 dòng ghi chú (# ...) vào script, không chạy.",
     "SLEEP": "Thêm lệnh đợi (mili-giây). 1000 ms = 1 giây.",
@@ -1799,6 +1811,13 @@ class RecorderApp(tk.Tk):
         self.rec_img_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(row1, text="📷 Kèm ảnh", variable=self.rec_img_var,
                         command=self._on_rec_img_toggle).pack(side="left", padx=2)
+        self.rec_col_var = tk.BooleanVar(value=load_config().get("rec_color", True))
+
+        def _save_col():
+            c_ = load_config()
+            c_["rec_color"] = self.rec_col_var.get()
+            save_config(c_)
+        ttk.Checkbutton(row1, text="🎨 Kèm màu", variable=self.rec_col_var, command=_save_col).pack(side="left", padx=2)
         ttk.Button(row1, text="📷+ Ảnh cho TAP vừa ghi", command=self.image_for_last_tap).pack(side="left", padx=2)
         ttk.Button(row1, text="📝 Ghi chú", command=self.add_note).pack(side="left", padx=4)
 
@@ -2003,6 +2022,8 @@ class RecorderApp(tk.Tk):
                                   command=self.recapture_template)
         self.ctx_menu.add_command(label="🎨 Đổi thành MÀU → bấm (lấy màu tại điểm này, từ màn hình đang hiện)",
                                   command=self.tap_to_color_selected)
+        self.ctx_menu.add_command(label="🎨 Ảnh HOẶC màu: thêm / bỏ màu cho lệnh ảnh đang chọn (từ màn hình đang hiện)",
+                                  command=self.toggle_color_on_images)
         self.ctx_menu.add_command(label="🔍 Thử template", command=self.test_template)
         self.ctx_menu.add_command(label="🔍 Thử template trên TẤT CẢ máy", command=self.test_template_all)
         self.ctx_menu.add_separator()
@@ -2260,9 +2281,22 @@ class RecorderApp(tk.Tk):
         if x2 - x1 < 30 or y2 - y1 < 30:
             return a
         crop = frame.crop((x1, y1, x2, y2))
+        use_col = bool(getattr(self, "rec_col_var", None) and self.rec_col_var.get()) and not moving_note
+        col_hex = ""
+        if use_col:
+            rgb = avg_color(frame, x, y)
+            col_hex = f"{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X}"
         try:
             from PIL import ImageStat
             if ImageStat.Stat(crop.convert("L")).stddev[0] < 8:
+                if col_hex:                                # vùng trơn: ảnh vô dụng nhưng MÀU thì rất chắc
+                    ca = {"type": "tap_color", "x": x, "y": y, "color": col_hex, "tol": 30,
+                          "timeout": float(self._int(self.rec_wait_var, 10)) if kind == "wait_tap_if" else 0.0,
+                          "fallback": bool(getattr(self, "rec_fb_var", None) and self.rec_fb_var.get()),
+                          "note": "rec+màu (vùng trơn)"}
+                    if a.get("res"):
+                        ca["res"] = a["res"]
+                    return ca
                 a["note"] = "rec (vùng trơn → giữ TAP)"
                 return a
         except Exception:
@@ -2281,6 +2315,9 @@ class RecorderApp(tk.Tk):
             new["off"] = [ccx - x, ccy - y]
         if getattr(self, "rec_fb_var", None) and self.rec_fb_var.get():
             new["fallback"] = True
+        if col_hex:
+            new["color"], new["ctol"] = col_hex, 30
+            new["note"] += "+màu"
         if kind == "wait_tap_if":
             new.update(timeout=self._int(self.rec_wait_var, 10), fail="")
         return new
@@ -2986,6 +3023,43 @@ class RecorderApp(tk.Tk):
             self._add_action(act)
         self.info_label.config(text=f"Đã thêm {'WAIT_TAP_COLOR' if res['timeout'] > 0 else 'TAP_COLOR'} "
                                     f"({x},{y}) #{color} ±{res['tol']}")
+
+    def toggle_color_on_images(self):
+        """Lệnh ảnh đang chọn: thêm màu tại điểm chạm (thấy ảnh HOẶC đúng màu là bấm). Đã có màu hết thì bỏ màu."""
+        idx = [i for i in self._sel_actions() if self.actions[i].get("type") in AT_TYPES]
+        if not idx:
+            messagebox.showinfo("Ảnh HOẶC màu", "Chọn các dòng TAP_IF / WAIT_TAP_IF / IF_IMG_AT.")
+            return
+        if all(self.actions[i].get("color") for i in idx):
+            for i in idx:
+                self.actions[i].pop("color", None)
+                self.actions[i].pop("ctol", None)
+            self._refresh_list(select=idx)
+            self.info_label.config(text=f"Đã bỏ màu ở {len(idx)} lệnh ảnh.")
+            return
+        if self.original_img is None:
+            messagebox.showwarning("Chưa có ảnh", "Chụp màn hình trước (máy đang ở đúng cảnh của các lệnh này).")
+            return
+        tol = simpledialog.askinteger("Ảnh HOẶC màu", "Sai số màu cho phép (0–255, nên 20–40):",
+                                      initialvalue=30, minvalue=0, maxvalue=255)
+        if tol is None:
+            return
+        done = []
+        for i in idx:
+            a = self.actions[i]
+            if a.get("color"):
+                continue
+            x, y = int(a["x"]), int(a["y"])
+            res = a.get("res")
+            if res and list(res) != [self.screen_w, self.screen_h]:
+                x, y = scale_xy(res, (self.screen_w, self.screen_h), x, y)
+            rgb = avg_color(self.original_img, x, y)
+            a["color"], a["ctol"] = f"{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X}", tol
+            done.append(f"#{i + 1}=#{a['color']}")
+        self._refresh_list(select=idx)
+        self.info_label.config(text=f"Đã thêm màu cho {len(done)} lệnh: " + ", ".join(done[:6])
+                                    + (" ..." if len(done) > 6 else "")
+                                    + " — chạy: thấy ảnh HOẶC đúng màu là bấm.")
 
     def tap_to_color_selected(self):
         """Chuột phải: đổi dòng TAP đang chọn thành 'đúng màu → bấm' (lấy màu ở ảnh màn hình hiện tại)."""
@@ -4412,10 +4486,34 @@ class RecorderApp(tk.Tk):
             name = os.path.basename(a.get("path", ""))
             if not os.path.isfile(a.get("path", "")):
                 return f"thiếu ảnh mẫu {name}"
-            found = self._find_near(a, serial, screen, float(a.get("timeout", 10)) if t == "wait_tap_if" else 0)
+            wait_s = float(a.get("timeout", 10)) if t == "wait_tap_if" else 0
+            col_hit = None
+            if a.get("color"):                     # ảnh HOẶC màu: cái nào đúng trước thì bấm
+                end = time.time() + wait_s
+                cx_, cy_ = XY(a["x"], a["y"])
+                while True:
+                    found = self._find_near(a, serial, screen, 0)
+                    if found:
+                        break
+                    img = grab_screen(serial)
+                    if img is not None:
+                        rgb = avg_color(img, min(cx_, img.size[0] - 1), min(cy_, img.size[1] - 1))
+                        dif = color_diff(rgb, a["color"])
+                        if dif <= int(a.get("ctol", 30)):
+                            col_hit = (cx_, cy_, dif)
+                            break
+                    if self._test_stop.is_set() or time.time() >= end:
+                        break
+                    self._sleep(0.4)
+            else:
+                found = self._find_near(a, serial, screen, wait_s)
             if t == "if_img_at":
-                self._log(f"{'CÓ' if found else 'KHÔNG có'} {name} quanh ({a['x']},{a['y']})")
-                self._run_script(a.get("then") if found else a.get("else"), serial, screen, depth)
+                ok_ = bool(found or col_hit)
+                self._log(f"{'CÓ' if found else ('ĐÚNG MÀU' if col_hit else 'KHÔNG có')} {name} quanh ({a['x']},{a['y']})")
+                self._run_script(a.get("then") if ok_ else a.get("else"), serial, screen, depth)
+            elif col_hit:
+                self._log(f"Không thấy {name} nhưng ĐÚNG MÀU #{a['color']} (lệch {col_hit[2]}) → tap ({col_hit[0]},{col_hit[1]})")
+                sh("input", "tap", col_hit[0], col_hit[1])
             elif found:
                 tx, ty = XY(a["x"], a["y"]) if a.get("exact") else (found[0], found[1])
                 self._log(f"Thấy {name} ({found[2]:.3f}) → tap ({tx},{ty})")

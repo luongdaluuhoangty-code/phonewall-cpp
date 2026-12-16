@@ -265,6 +265,9 @@ private:
     void logTouch(Device *src, int action, double nx, double ny);
     void writeOrderFile(const QStringList &keys);
     QByteArray m_lastOrder;
+    void writeDisplayInfo();
+    QByteArray m_lastDisp;
+    qint64 m_lastDispMs = 0;
     void installApksOn(const QList<Device *> &devs, const QStringList &files);
     void pushPathsOn(const QList<Device *> &devs, const QStringList &paths, const QString &remote);
 

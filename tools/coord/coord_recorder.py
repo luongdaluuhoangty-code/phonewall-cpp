@@ -1345,6 +1345,8 @@ BTN_HELP = {
     "Restart ADB": "Khởi động lại kết nối ADB khi máy bị mất / không nhận.",
     "Đặt tên máy": "Đặt tên dễ nhớ cho máy đang chọn (te1, te2...).",
     "Chụp màn hình": "Chụp màn hình máy đang chọn để lấy toạ độ / cắt ảnh mẫu.",
+    "📐 Kiểm tra độ phân giải": "So độ phân giải của máy đang chọn: máy thật / Coord / script xuất / ToolClick / PhoneWall có trùng nhau không.\n"
+                               "Khác nhau là nguyên nhân hay gặp nhất của bấm lệch.",
     "TAP": "Chế độ TAP: click lên ảnh → thêm lệnh chạm tại điểm đó.",
     "SWIPE (kéo)": "Chế độ SWIPE: kéo chuột trên ảnh → thêm lệnh vuốt từ điểm đầu tới điểm cuối.",
     "NHẤN GIỮ": "Chế độ NHẤN GIỮ: click lên ảnh → thêm lệnh nhấn giữ (LONG_PRESS).",
@@ -1791,6 +1793,7 @@ class RecorderApp(tk.Tk):
         ttk.Button(row1, text="Restart ADB", command=self.restart_adb).pack(side="left", padx=2)
         ttk.Button(row1, text="Đặt tên máy", command=self.rename_device).pack(side="left", padx=4)
         ttk.Button(row1, text="Chụp màn hình", command=self.capture_screen).pack(side="left", padx=6)
+        ttk.Button(row1, text="📐 Kiểm tra độ phân giải", command=self.check_resolution).pack(side="left", padx=2)
 
         ttk.Separator(row1, orient="vertical").pack(side="left", fill="y", padx=8)
         ttk.Label(row1, text="Mode:").pack(side="left")
@@ -5278,6 +5281,170 @@ class RecorderApp(tk.Tk):
     # ------------------------------------------------------------------
     # Độ phân giải
     # ------------------------------------------------------------------
+    def check_resolution(self):
+        """📐 So độ phân giải máy đang chọn giữa: máy thật, Coord, script xuất, ToolClick, PhoneWall."""
+        serial = self.serial
+        if not serial:
+            messagebox.showinfo("📐 Kiểm tra độ phân giải", "Chưa chọn máy.")
+            return
+        win = tk.Toplevel(self)
+        win.title(f"📐 Kiểm tra độ phân giải — {self.device_var.get()}")
+        win.geometry("820x560")
+        out = tk.Text(win, wrap="word", font=("Consolas", 10))
+        out.pack(fill="both", expand=True, padx=6, pady=6)
+        out.tag_configure("ok", foreground="#1e8449")
+        out.tag_configure("bad", foreground="#c0392b", font=("Consolas", 10, "bold"))
+        out.tag_configure("warn", foreground="#b9770e")
+        out.tag_configure("h", font=("Consolas", 11, "bold"))
+        bot = ttk.Frame(win)
+        bot.pack(fill="x", padx=6, pady=4)
+
+        def put(t, tag=""):
+            if _alive(win):
+                out.insert("end", t + "\n", tag)
+                out.see("end")
+
+        def same(a, b):                                    # cùng kích thước (không tính xoay)
+            return a and b and sorted(map(int, a[:2])) == sorted(map(int, b[:2]))
+
+        def ratio(a):
+            return max(a[0], a[1]) / float(max(1, min(a[0], a[1])))
+
+        def work():
+            info = {}
+            r = adb(serial, "shell", "wm", "size", timeout=8)
+            wm = (r.stdout or "") + (r.stderr or "")
+            mo = re.search(r"Override size:\s*(\d+)x(\d+)", wm)
+            mp = re.search(r"Physical size:\s*(\d+)x(\d+)", wm)
+            info["phys"] = (int(mp.group(1)), int(mp.group(2))) if mp else None
+            info["real"] = (int(mo.group(1)), int(mo.group(2))) if mo else info["phys"]
+            r = adb(serial, "shell", "wm", "density", timeout=8)
+            dd = re.findall(r"(\d+)", (r.stdout or ""))
+            info["dpi"] = dd[-1] if dd else "?"
+            sh_dir = _shared_dir()
+
+            def load(name):
+                try:
+                    with open(os.path.join(sh_dir, name), encoding="utf-8") as f:
+                        return json.load(f)
+                except Exception:
+                    return None
+            info["tc"] = load("toolclick_display.json")
+            info["pw"] = load("phonewall_display.json")
+            win.after(0, lambda: show(info))
+
+        def show(info):
+            if not _alive(win):
+                return
+            out.delete("1.0", "end")
+            real = info["real"]
+            bad = 0
+            put("1) MÁY THẬT (adb wm size — chuẩn để so)", "h")
+            if not real:
+                put("   ❌ Không đọc được (máy mất kết nối?)", "bad")
+                return
+            put(f"   Đang dùng: {real[0]}x{real[1]}   DPI {info['dpi']}"
+                + (f"   (gốc {info['phys'][0]}x{info['phys'][1]})" if info["phys"] and info["phys"] != real else ""))
+
+            put("\n2) COORD (máy đang chọn)", "h")
+            cw = (self.screen_w, self.screen_h)
+            if same(cw, real):
+                put(f"   ✅ {cw[0]}x{cw[1]} — khớp", "ok")
+            else:
+                bad += 1
+                put(f"   ❌ Coord đang tính {cw[0]}x{cw[1]} ≠ máy {real[0]}x{real[1]} → bấm 'Refresh' rồi 'Chụp màn hình' lại", "bad")
+            if self.original_img is not None:
+                iw = self.original_img.size
+                if not same(iw, real):
+                    put(f"   ⚠ Ảnh màn hình đang hiện {iw[0]}x{iw[1]} (chụp lúc máy khác độ phân giải) → Chụp màn hình lại", "warn")
+            recs = {}
+            for a in self.actions:
+                if a.get("type") in COORD_TYPES and a.get("res"):
+                    k = f"{a['res'][0]}x{a['res'][1]}"
+                    recs[k] = recs.get(k, 0) + 1
+            if recs:
+                diff = {k: v for k, v in recs.items() if not same([int(x) for x in k.split("x")], real)}
+                txt = ", ".join(f"{k}: {v} lệnh" for k, v in recs.items())
+                if diff:
+                    put(f"   ⚠ Lệnh trong danh sách ghi ở: {txt} → lệnh ghi ở độ phân giải khác được quy đổi theo tỉ lệ (dễ lệch vài px)", "warn")
+                else:
+                    put(f"   ✅ Các lệnh đều ghi ở {txt}", "ok")
+
+            put("\n3) SCRIPT XUẤT RA (dòng '# Screen:' ToolClick dùng để quy đổi)", "h")
+            try:
+                tg = self._target_res()
+            except Exception:
+                tg = None
+            exp = tg or cw
+            if same(exp, real):
+                put(f"   ✅ # Screen: {exp[0]}x{exp[1]} — ToolClick không phải quy đổi trên máy này", "ok")
+            else:
+                put(f"   ⚠ # Screen: {exp[0]}x{exp[1]} ≠ máy {real[0]}x{real[1]} → ToolClick sẽ quy đổi theo tỉ lệ"
+                    + (" (ô 'Xuất theo độ phân giải' đang đặt)" if tg else ""), "warn")
+                if abs(ratio(exp) - ratio(real)) > 0.01:
+                    bad += 1
+                    put("   ❌ Khác cả TỈ LỆ khung hình → quy đổi sẽ méo, bấm lệch theo chiều dọc/ngang", "bad")
+
+            put("\n4) TOOLCLICK", "h")
+            tc = (info["tc"] or {}).get("devices", {}).get(serial)
+            if not tc:
+                put("   – Chưa có số liệu (ToolClick chưa mở / chưa chạy máy này, hoặc bản ToolClick cũ)", "warn")
+            else:
+                age = int(time.time() - float(tc[2])) if len(tc) > 2 else -1
+                agetxt = f" (đọc {age // 60} phút {age % 60} giây trước)" if age >= 0 else ""
+                if same(tc, real):
+                    put(f"   ✅ {tc[0]}x{tc[1]} — khớp{agetxt}", "ok")
+                else:
+                    bad += 1
+                    put(f"   ❌ ToolClick đang hiểu {tc[0]}x{tc[1]} ≠ máy {real[0]}x{real[1]}{agetxt} → "
+                        "dừng script của máy này rồi chạy lại (ToolClick đọc lại độ phân giải lúc bắt đầu chạy)", "bad")
+
+            put("\n5) PHONEWALL", "h")
+            pw = info["pw"] or {}
+            pd = (pw.get("devices") or {}).get(serial)
+            age = int(time.time() - float(pw.get("updated", 0))) if pw else -1
+            if not pw:
+                put("   – Chưa có số liệu (PhoneWall chưa mở, hoặc bản PhoneWall cũ — cần bản mới)", "warn")
+            elif not pd:
+                put("   – PhoneWall đang không xem máy này", "warn")
+            else:
+                v = pd.get("video") or [0, 0]
+                v = v if v[0] > 0 else (pd.get("frame") or [0, 0])
+                if v[0] <= 0:
+                    put("   – PhoneWall chưa nhận được hình của máy này", "warn")
+                elif abs(ratio(v) - ratio(real)) <= 0.01:
+                    note = "" if same(v, real) else " (hình thu nhỏ cho nhẹ — bình thường, toạ độ vẫn đúng tỉ lệ)"
+                    put(f"   ✅ Hình {v[0]}x{v[1]} cùng tỉ lệ với máy{note}", "ok")
+                else:
+                    bad += 1
+                    put(f"   ❌ Hình PhoneWall {v[0]}x{v[1]} KHÁC tỉ lệ máy {real[0]}x{real[1]} → ghi chạm từ PhoneWall sẽ lệch. "
+                        "Tắt/mở lại ô máy này trên PhoneWall (máy vừa đổi độ phân giải)", "bad")
+                if age > 120:
+                    put(f"   ⚠ Số liệu cũ {age // 60} phút — PhoneWall có đang mở không?", "warn")
+            ad = (pw.get("auto_display") or "").split(",")
+            if len(ad) >= 3 and ad[0].isdigit():
+                want = (int(ad[0]), int(ad[1]))
+                if same(want, real) and str(ad[2]) == str(info["dpi"]):
+                    put(f"   ✅ 'Luôn tự đặt độ phân giải' = {want[0]}x{want[1]} DPI {ad[2]} — máy đúng như vậy", "ok")
+                else:
+                    bad += 1
+                    put(f"   ❌ PhoneWall đặt mặc định {want[0]}x{want[1]} DPI {ad[2]} nhưng máy đang {real[0]}x{real[1]} DPI {info['dpi']} "
+                        "→ máy chưa được đặt lại / bị đổi tay. Mở PhoneWall: 📐 Đồng bộ độ phân giải", "bad")
+
+            put("\n===== KẾT LUẬN =====", "h")
+            if bad:
+                put(f"❌ Có {bad} chỗ KHÔNG khớp — sửa theo hướng dẫn màu đỏ ở trên rồi bấm 🔄 Kiểm tra lại.", "bad")
+            else:
+                put("✅ Độ phân giải khớp giữa máy, Coord, script, ToolClick và PhoneWall. "
+                    "Nếu vẫn bấm lệch: dùng ToolClick '🎯 Đo độ lệch bấm', hoặc màn hình game lúc chạy khác lúc ghi.", "ok")
+
+        def again():
+            out.delete("1.0", "end")
+            put("Đang đọc...")
+            threading.Thread(target=work, daemon=True).start()
+        ttk.Button(bot, text="🔄 Kiểm tra lại", command=again).pack(side="left")
+        again()
+
     def _fill_target_res(self):
         self.target_res_var.set(f"{self.screen_w}x{self.screen_h}")
 

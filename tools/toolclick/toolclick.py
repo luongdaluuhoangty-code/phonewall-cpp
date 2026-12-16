@@ -2672,6 +2672,27 @@ def rand_gauss_in_rect(x, y, w, h, mean_bias_x=0.0, mean_bias_y=0.0, sigma=None)
 _SCREEN_CACHE = {}
 _SCREEN_CACHE_TIME = {}
 
+_DISP_SHARED = {"t": 0.0, "data": {}}
+
+
+def _share_display(serial, w, h):
+    """Ghi kích thước màn hình ToolClick đang dùng cho từng máy → Coord '📐 Kiểm tra độ phân giải' so sánh."""
+    try:
+        d = _DISP_SHARED["data"]
+        old = d.get(serial)
+        d[serial] = [int(w), int(h), time.time()]
+        if old and old[:2] == [int(w), int(h)] and time.time() - _DISP_SHARED["t"] < 30.0:
+            return                                 # không đổi: 30 giây mới ghi lại
+        _DISP_SHARED["t"] = time.time()
+        p = os.path.join(_shared_dir(), "toolclick_display.json")
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"devices": d, "updated": time.time()}, f)
+        os.replace(tmp, p)
+    except Exception:
+        pass
+
+
 def get_screen_size(serial, force_refresh=False):
     """Lấy kích thước màn hình. Cache 5 phút."""
     now = time.time()
@@ -2694,6 +2715,7 @@ def get_screen_size(serial, force_refresh=False):
                 w, h = int(m.group(1)), int(m.group(2))
                 _SCREEN_CACHE[serial] = (w, h)
                 _SCREEN_CACHE_TIME[serial] = now
+                _share_display(serial, w, h)
                 return w, h
         except Exception:
             pass

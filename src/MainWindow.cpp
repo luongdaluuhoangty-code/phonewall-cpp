@@ -4,6 +4,7 @@
 #include "UsbNet.h"
 #include "Wifi.h"
 #include "SmartClick.h"
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSaveFile>
@@ -661,6 +662,9 @@ MainWindow::MainWindow()
     });
     namesTimer->start(2000);
     Names::changedSinceLastCheck();
+    auto *dispTimer = new QTimer(this);                // Coord "📐 Kiểm tra độ phân giải" đọc file này
+    connect(dispTimer, &QTimer::timeout, this, &MainWindow::writeDisplayInfo);
+    dispTimer->start(2000);
 
     // tự nhận máy mới cắm (không cần bấm Quét máy)
     m_hotplugThread = std::thread([this] {
@@ -3350,6 +3354,40 @@ void MainWindow::writeOrderFile(const QStringList &keys)
     m_lastOrder = sig;
     QJsonObject root{{"order", order}, {"updated", double(QDateTime::currentMSecsSinceEpoch()) / 1000.0}};
     QSaveFile f(QFileInfo(Names::file()).absolutePath() + "/device_order.json");
+    if (f.open(QIODevice::WriteOnly)) {
+        f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+        f.commit();
+    }
+}
+
+// ---------------------------------------------------------------- kích thước hình từng máy (cho Coord / toolclick so)
+void MainWindow::writeDisplayInfo()
+{
+    QJsonObject devs;
+    for (auto it = m_devices.constBegin(); it != m_devices.constEnd(); ++it) {
+        Device *d = it.value();
+        if (!d || d->aux)
+            continue;
+        const int vw = d->vidW, vh = d->vidH, fw = d->frameW, fh = d->frameH;
+        if (vw <= 0 && fw <= 0)
+            continue;
+        QJsonObject o{{"video", QJsonArray{vw, vh}}, {"frame", QJsonArray{fw, fh}}};
+        devs[it.key()] = o;
+        const QString usb = Wifi::usbOf(it.key());
+        if (!usb.isEmpty() && !devs.contains(usb))
+            devs[usb] = o;
+    }
+    const QByteArray sig = QJsonDocument(devs).toJson(QJsonDocument::Compact)
+                           + QSettings("PhoneWall", "PhoneWall").value("auto_display").toString().toUtf8();
+    const qint64 now = QDateTime::currentMSecsSinceEpoch();
+    if (sig == m_lastDisp && now - m_lastDispMs < 30000)
+        return;                                         // không đổi: 30 giây mới ghi lại 1 lần (để biết PhoneWall còn chạy)
+    m_lastDisp = sig;
+    m_lastDispMs = now;
+    QJsonObject root{{"devices", devs},
+                     {"auto_display", QSettings("PhoneWall", "PhoneWall").value("auto_display").toString()},
+                     {"updated", double(now) / 1000.0}};
+    QSaveFile f(QFileInfo(Names::file()).absolutePath() + "/phonewall_display.json");
     if (f.open(QIODevice::WriteOnly)) {
         f.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
         f.commit();

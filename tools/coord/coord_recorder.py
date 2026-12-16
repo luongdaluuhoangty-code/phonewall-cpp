@@ -324,11 +324,22 @@ def list_devices():
     return devs
 
 
-def get_screen_size(serial):
+_WM_CACHE = {}
+
+
+def get_screen_size(serial, max_age=0.0):
+    """wm size của máy. max_age > 0: dùng lại kết quả hỏi trong vòng max_age giây (đỡ 1 lệnh adb mỗi bước)."""
+    if max_age > 0:
+        c = _WM_CACHE.get(serial)
+        if c and time.time() - c[0] < max_age:
+            return c[1]
     r = adb(serial, "shell", "wm", "size", timeout=8)
     out = (r.stdout or "") + (r.stderr or "")
     m = re.search(r"Override size:\s*(\d+)x(\d+)", out) or re.search(r"(\d+)x(\d+)", out)
-    return (int(m.group(1)), int(m.group(2))) if m else None
+    res = (int(m.group(1)), int(m.group(2))) if m else None
+    if res:
+        _WM_CACHE[serial] = (time.time(), res)
+    return res
 
 
 def screencap_bytes(serial):
@@ -1536,6 +1547,9 @@ BTN_HELP = {
     "▶ Nhiều máy...": "Chạy thử script trên nhiều máy cùng lúc.",
     "■ Dừng": "Dừng chạy thử.",
     "Lỗi → dừng": "Bật: lệnh nào lỗi (vd không thấy ảnh) thì dừng chạy thử ngay.",
+    "⚡ Bấm nhanh": "Chạy thử: gửi TAP / SWIPE / nhấn giữ qua kết nối scrcpy (~0,05 giây) thay cho 'adb shell input' "
+                   "(~0,4–0,8 giây/lần trên S9). Không có scrcpy thì tự dùng adb như cũ.\n"
+                   "Nếu thấy bấm lệch thì tắt đi (adb input luôn đúng toạ độ).",
     "Xoá màu": "Xoá màu xanh / đỏ (đúng / lỗi) của lần chạy thử trước trong danh sách lệnh.",
     "👁 So máy khác": "Mở cửa sổ xem màn hình 1 máy khác để so với máy đang ghi.",
     "↶ Hoàn tác": "Huỷ thao tác vừa làm (Ctrl+Z).",
@@ -2007,6 +2021,16 @@ class RecorderApp(tk.Tk):
         ttk.Button(test, text="■ Dừng", command=self.stop_test).pack(side="left", padx=2, pady=2)
         self.stop_on_err_var = tk.BooleanVar(value=True)
         ttk.Checkbutton(test, text="Lỗi → dừng", variable=self.stop_on_err_var).pack(side="left", padx=2)
+        self.fast_tap_var = tk.BooleanVar(value=bool(load_config().get("fast_tap", False)))
+        self._fast_tap = self.fast_tap_var.get()
+
+        def _on_fast(*_):
+            self._fast_tap = self.fast_tap_var.get()
+            c_ = load_config()
+            c_["fast_tap"] = self._fast_tap
+            save_config(c_)
+        self.fast_tap_var.trace_add("write", _on_fast)
+        ttk.Checkbutton(test, text="⚡ Bấm nhanh", variable=self.fast_tap_var).pack(side="left", padx=2)
         ttk.Button(test, text="Xoá màu", command=self.clear_run_marks).pack(side="left", padx=2, pady=2)
         ttk.Button(test, text="👁 So máy khác", command=self.open_compare).pack(side="left", padx=6, pady=2)
 
@@ -4695,7 +4719,7 @@ class RecorderApp(tk.Tk):
             return None
         t0 = time.time()
         while not self._test_stop.is_set():
-            img = grab_screen(serial)
+            img = grab_screen(serial, fast=True)
             r = match_template(img, path)
             if r and r[0] >= min_score:
                 _, (x, y, w, h) = r
@@ -4706,6 +4730,16 @@ class RecorderApp(tk.Tk):
                 return None
             self._sleep(0.5)
         return None
+
+    @staticmethod
+    def _color_now(serial, screen, x, y):
+        """Màu trung bình quanh (x, y) theo toạ độ máy. Chụp nhanh: khung scrcpy (có thể nhỏ hơn màn thật →
+        đổi toạ độ theo tỉ lệ), không có thì ảnh thô screencap (nhanh hơn PNG nhiều ở 1440x2960)."""
+        img = grab_screen(serial, fast=True, live=True)
+        if img is None:
+            return None
+        k = img.size[0] / float(screen[0]) if screen and screen[0] else 1.0
+        return avg_color(img, min(int(x * k), img.size[0] - 1), min(int(y * k), img.size[1] - 1))
 
     def _gray_now(self, serial, screen, k=0.25):
         """Ảnh xám thu nhỏ mới nhất + hệ số toạ độ máy → ảnh, thời điểm."""
@@ -4804,7 +4838,7 @@ class RecorderApp(tk.Tk):
         tw0, th0 = max(z[0] for z in sizes), max(z[1] for z in sizes)
         self._tls.last_used = os.path.basename(path)
         n_fr = 0
-        real = get_screen_size(serial) or screen            # độ phân giải có thể vừa bị PhoneWall đổi
+        real = get_screen_size(serial, 5.0) or screen       # độ phân giải có thể vừa bị PhoneWall đổi
         if real and screen and tuple(real) != tuple(screen):
             self._log(f"Màn hình máy đang {real[0]}x{real[1]} (khác {screen[0]}x{screen[1]} lúc bắt đầu) → dùng số mới")
             screen = real
@@ -4920,6 +4954,22 @@ class RecorderApp(tk.Tk):
         t = a.get("type")
 
         def sh(*args):
+            if getattr(self, "_fast_tap", False) and len(args) >= 4 and args[0] == "input" \
+                    and args[1] in ("tap", "swipe"):
+                link = scrcpy_link(serial, 0.5)            # ⚡ bấm qua scrcpy: không phải chờ adb khởi động 'input'
+                if link is not None:
+                    try:
+                        v = [float(z) for z in args[2:]]
+                        if args[1] == "tap":
+                            ok = link.tap(v[0], v[1])
+                        elif (v[0], v[1]) == (v[2], v[3]):
+                            ok = link.tap(v[0], v[1], hold=(v[4] if len(v) > 4 else 800) / 1000.0)
+                        else:
+                            ok = link.swipe(v[0], v[1], v[2], v[3], int(v[4] if len(v) > 4 else 400))
+                        if ok:
+                            return subprocess.CompletedProcess(args, 0, "", "")
+                    except Exception:
+                        pass
             r = adb(serial, "shell", *[str(v) for v in args], timeout=20)
             if r.returncode != 0:
                 self._tls.sh_err = "adb lỗi (máy mất kết nối?): " + ((r.stderr or r.stdout or "").strip()[:80])
@@ -4972,9 +5022,8 @@ class RecorderApp(tk.Tk):
                     found = self._find_near(a, serial, screen, 0, frames=1)
                     if found:
                         break
-                    img = grab_screen(serial)
-                    if img is not None:
-                        rgb = avg_color(img, min(cx_, img.size[0] - 1), min(cy_, img.size[1] - 1))
+                    rgb = self._color_now(serial, screen, cx_, cy_)
+                    if rgb is not None:
                         dif = color_diff(rgb, a["color"])
                         if dif <= int(a.get("ctol", 30)):
                             col_hit = (cx_, cy_, dif)
@@ -5100,9 +5149,9 @@ class RecorderApp(tk.Tk):
             end = time.time() + timeout
             best, rgb = 999, None
             while True:
-                img = grab_screen(serial)
-                if img is not None:
-                    rgb = avg_color(img, min(x, img.size[0] - 1), min(y, img.size[1] - 1))
+                rgb_ = self._color_now(serial, screen, x, y)
+                if rgb_ is not None:
+                    rgb = rgb_
                     dif = color_diff(rgb, col)
                     best = min(best, dif)
                     if dif <= tol:

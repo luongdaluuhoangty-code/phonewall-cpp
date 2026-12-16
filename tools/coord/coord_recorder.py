@@ -1282,7 +1282,7 @@ def describe_action(a):
     if t == "long_press":
         return f"LONG_PRESS {a.get('x')} {a.get('y')} ({a.get('ms', 800)}ms)"
     if t == "sleep":
-        return f"SLEEP {a.get('ms')}ms"
+        return f"SLEEP {a.get('ms')}ms" + (f"  (thật {a['rec_ms']}ms)" if a.get("rec_ms") else "")
     if t == "note":
         return f"# {a.get('text', '')}"
     if t == "wait_r":
@@ -2159,6 +2159,7 @@ class RecorderApp(tk.Tk):
         self.ctx_menu.add_command(label="🔁 Đổi vuốt (SWIPE/CURVE) → TAP", command=self.swipe_to_tap)
         self.ctx_menu.add_command(label="🎲 Random thời gian SLEEP (các dòng đang chọn)", command=self.randomize_sleeps)
         self.ctx_menu.add_command(label="✏ Sửa SLEEP hàng loạt (các dòng đang chọn)", command=self.bulk_edit_sleeps)
+        self.ctx_menu.add_command(label="⏱ Trả SLEEP về thời gian chờ thật lúc ghi", command=self.restore_real_sleeps)
         self.ctx_menu.add_command(label="🖼 Xem ảnh mẫu của dòng này", command=self.view_template)
         self.ctx_menu.add_command(label="↪ Không thấy ảnh vẫn bấm toạ độ: BẬT / TẮT (các dòng đang chọn)",
                                   command=self.toggle_fallback)
@@ -2305,7 +2306,7 @@ class RecorderApp(tk.Tk):
         self.long_ms_var = tk.StringVar(value="800")
         self.rec_box_var = tk.StringVar(value="120")
         self.rec_wait_var = tk.StringVar(value="10")
-        self.rec_cap_var = tk.StringVar(value="300")
+        self.rec_cap_var = tk.StringVar(value=str(load_config().get("rec_cap", 0)))   # 0 = giữ thời gian chờ thật
         for r, (lbl, var) in enumerate((("Vùng chạm random (px):", self.touch_area_var),
                                          ("Thời gian swipe mặc định (ms):", self.swipe_dur_var),
                                          ("Nhấn giữ mặc định (ms):", self.long_ms_var),
@@ -2314,6 +2315,12 @@ class RecorderApp(tk.Tk):
                                          ("📷 Rút SLEEP trước lệnh ảnh còn (ms, 0=giữ):", self.rec_cap_var))):
             ttk.Label(grid, text=lbl).grid(row=r, column=0, sticky="w")
             ttk.Entry(grid, textvariable=var, width=7).grid(row=r, column=1, sticky="w", padx=4)
+
+        def _save_cap(*_):
+            c_ = load_config()
+            c_["rec_cap"] = self._int(self.rec_cap_var, 0)
+            save_config(c_)
+        self.rec_cap_var.trace_add("write", _save_cap)
 
         kind_fr = ttk.Frame(opt)
         kind_fr.pack(fill="x", pady=2)
@@ -2514,7 +2521,7 @@ class RecorderApp(tk.Tk):
             return acts
         kind = "tap_if" if self.rec_kind_var.get() == "TAP_IF" else "wait_tap_if"
         box = max(40, self._int(self.rec_box_var, 120))
-        cap = self._int(self.rec_cap_var, 300)
+        cap = self._int(self.rec_cap_var, 0)
         out = []
         for a in acts:
             tp = a.pop("_tp", None)
@@ -2523,6 +2530,7 @@ class RecorderApp(tk.Tk):
                 if new is not a and kind == "wait_tap_if" and cap > 0:
                     prev = out[-1] if out else (self.actions[-1] if self.actions else None)
                     if prev and prev.get("type") == "sleep" and prev.get("ms", 0) > cap:
+                        prev.setdefault("rec_ms", prev["ms"])   # nhớ thời gian thật để trả lại được
                         prev["ms"] = cap        # WAIT_TAP_IF tự chờ ảnh -> không cần SLEEP dài
                 a = new
             out.append(a)
@@ -3337,6 +3345,20 @@ class RecorderApp(tk.Tk):
             done.append(f"#{i + 1}: {len(a['alts']) + 1} ảnh")
         self._refresh_list(select=idx)
         self.info_label.config(text="➕ Đã thêm trạng thái: " + ", ".join(done) + " — chạy: khớp ảnh nào cũng bấm.")
+
+    def restore_real_sleeps(self):
+        """SLEEP bị rút còn 300ms trước lệnh ảnh/màu → trả lại đúng thời gian chờ thật lúc ghi."""
+        sel = self._sel_actions()
+        pool = sel if sel else list(range(len(self.actions)))
+        idx = [i for i in pool if self.actions[i].get("type") == "sleep" and self.actions[i].get("rec_ms")]
+        if not idx:
+            self.info_label.config(text="Không có SLEEP nào bị rút ngắn (hoặc script ghi bằng bản cũ, "
+                                        "không còn lưu thời gian thật).")
+            return
+        for i in idx:
+            self.actions[i]["ms"] = int(self.actions[i].pop("rec_ms"))
+        self._refresh_list(select=idx)
+        self.info_label.config(text=f"⏱ Đã trả {len(idx)} dòng SLEEP về thời gian chờ thật lúc ghi.")
 
     def toggle_still_selected(self):
         idx = self._sel_at()

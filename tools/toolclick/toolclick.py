@@ -6993,6 +6993,9 @@ class App(tk.Tk):
         ttk.Button(r2, text="JSON", command=self.load_recorded_json, width=5).pack(side="left", padx=1)
         ttk.Button(r2, text="WS", command=self.toggle_ws, width=4).pack(side="left", padx=1)
         ttk.Button(top, text="Load JSON", command=self.load_recorded_json).pack(side="left", padx=2)
+        self.dash_btn = ttk.Button(top, text="📊 Theo dõi", command=self.open_dashboard)
+        self.dash_btn.pack(side="left", padx=4)
+        self.after(3000, self._dash_tick)
         ttk.Label(top, text="Delay mult:").pack(side="left", padx=(16, 4))
         self.global_delay_var = tk.StringVar(value=self.config_data.get("global_delay", "1.0"))
         ttk.Entry(top, textvariable=self.global_delay_var, width=6).pack(side="left")
@@ -7285,6 +7288,227 @@ class App(tk.Tk):
         bufs = self.__dict__.setdefault("_log_buf", {})
         bufs.setdefault(serial, collections.deque(maxlen=200)).append(f"[{ts}] {msg}")
         self.__dict__.setdefault("_pending_logs", collections.deque(maxlen=20000)).append((serial, ts, msg))
+        try:
+            self._stat_feed(serial, str(msg))
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------
+    # 📊 Theo dõi nhiều máy: đọc log từng máy → số bấm / hụt / phục hồi / kẹt / màn hình / lỗi gần nhất
+    # ------------------------------------------------------------------
+    def _stat_feed(self, serial, msg):
+        ds = self.__dict__.setdefault("_dstat", {})
+        now = time.time()
+        if msg.startswith("OK: ") or msg.startswith("Chạy: "):        # bắt đầu chạy → đếm lại
+            ds[serial] = None
+        st = ds.get(serial)
+        if st is None:
+            st = ds[serial] = {"start": now, "taps": 0, "miss": 0, "warn": 0, "recover": 0, "stuck": 0,
+                               "last_ok": now, "last_err": "", "err_t": 0.0, "state": "", "state_t": now,
+                               "recent": collections.deque(maxlen=40)}
+        if "🔀 STATE" in msg and "→" in msg:
+            st["state"] = msg.split("→", 1)[1].strip().split(" (")[0]
+            st["state_t"] = now
+        bad = ""
+        if "⏰ Kẹt" in msg and "→ phục hồi" in msg:
+            st["stuck"] += 1
+            bad = msg
+        elif msg.startswith("🛟 Lệnh"):
+            st["recover"] += 1
+            st["recent"].append(now)
+            bad = msg
+        elif "⛔ DỪNG" in msg or "[ERROR]" in msg or "[CONN]" in msg:
+            bad = msg
+        elif "[WARN]" in msg:
+            st["warn"] += 1
+            bad = msg
+        if bad:
+            st["last_err"], st["err_t"] = bad.replace("[WARN] ", "")[:160], now
+        if "không thấy" in msg or "chưa biến mất" in msg or "bấm 2 lần mà" in msg:
+            st["miss"] += 1
+        if "→ chạm" in msg or "→ TAP" in msg or msg.startswith("TAP ") or msg.startswith("TAP_COLOR"):
+            st["taps"] += 1
+            st["last_ok"] = now
+        elif " OK" in msg or "✅" in msg:
+            st["last_ok"] = now
+
+    def _dash_rows(self):
+        """Mỗi máy 1 dòng: (mức 0 xanh / 1 cam / 2 đỏ / -1 nghỉ, số máy, serial, các cột, lý do)."""
+        now = time.time()
+        nums = device_numbers(list(self.rows))
+        ds = self.__dict__.get("_dstat", {})
+        out = []
+        for serial, info in self.rows.items():
+            w = info.get("worker")
+            status = info["status_var"].get() if info.get("status_var") else "?"
+            st = ds.get(serial) or {}
+            end = (getattr(w, "end_reason", "") or "") if w else ""
+            running = status in ("Running", "Stopping...")
+            why = []
+            lvl = 0 if running else -1
+            if status == "Disconnected":
+                lvl, why = 2, ["mất kết nối"]
+            elif not running and end and not any(k in end for k in ("Chạy hết", "Đã dừng", "Stop", "dừng tay", "Hết giờ hẹn")):
+                lvl, why = 2, [f"DỪNG: {end}"]
+            elif running:
+                idle = now - st.get("last_ok", now)
+                if idle > 180:
+                    lvl, why = 1, why + [f"{idle / 60:.0f} phút không bấm được gì"]
+                rec = [t for t in st.get("recent", []) if now - t < 600]
+                if len(rec) >= 2:
+                    lvl, why = 1, why + [f"phục hồi {len(rec)} lần / 10 phút"]
+                if st.get("state") in ("?", "LỖI") and now - st.get("state_t", now) > 20:
+                    lvl, why = 1, why + [f"ở màn '{st['state']}' {now - st['state_t']:.0f}s"]
+                if st.get("miss", 0) >= 10 and st.get("miss", 0) > st.get("taps", 0):
+                    lvl, why = 1, why + ["hụt nhiều hơn bấm được"]
+            dur = lambda t: (f"{t:.0f}s" if t < 120 else f"{t / 60:.0f}p")
+            scr = st.get("state") or ""
+            if scr:
+                scr += f" · {dur(now - st.get('state_t', now))}"
+            line = ""
+            if w is not None and running:
+                line = f"{getattr(w, 'cur_line', 0)}"
+            last_ok = st.get("last_ok")
+            out.append((lvl, nums.get(serial, 0), serial, [
+                str(nums.get(serial, "")), info.get("base_label", serial)[:22],
+                {2: "🔴 Lỗi", 1: "🟠 Cần xem", 0: "🟢 Chạy", -1: "⚪ Nghỉ"}[lvl],
+                scr, line, str(st.get("taps", 0)), str(st.get("miss", 0)),
+                f"{st.get('recover', 0)} / {st.get('stuck', 0)}",
+                (dur(now - last_ok) + " trước") if (running and last_ok) else "",
+                "; ".join(why) or st.get("last_err", "")], st))
+        out.sort(key=lambda r: (-r[0] if r[0] >= 0 else 1, r[1]))
+        return out
+
+    def _dash_counts(self):
+        c = {2: 0, 1: 0, 0: 0, -1: 0}
+        for r in self._dash_rows():
+            c[r[0]] += 1
+        return c
+
+    def _dash_tick(self):
+        """Nút 📊 trên thanh công cụ luôn hiện số máy lỗi / cần xem (không phải mở bảng)."""
+        try:
+            c = self._dash_counts()
+            b = getattr(self, "dash_btn", None)
+            if b is not None:
+                b.config(text=f"📊 Theo dõi  🔴{c[2]} 🟠{c[1]} 🟢{c[0]}")
+        except Exception:
+            pass
+        self.after(2000, self._dash_tick)
+
+    def open_dashboard(self):
+        w0 = getattr(self, "_dash_win", None)
+        if w0 is not None and w0.winfo_exists():
+            w0.lift()
+            return
+        win = self._dash_win = tk.Toplevel(self)
+        win.title("📊 Theo dõi tất cả máy")
+        win.geometry("1180x560")
+        top = ttk.Frame(win)
+        top.pack(fill="x", padx=6, pady=4)
+        summary = tk.StringVar()
+        ttk.Label(top, textvariable=summary, font=("Segoe UI", 10, "bold")).pack(side="left")
+        only_bad = tk.BooleanVar(value=False)
+        ttk.Checkbutton(top, text="Chỉ máy có vấn đề", variable=only_bad).pack(side="left", padx=12)
+        cols = (("so", "#", 40), ("ten", "Máy", 150), ("tt", "Trạng thái", 90), ("man", "Màn hình", 120),
+                ("dong", "Dòng", 50), ("bam", "Bấm", 55), ("hut", "Hụt", 50), ("ph", "Phục hồi/Kẹt", 90),
+                ("cuoi", "Bấm cuối", 85), ("ly", "Lý do / lỗi gần nhất", 420))
+        tree = ttk.Treeview(win, columns=[c[0] for c in cols], show="headings", selectmode="extended")
+        for k, t, wd in cols:
+            tree.heading(k, text=t)
+            tree.column(k, width=wd, anchor="w", stretch=(k == "ly"))
+        tree.tag_configure("2", background="#f8d0d0")
+        tree.tag_configure("1", background="#fde7c4")
+        tree.tag_configure("-1", foreground="#888888")
+        sb = ttk.Scrollbar(win, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=sb.set)
+        tree.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=4)
+        sb.pack(side="left", fill="y", pady=4)
+        ttk.Label(win, text="Đỏ = máy đã DỪNG vì lỗi · Cam = đang chạy nhưng có dấu hiệu kẹt / hụt nhiều / phục hồi liên tục.\n"
+                            "Nhấp đúp 1 dòng = xem log máy đó.", foreground="#555").pack(side="bottom")
+        bf = ttk.Frame(win)
+        bf.pack(side="right", fill="y", padx=6)
+
+        def sel():
+            return [i for i in tree.selection()]
+
+        def restart_bad():
+            ss = sel() or [r[2] for r in self._dash_rows() if r[0] == 2]
+            n = 0
+            for s_ in ss:
+                info = self.rows.get(s_)
+                if info and info.get("worker") and not info["worker"].is_running():
+                    info["worker"].start()
+                    n += 1
+            summary.set(f"▶ Đã chạy lại {n} máy")
+
+        def stop_sel():
+            for s_ in sel():
+                info = self.rows.get(s_)
+                if info and info.get("worker"):
+                    info["worker"].stop()
+
+        def show_log(s_=None):
+            s_ = s_ or (sel() or [None])[0]
+            if not s_:
+                return
+            lw = tk.Toplevel(win)
+            lw.title(f"Log máy {s_}")
+            lw.geometry("820x480")
+            tx = tk.Text(lw, font=("Consolas", 9), wrap="none")
+            tx.pack(fill="both", expand=True)
+            lines = list(self.__dict__.get("_log_buf", {}).get(s_, []))
+            for ln in lines:
+                tg = "e" if ("⛔" in ln or "[ERROR]" in ln or "⏰ Kẹt" in ln) else "w" if ("[WARN]" in ln or "🛟" in ln) \
+                    else "s" if "🔀 STATE" in ln else ""
+                tx.insert("end", ln + "\n", tg)
+            tx.tag_configure("e", foreground="#c0392b")
+            tx.tag_configure("w", foreground="#d35400")
+            tx.tag_configure("s", foreground="#2471a3")
+            tx.see("end")
+            ttk.Button(lw, text="Chi tiết máy", command=lambda: self.show_device_detail(s_)).pack(pady=3)
+
+        def export():
+            d = os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs")
+            os.makedirs(d, exist_ok=True)
+            fp = os.path.join(d, time.strftime("bao_cao_%Y%m%d_%H%M%S.csv"))
+            import csv
+            with open(fp, "w", newline="", encoding="utf-8-sig") as f:
+                wr = csv.writer(f)
+                wr.writerow([c[1] for c in cols] + ["Serial"])
+                for r in self._dash_rows():
+                    wr.writerow(r[3] + [r[2]])
+            summary.set(f"📄 Đã lưu {fp}")
+
+        for t_, cmd in (("📋 Xem log", show_log), ("▶ Chạy lại máy lỗi", restart_bad), ("■ Dừng máy chọn", stop_sel),
+                        ("📄 Xuất báo cáo", export)):
+            ttk.Button(bf, text=t_, command=cmd, width=18).pack(pady=3)
+        tree.bind("<Double-1>", lambda e: show_log(tree.identify_row(e.y) or None))
+
+        def refresh():
+            if not win.winfo_exists():
+                return
+            rows = self._dash_rows()
+            c = {2: 0, 1: 0, 0: 0, -1: 0}
+            for r in rows:
+                c[r[0]] += 1
+            if not summary.get().startswith(("▶", "📄")) or int(time.time()) % 6 == 0:
+                summary.set(f"🔴 {c[2]} dừng lỗi · 🟠 {c[1]} cần xem · 🟢 {c[0]} chạy tốt · ⚪ {c[-1]} nghỉ")
+            keep = set(tree.selection())
+            want = [r for r in rows if not only_bad.get() or r[0] >= 1]
+            have = list(tree.get_children())
+            for iid in have:
+                if iid not in {r[2] for r in want}:
+                    tree.delete(iid)
+            for k, r in enumerate(want):
+                if tree.exists(r[2]):
+                    tree.item(r[2], values=r[3], tags=(str(r[0]),))
+                    tree.move(r[2], "", k)
+                else:
+                    tree.insert("", k, iid=r[2], values=r[3], tags=(str(r[0]),))
+            tree.selection_set([i for i in keep if tree.exists(i)])
+            win.after(1000, refresh)
+        refresh()
 
     def _flush_logs(self):
         pend = self.__dict__.get("_pending_logs")

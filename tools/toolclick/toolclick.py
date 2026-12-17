@@ -4023,8 +4023,12 @@ def _parse_at_tokens(tokens):
             a["off"] = (int(float(ox)), int(float(oy)))
         elif t.upper() == "STILL":                   # chờ vùng quanh nút đứng yên rồi mới tìm
             a["still"] = True
-        elif t.upper() == "EDGE":                    # so theo đường viền (nút đổi màu / nhấp nháy / phát sáng)
+        elif t.upper() == "EDGE":                    # ảnh thường không khớp → thử so theo đường viền
             a["edge"] = True
+        elif t.upper().startswith("GONE="):          # bấm xong ảnh phải biến mất trong GONE giây (xác nhận đã ăn)
+            a["gone"] = max(0.0, float(t[5:]))
+        elif t.upper().startswith("CONFIRM="):       # phải thấy ảnh N khung liên tiếp mới bấm (tránh flash)
+            a["confirm"] = max(1, min(5, int(float(t[8:]))))
         elif t.upper().startswith("LEAD="):          # vật đang chạy: bấm đón đầu sau LEAD mili-giây
             a["lead"] = max(0, int(float(t[5:])))
         elif t.upper().startswith("COL="):           # HOẶC điểm chạm đúng màu này cũng bấm
@@ -4500,6 +4504,18 @@ def _screen_match(serial, d, max_age=0.0):
     return ok, (bad or f"lệch {worst}")
 
 
+_STATE = {}         # serial -> màn hình (state) đang ở
+
+
+def _state_to(serial, new, log_fn=None, why=""):
+    """Ghi rõ mỗi lần đổi màn hình: 'Sảnh → Trận', '? → ELSE recover.txt'."""
+    old = _STATE.get(serial)
+    if old != new:
+        _STATE[serial] = new
+        if log_fn:
+            log_fn(serial, f"🔀 STATE {old or 'bắt đầu'} → {new}" + (f" ({why})" if why else ""))
+
+
 def _which_screen(serial, names):
     """Tên màn hình đầu tiên (theo thứ tự names) khớp với màn hình hiện tại, hoặc None. Cả lượt dùng chung 1 khung hình."""
     defs = _SCREEN_DEFS.get(serial, {})
@@ -4723,6 +4739,10 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
             elif log_fn:
                 log_fn(serial, f"TAP_MOTION: {to_:g}s không thấy gì chuyển động quanh ({x_},{y_}) → bỏ qua")
 
+        elif op == "ON_FAIL":
+            # ON_FAIL phuc_hoi.txt [n] — do worker xử lý (đặt ở script chính); trong script con thì bỏ qua
+            if log_fn: log_fn(serial, "ON_FAIL chỉ có tác dụng trong script chính (đang ở script con → bỏ qua)")
+
         elif op in ("TAP_COLORS", "WAIT_TAP_COLORS") and len(tokens) >= 5:
             # TAP_COLORS x y sai_số x1,y1,màu ... [FB] | WAIT_TAP_COLORS x y sai_số giây x1,y1,màu ... [FB] [lỗi.txt]
             tx0, ty0, tol = int(float(tokens[1])), int(float(tokens[2])), int(float(tokens[3]))
@@ -4734,6 +4754,8 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
             pts, rest = split_pts(rest)
             fb = any(t.upper() == "FB" for t in rest)
             fail = next((t for t in rest if t.lower().endswith(".txt")), "")
+            gone = next((float(t[5:]) for t in rest if t.upper().startswith("GONE=")), 0.0)
+            n_conf = next((max(1, min(5, int(float(t[8:])))) for t in rest if t.upper().startswith("CONFIRM=")), 1)
             if not pts:
                 if log_fn: log_fn(serial, f"[WARN] {op}: thiếu điểm màu (dạng x,y,RRGGBB)")
             else:
@@ -4741,10 +4763,32 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
                 stop_ev = _STOP_EVENTS.get(serial)
                 while True:
                     ok, worst, bad = _colors_ok(serial, pts, tol)
+                    for _ in range(n_conf - 1 if ok else 0):     # CONFIRM: giữ đúng màu vài khung liên tiếp
+                        _isleep(serial, 0.1)
+                        if not _colors_ok(serial, pts, tol)[0]:
+                            ok = False
+                            break
                     if ok:
                         px, py = _adapt_xy(serial, tx0, ty0)
                         tx, ty = precise_tap(serial, px, py, jitter=3)
                         if log_fn: log_fn(serial, f"{op}: {len(pts)} điểm đúng màu (lệch ≤ {worst}) → TAP {tx},{ty}")
+                        for attempt in ((1, 2) if gone > 0 else ()):   # GONE: màu phải đổi (nút biến mất) sau khi bấm
+                            t_g = time.time()
+                            while time.time() - t_g < gone and _colors_ok(serial, pts, tol)[0]:
+                                _isleep(serial, max(0.15, _poll_gap(serial)))
+                            if not _colors_ok(serial, pts, tol)[0]:
+                                if log_fn: log_fn(serial, f"{op}: ✅ màu đã đổi sau {time.time() - t_g:.1f}s → bấm thành công")
+                                break
+                            if attempt == 1:
+                                if log_fn: log_fn(serial, f"{op}: màu chưa đổi sau {gone:g}s → bấm lại 1 lần")
+                                precise_tap(serial, px, py, jitter=0)
+                            else:
+                                msg = f"{op}: bấm 2 lần mà màu vẫn y nguyên sau {gone:g}s → thao tác chưa ăn"
+                                if op == "WAIT_TAP_COLORS" and fail:
+                                    if log_fn: log_fn(serial, msg + f" → chạy {os.path.basename(fail)}")
+                                    _run_script_file(serial, _resolve_script(fail, base_dir), delay_mul, global_rand, log_fn)
+                                elif log_fn:
+                                    log_fn(serial, "[WARN] " + msg)
                         break
                     if stop_ev is not None and stop_ev.is_set():
                         break
@@ -4814,6 +4858,7 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
                     ok, note = _screen_match(serial, d)
                     if ok:
                         if log_fn: log_fn(serial, f"WAIT_SCREEN: đã ở màn hình «{nm}»")
+                        _state_to(serial, nm, log_fn)
                         break
                     if stop_ev is not None and stop_ev.is_set():
                         break
@@ -4852,10 +4897,12 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
                 _isleep(serial, _poll_gap(serial))
             if hit:
                 path = dict(mapping)[hit]
+                _state_to(serial, hit, log_fn)
                 if log_fn: log_fn(serial, f"SCREEN_SWITCH: đang ở «{hit}» → chạy {os.path.basename(path)}")
                 _run_script_file(serial, _resolve_script(path, base_dir), delay_mul, global_rand, log_fn)
             elif not (stop_ev is not None and stop_ev.is_set()):
                 if else_:
+                    _state_to(serial, "?", log_fn, f"lạ → {os.path.basename(else_)}")
                     if log_fn: log_fn(serial, f"SCREEN_SWITCH: {timeout:g}s không nhận ra màn hình nào → chạy {os.path.basename(else_)}")
                     _run_script_file(serial, _resolve_script(else_, base_dir), delay_mul, global_rand, log_fn)
                 elif log_fn:
@@ -4974,23 +5021,64 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
             def find_any(fresh=False):
                 """Thử lần lượt các ảnh của nút → (dx, dy, fx, fy, score) — fx None nếu không ảnh nào khớp."""
                 r0 = None
-                for k_, tp_ in enumerate(tpls):
-                    _TL.edge = bool(a.get("edge"))
-                    try:
-                        r_ = find_template_at(serial, tp_, sx_, sy_, a["radius"], a["min_score"],
-                                              base_dir=base_dir, fresh=fresh)
-                    except FileNotFoundError:
-                        if k_ == 0:
-                            raise
-                        continue
-                    finally:
-                        _TL.edge = False
-                    if r_[2] is not None:
-                        used[0] = os.path.basename(tp_)
-                        return r_
-                    if r0 is None or (r_[4] or 0) > (r0[4] or 0):
-                        r0 = r_
+                for edge_ in ((False, True) if a.get("edge") else (False,)):   # ảnh thường → (EDGE) đường viền
+                    for k_, tp_ in enumerate(tpls):
+                        _TL.edge = edge_
+                        try:
+                            r_ = find_template_at(serial, tp_, sx_, sy_, a["radius"], a["min_score"],
+                                                  base_dir=base_dir, fresh=fresh)
+                        except FileNotFoundError:
+                            if k_ == 0:
+                                raise
+                            continue
+                        finally:
+                            _TL.edge = False
+                        if r_[2] is not None:
+                            used[0] = os.path.basename(tp_) + (" (viền)" if edge_ else "")
+                            return r_
+                        if r0 is None or (r_[4] or 0) > (r0[4] or 0):
+                            r0 = r_
+                    fresh = False                        # lượt viền dùng lại đúng khung hình vừa chụp
                 return r0
+
+            def color_now():
+                """Màu tại điểm chạm có đúng COL không → (đúng?, độ lệch, rgb)."""
+                rgb_ = _screen_rgb_at(serial, px, py)
+                if not rgb_:
+                    return False, 999, None
+                dif_ = _color_diff(rgb_, col[0])
+                return dif_ <= col[1], dif_, rgb_
+
+            def present():
+                """Nút còn trên màn hình không (ảnh hoặc màu)?"""
+                if find_any(fresh=True)[2] is not None:
+                    return True
+                return bool(col) and color_now()[0]
+
+            def wait_gone(tx_, ty_):
+                """GONE: bấm xong nút phải biến mất trong a['gone'] giây; chưa mất → bấm lại 1 lần."""
+                g = a.get("gone")
+                if not g:
+                    return True
+                for attempt in (1, 2):
+                    t_g = time.time()
+                    while time.time() - t_g < g:
+                        _isleep(serial, max(0.15, _poll_gap(serial)))
+                        if stop_ev is not None and stop_ev.is_set():
+                            return True
+                        if not present():
+                            if log_fn: log_fn(serial, f"{op}: ✅ {name} đã biến mất sau {time.time() - t_g:.1f}s → bấm thành công")
+                            return True
+                    if attempt == 1:
+                        if log_fn: log_fn(serial, f"{op}: {name} chưa biến mất sau {g:g}s → bấm lại 1 lần")
+                        precise_tap(serial, tx_, ty_, jitter=0)
+                msg_ = f"{op}: bấm 2 lần mà {name} vẫn còn sau {g:g}s → thao tác chưa ăn"
+                if op == "WAIT_TAP_IF" and a["files"]:
+                    if log_fn: log_fn(serial, msg_ + f" → chạy {os.path.basename(a['files'][0])}")
+                    _run_script_file(serial, _resolve_script(a["files"][0], base_dir), delay_mul, global_rand, log_fn)
+                elif log_fn:
+                    log_fn(serial, "[WARN] " + msg_)
+                return False
 
             if a.get("still"):                         # chờ hiệu ứng / chuyển cảnh dừng rồi mới tìm
                 k_ = (get_screen_size(serial)[0] / float(_script_src(serial)[0])) if _script_src(serial) else 1.0
@@ -5000,22 +5088,37 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
                     log_fn(serial, f"{op}: {'màn hình đứng yên' if ok_s else 'chờ đứng yên quá lâu (vẫn tìm tiếp)'} "
                                    f"sau {w_s:.1f}s ({d_s:.1f}% đổi)")
             tries = 0
+            n_conf = int(a.get("confirm", 1) or 1)
             while True:
+                if col:                                # 1) màu tại điểm chạm (nhanh nhất) → 2) ảnh → 3) viền
+                    okc_, dif, rgb = color_now()
+                    if rgb:
+                        if dif < col_best:
+                            col_best, col_seen = dif, rgb
+                        if okc_:
+                            for _ in range(n_conf - 1):        # CONFIRM: màu phải giữ nguyên vài khung
+                                _isleep(serial, 0.1)
+                                if not color_now()[0]:
+                                    okc_ = False
+                                    break
+                            if okc_:
+                                col_hit = dif
+                                break
                 dx, dy, fx, fy, score = find_any(fresh=tries > 0)
                 tries += 1
                 best = max(best, score or 0.0)
+                if fx is not None and n_conf > 1:      # CONFIRM=n: thấy n khung liên tiếp, cùng chỗ, mới tính
+                    tol_px = max(15, int(30 * _template_ratio(serial)))
+                    for _ in range(n_conf - 1):
+                        _isleep(serial, 0.1)
+                        h2 = find_any(fresh=True)
+                        if h2[2] is None or (not a.get("lead") and abs(h2[2] - fx) + abs(h2[3] - fy) > tol_px):
+                            if log_fn: log_fn(serial, f"{op}: {used[0]} chỉ thoáng qua (không giữ {n_conf} khung) → chưa bấm")
+                            fx = None
+                            break
                 if fx is not None:
                     hit = (dx, dy, fx, fy, score)
                     break
-                if col:                                # không thấy ảnh → thử màu tại điểm chạm
-                    rgb = _screen_rgb_at(serial, px, py)
-                    if rgb:
-                        dif = _color_diff(rgb, col[0])
-                        if dif < col_best:
-                            col_best, col_seen = dif, rgb
-                        if dif <= col[1]:
-                            col_hit = dif
-                            break
                 if stop_ev is not None and stop_ev.is_set():
                     break
                 if timeout <= 0:                       # TAP_IF: thử 3 khung hình liên tiếp (hiệu ứng nhấp nháy)
@@ -5061,10 +5164,12 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
                 tx, ty = precise_tap(serial, tx, ty, jitter=0 if a.get("lead") else None)
                 if log_fn: log_fn(serial, f"{op}: thấy {used[0]} điểm {score:.3f} → chạm ({tx},{ty}){lead_txt}")
                 log_ok(f"({tx},{ty}) score={score:.3f}")
+                wait_gone(tx, ty)
             elif col_hit is not None:
                 tx, ty = precise_tap(serial, px, py, jitter=3)
-                if log_fn: log_fn(serial, f"{op}: không thấy {name} nhưng ĐÚNG MÀU #{col[0]} (lệch {col_hit}) → chạm ({tx},{ty})")
+                if log_fn: log_fn(serial, f"{op}: ĐÚNG MÀU #{col[0]} (lệch {col_hit}) tại điểm bấm → chạm ({tx},{ty})")
                 log_ok(f"({tx},{ty}) theo màu")
+                wait_gone(tx, ty)
             elif a.get("fb"):
                 px, py = precise_tap(serial, px, py)
                 if log_fn: log_fn(serial, f"{op}: không thấy {name} (điểm cao nhất {best:.3f}){best_col_txt} → vẫn bấm toạ độ ({px},{py})")
@@ -5809,6 +5914,8 @@ class DeviceWorker:
                                               f"→ tự quy đổi toạ độ + ảnh mẫu")
                 cmds = [(i, raw) for i, raw in enumerate(lines)
                         if raw.strip() and not raw.strip().startswith("#")]
+                on_fail = None                 # (script phục hồi, số lần tối đa) — do dòng ON_FAIL đặt
+                fail_streak = getattr(self, "_fail_streak", 0)
                 k = 0
                 if self.start_line > 1 and cmds:
                     k = min(self.start_line, len(cmds)) - 1
@@ -5839,6 +5946,14 @@ class DeviceWorker:
                         # Không log mỗi lệnh để tăng tốc
                         # self.log(self.serial, f"→ {tokens[0]} {tokens[1] if len(tokens)>1 else ''}")
                         # Đăng ký WATCH_TAP (không thực thi ngay)
+                        if tokens[0].upper() == "ON_FAIL" and len(tokens) >= 2:   # nhánh thoát khi script bị DỪNG
+                            first_ = on_fail is None
+                            on_fail = (_resolve_script(tokens[1], os.path.dirname(path)),
+                                       int(float(tokens[2])) if len(tokens) >= 3 else 3)
+                            if first_ and fail_streak == 0:
+                                self.log(self.serial, f"🛟 Lỗi → chạy {os.path.basename(on_fail[0])} rồi chạy lại từ đầu "
+                                         f"(tối đa {on_fail[1]} lần liền)")
+                            continue
                         if tokens and tokens[0].upper() == "WATCH_TAP" and len(tokens) >= 2:
                             tmpl = resolve_template_path(tokens[1], os.path.dirname(path))
                             score = float(tokens[2]) if len(tokens) >= 3 else 0.65
@@ -5860,7 +5975,18 @@ class DeviceWorker:
                             )
                             consecutive_fail = 0
                         except ScriptStop as e:
-                            self.end_reason = f"Lệnh {k}: {e}"
+                            if on_fail and fail_streak < on_fail[1] and not self._stop.is_set():
+                                fail_streak += 1
+                                _state_to(self.serial, "LỖI", self.log, f"lệnh {k}: {str(e)[:60]}")
+                                self.log(self.serial, f"🛟 Lệnh {k} lỗi: {e} → chạy {os.path.basename(on_fail[0])}, "
+                                                      f"rồi chạy lại từ đầu (lần {fail_streak}/{on_fail[1]})")
+                                try:
+                                    _run_script_file(self.serial, on_fail[0], delay_mul, (gr_min, gr_max), self.log)
+                                except ScriptStop as e2:
+                                    self.log(self.serial, f"🛟 Script phục hồi cũng lỗi: {e2}")
+                                k = 0
+                                continue
+                            self.end_reason = f"Lệnh {k}: {e}" + (f" (đã phục hồi {fail_streak} lần vẫn lỗi)" if on_fail else "")
                             self.log(self.serial, f"⛔ DỪNG script: {e}")
                             if self.app_ref:
                                 self.app_ref.notify_master(self.serial, f"Dừng script: {e}")
@@ -5877,6 +6003,10 @@ class DeviceWorker:
                                 self.end_reason = f"5 lệnh lỗi liên tiếp, lệnh {k}: {e}"
                                 self.log(self.serial, "[CONN] Too many failures, checking connection...")
                                 break
+                if k >= len(cmds) and not self._stop.is_set():
+                    self._fail_streak = 0          # chạy trọn 1 vòng không lỗi → đếm lại số lần phục hồi
+                else:
+                    self._fail_streak = fail_streak
                 if not loop:
                     break
             except Exception as e:
@@ -5911,7 +6041,9 @@ CMD_HELP = {
     "TAP_IF": "TAP_IF ảnh x y r điểm [XY] [OFF=dx,dy] [COL=màu,sai_số] [FB] — Chụp màn hình, tìm ảnh quanh (x, y) trong bán kính r.\n"
               "Có COL: thấy ảnh HOẶC (x, y) đúng màu là bấm. Ảnh có thể là a.png|b.png (nhiều trạng thái).\n"
               "STILL: chờ đứng yên rồi mới tìm. LEAD=ms: vật đang chạy → bấm đón đầu. Ảnh có file .mask.png thì bỏ qua phần động.\n"
-              "EDGE: so theo ĐƯỜNG VIỀN, bỏ qua màu/độ sáng → nút đổi màu, nhấp nháy, phát sáng vẫn nhận ra.\n"
+              "EDGE: ảnh thường không khớp thì thử tiếp theo ĐƯỜNG VIỀN (bỏ qua màu/độ sáng) → nút đổi màu, nhấp nháy, phát sáng vẫn nhận ra.\n"
+              "Thứ tự thử: màu COL (nhanh) → ảnh → đường viền. CONFIRM=n: phải thấy n khung liên tiếp (~0.1s/khung) mới bấm → tránh bấm nhầm hình thoáng qua.\n"
+              "GONE=giây: bấm xong nút phải BIẾN MẤT trong ngần ấy giây; chưa mất → bấm lại 1 lần, vẫn còn → (WAIT) chạy lỗi.txt / cảnh báo.\n"
               "Thấy → bấm. Không thấy → bỏ qua (có FB thì vẫn bấm theo toạ độ).\n"
               "XY = bấm đúng toạ độ ghi; OFF = ảnh lệch so với điểm bấm.",
     "WAIT_TAP_IF": "WAIT_TAP_IF ảnh x y giây r điểm [XY] [OFF] [FB] [lỗi.txt] — Chờ tối đa 'giây' cho tới khi thấy ảnh quanh (x, y) rồi bấm.\n"
@@ -5935,9 +6067,9 @@ CMD_HELP = {
                   "Dùng sau chuyển cảnh / hiệu ứng nhận thưởng thay cho SLEEP đoán mò. Hết giờ vẫn chạy tiếp.",
     "TAP_MOTION": "TAP_MOTION x y r [giây] [diện_tích] [LEAD=ms] [FB] — Bấm vào vật ĐANG CHUYỂN ĐỘNG trong vùng quanh (x, y).\n"
                   "LEAD = bấm đón đầu (vật chạy tới đâu sau LEAD ms). Không thấy gì động → bỏ qua (FB: bấm toạ độ).",
-    "TAP_COLORS": "TAP_COLORS x y sai_số x1,y1,màu x2,y2,màu ... [FB] — Kiểm tra NHIỀU điểm màu cùng lúc (1 lần chụp). Tất cả đúng → bấm (x, y).\n"
+    "TAP_COLORS": "TAP_COLORS x y sai_số x1,y1,màu x2,y2,màu ... [FB] [CONFIRM=n] [GONE=giây] — Kiểm tra NHIỀU điểm màu cùng lúc (1 lần chụp). Tất cả đúng → bấm (x, y).\n"
                   "Chắc chắn hơn 1 điểm màu, nhanh hơn dò ảnh nhiều. Sai → bỏ qua (FB: vẫn bấm toạ độ).",
-    "WAIT_TAP_COLORS": "WAIT_TAP_COLORS x y sai_số giây x1,y1,màu ... [FB] [lỗi.txt] — Chờ tối đa 'giây' tới khi MỌI điểm đúng màu rồi bấm (x, y).\n"
+    "WAIT_TAP_COLORS": "WAIT_TAP_COLORS x y sai_số giây x1,y1,màu ... [FB] [CONFIRM=n] [GONE=giây] [lỗi.txt] — Chờ tối đa 'giây' tới khi MỌI điểm đúng màu rồi bấm (x, y).\n"
                        "Hết giờ: FB → bấm toạ độ; lỗi.txt → chạy file đó; không có → DỪNG script.",
     "IF_COLORS": "IF_COLORS sai_số x1,y1,màu ... a.txt [b.txt] — Mọi điểm đúng màu → chạy a.txt, không → chạy b.txt (dấu - = không chạy gì).",
     "SCREEN_DEF": "SCREEN_DEF tên sai_số x1,y1,màu ...  hoặc  SCREEN_DEF tên IMG ảnh x y r điểm — Khai báo DẤU HIỆU nhận ra 1 màn hình\n"
@@ -5945,6 +6077,9 @@ CMD_HELP = {
                   "Đặt ở đầu script (hoặc 1 file chung rồi INCLUDE).",
     "WAIT_SCREEN": "WAIT_SCREEN tên giây [lỗi.txt] — Chờ tới khi máy ở đúng màn hình 'tên' (theo SCREEN_DEF).\n"
                    "Hết giờ: có lỗi.txt → chạy file đó; không có → DỪNG script.",
+    "ON_FAIL": "ON_FAIL phuc_hoi.txt [n=3] — Nhánh thoát: khi 1 lệnh làm script DỪNG (chờ ảnh/màn hình quá giờ...),\n"
+               "chạy phuc_hoi.txt (vd KEY 4, đóng popup, APP_RESTART) rồi chạy lại TỪ ĐẦU. Lỗi liền n lần mới dừng hẳn.\n"
+               "Đặt ở đầu script chính. Chạy trọn 1 vòng không lỗi thì đếm lại từ 0.",
     "SCREEN_SWITCH": "SCREEN_SWITCH giây tên1=a.txt tên2=b.txt ... [ELSE=c.txt] — Nhận ra máy đang ở màn hình nào → chạy đúng script của màn đó.\n"
                      "Không nhận ra trong 'giây' → chạy ELSE (vd KEY BACK / đóng popup) để tự phục hồi.",
     "APP_START": "APP_START gói — Mở game / app (vd com.abc.game).",

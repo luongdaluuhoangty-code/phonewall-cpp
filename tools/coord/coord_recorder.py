@@ -1058,8 +1058,12 @@ def parse_line(line):
                     a["off"] = [int(float(ox)), int(float(oy))]
                 elif tk_.upper() == "STILL":                # chờ vùng quanh nút đứng yên rồi mới tìm
                     a["still"] = True
-                elif tk_.upper() == "EDGE":                 # so theo đường viền (nút đổi màu / nhấp nháy)
+                elif tk_.upper() == "EDGE":                 # ảnh thường không khớp → thử theo đường viền
                     a["edge"] = True
+                elif tk_.upper().startswith("GONE="):       # bấm xong nút phải biến mất
+                    a["gone"] = float(tk_[5:])
+                elif tk_.upper().startswith("CONFIRM="):    # thấy n khung liên tiếp mới bấm
+                    a["confirm"] = max(1, min(5, int(float(tk_[8:]))))
                 elif tk_.upper().startswith("LEAD="):       # vật đang chạy → bấm đón đầu
                     a["lead"] = int(float(tk_[5:]))
                 elif tk_.upper().startswith("COL="):        # hoặc đúng màu tại điểm chạm cũng bấm
@@ -1096,9 +1100,15 @@ def parse_line(line):
             for tk_ in rest_:
                 if tk_.upper() == "FB":
                     a["fallback"] = True
+                elif tk_.upper().startswith("GONE="):
+                    a["gone"] = float(tk_[5:])
+                elif tk_.upper().startswith("CONFIRM="):
+                    a["confirm"] = max(1, min(5, int(float(tk_[8:]))))
                 elif tk_.lower().endswith(".txt"):
                     a["fail"] = tk_
             return a
+        if op == "ON_FAIL" and n >= 2:
+            return {"type": "on_fail", "fail": parts[1], "times": int(float(parts[2])) if n >= 3 else 3}
         if op == "IF_COLORS" and n >= 4:
             pts, rest_ = split_pts(parts[2:])
             if not pts:
@@ -1375,6 +1385,10 @@ def action_lines(a, ctx):
             xy += " EDGE"
         if a.get("lead") and t in ("tap_if", "wait_tap_if"):
             xy += f" LEAD={int(a['lead'])}"
+        if int(a.get("confirm", 1) or 1) > 1:
+            xy += f" CONFIRM={int(a['confirm'])}"
+        if a.get("gone") and t in ("tap_if", "wait_tap_if"):
+            xy += f" GONE={float(a['gone']):g}"
         if a.get("fallback") and t in ("tap_if", "wait_tap_if"):
             xy += " FB"
         ctx["needs"].add("TAP_IF / WAIT_TAP_IF / IF_IMG_AT (toolclick v2.5 trở lên)")
@@ -1419,6 +1433,9 @@ def action_lines(a, ctx):
         if to > 0 and a.get("fail"):
             line += f" {script_ref(a['fail'], ctx, True)}"
         return [line]
+    if t == "on_fail":
+        ctx["needs"].add("ON_FAIL (toolclick bản mới)")
+        return [f"ON_FAIL {script_ref(a.get('fail', ''), ctx, True)} {int(a.get('times', 3))}"]
     if t in ("tap_colors", "if_colors", "screen_def", "wait_screen", "screen_switch", "app", "pinch"):
         ctx["needs"].add("TAP_COLORS / IF_COLORS / SCREEN_* / APP_* / PINCH (toolclick bản mới)")
         ratio = (tgt[0] / float(res[0])) if (res and tgt and res[0]) else 1.0
@@ -1431,6 +1448,10 @@ def action_lines(a, ctx):
                     else f"TAP_COLORS {x} {y} {int(a.get('tol', 30))} {pts}")
             if a.get("fallback"):
                 line += " FB"
+            if int(a.get("confirm", 1) or 1) > 1:
+                line += f" CONFIRM={int(a['confirm'])}"
+            if a.get("gone"):
+                line += f" GONE={float(a['gone']):g}"
             if to > 0 and a.get("fail"):
                 line += f" {script_ref(a['fail'], ctx, True)}"
             return [line]
@@ -1593,6 +1614,10 @@ def describe_action(a):
             s += " ⏸đứng yên"
         if a.get("edge"):
             s += " ✏viền"
+        if int(a.get("confirm", 1) or 1) > 1:
+            s += f" ✔{a['confirm']}khung"
+        if a.get("gone"):
+            s += f" 👻mất≤{float(a['gone']):g}s"
         if a.get("lead"):
             s += f" 🏃đón {a['lead']}ms"
         if a.get("fallback"):
@@ -1660,9 +1685,15 @@ def describe_action(a):
              f"→ bấm ({a.get('x')},{a.get('y')})" + (f" ⏱{to:g}s" if to > 0 else ""))
         if a.get("fallback"):
             s += " ↪sai màu vẫn bấm"
+        if int(a.get("confirm", 1) or 1) > 1:
+            s += f" ✔{a['confirm']}khung"
+        if a.get("gone"):
+            s += f" 👻mất≤{float(a['gone']):g}s"
         if a.get("fail"):
             s += f" | sai → {b(a['fail'])}"
         return s
+    if t == "on_fail":
+        return f"🛟 ON_FAIL lỗi → chạy {b(a.get('fail', ''))} rồi chạy lại từ đầu (tối đa {int(a.get('times', 3))} lần liền)"
     if t == "if_colors":
         return (f"IF_COLORS {len(a.get('points') or [])} điểm màu ±{a.get('tol', 30)} → {b(a.get('then') or '') or '-'}"
                 + (f" | ELSE → {b(a['else'])}" if a.get("else") else ""))
@@ -1722,7 +1753,9 @@ CMD_HELP = {
     "TAP_IF": "TAP_IF ảnh x y r điểm [XY] [OFF=dx,dy] [COL=màu,sai_số] [FB] — Chụp màn hình, tìm ảnh quanh (x, y) trong bán kính r.\n"
               "Có COL: thấy ảnh HOẶC (x, y) đúng màu là bấm. 🎭 = có mặt nạ bỏ phần động; '+N ảnh' = nhiều trạng thái.\n"
               "STILL (⏸): chờ đứng yên rồi mới tìm. LEAD=ms (🏃): vật đang chạy → bấm đón đầu.\n"
-              "EDGE (✏): so theo ĐƯỜNG VIỀN, bỏ qua màu/độ sáng → nút đổi màu, nhấp nháy, phát sáng vẫn nhận ra.\n"
+              "EDGE (✏): ảnh thường không khớp thì thử tiếp theo ĐƯỜNG VIỀN (bỏ qua màu/độ sáng) → nút đổi màu, nhấp nháy, phát sáng vẫn nhận ra.\n"
+              "Thứ tự thử: màu COL (nhanh) → ảnh → đường viền. CONFIRM=n: phải thấy n khung liên tiếp (~0.1s/khung) mới bấm → tránh bấm nhầm hình thoáng qua.\n"
+              "GONE=giây: bấm xong nút phải BIẾN MẤT trong ngần ấy giây; chưa mất → bấm lại 1 lần, vẫn còn → (WAIT) chạy lỗi.txt / cảnh báo.\n"
               "Thấy → bấm. Không thấy → bỏ qua (có FB thì vẫn bấm theo toạ độ).\n"
               "XY = bấm đúng toạ độ ghi; OFF = ảnh lệch so với điểm bấm.",
     "WAIT_TAP_IF": "WAIT_TAP_IF ảnh x y giây r điểm [XY] [OFF] [FB] [lỗi.txt] — Chờ tối đa 'giây' cho tới khi thấy ảnh quanh (x, y) rồi bấm.\n"
@@ -1746,9 +1779,9 @@ CMD_HELP = {
                   "Dùng sau chuyển cảnh / hiệu ứng nhận thưởng thay cho SLEEP đoán mò. Hết giờ vẫn chạy tiếp.",
     "TAP_MOTION": "TAP_MOTION x y r [giây] [diện_tích] [LEAD=ms] [FB] — Bấm vào vật ĐANG CHUYỂN ĐỘNG trong vùng quanh (x, y).\n"
                   "LEAD = bấm đón đầu (vật chạy tới đâu sau LEAD ms). Không thấy gì động → bỏ qua (FB: bấm toạ độ).",
-    "TAP_COLORS": "TAP_COLORS x y sai_số x1,y1,màu x2,y2,màu ... [FB] — Kiểm tra NHIỀU điểm màu cùng lúc (1 lần chụp). Tất cả đúng → bấm (x, y).\n"
+    "TAP_COLORS": "TAP_COLORS x y sai_số x1,y1,màu x2,y2,màu ... [FB] [CONFIRM=n] [GONE=giây] — Kiểm tra NHIỀU điểm màu cùng lúc (1 lần chụp). Tất cả đúng → bấm (x, y).\n"
                   "Chắc chắn hơn 1 điểm màu, nhanh hơn dò ảnh nhiều. Sai → bỏ qua (FB: vẫn bấm toạ độ).",
-    "WAIT_TAP_COLORS": "WAIT_TAP_COLORS x y sai_số giây x1,y1,màu ... [FB] [lỗi.txt] — Chờ tối đa 'giây' tới khi MỌI điểm đúng màu rồi bấm (x, y).\n"
+    "WAIT_TAP_COLORS": "WAIT_TAP_COLORS x y sai_số giây x1,y1,màu ... [FB] [CONFIRM=n] [GONE=giây] [lỗi.txt] — Chờ tối đa 'giây' tới khi MỌI điểm đúng màu rồi bấm (x, y).\n"
                        "Hết giờ: FB → bấm toạ độ; lỗi.txt → chạy file đó; không có → DỪNG script.",
     "IF_COLORS": "IF_COLORS sai_số x1,y1,màu ... a.txt [b.txt] — Mọi điểm đúng màu → chạy a.txt, không → chạy b.txt (dấu - = không chạy gì).",
     "SCREEN_DEF": "SCREEN_DEF tên sai_số x1,y1,màu ...  hoặc  SCREEN_DEF tên IMG ảnh x y r điểm — Khai báo DẤU HIỆU nhận ra 1 màn hình\n"
@@ -1756,6 +1789,9 @@ CMD_HELP = {
                   "Đặt ở đầu script (hoặc 1 file chung rồi INCLUDE).",
     "WAIT_SCREEN": "WAIT_SCREEN tên giây [lỗi.txt] — Chờ tới khi máy ở đúng màn hình 'tên' (theo SCREEN_DEF).\n"
                    "Hết giờ: có lỗi.txt → chạy file đó; không có → DỪNG script.",
+    "ON_FAIL": "ON_FAIL phuc_hoi.txt [n=3] — Nhánh thoát: khi 1 lệnh làm script DỪNG (chờ ảnh/màn hình quá giờ...),\n"
+               "chạy phuc_hoi.txt (vd KEY 4, đóng popup, APP_RESTART) rồi chạy lại TỪ ĐẦU. Lỗi liền n lần mới dừng hẳn.\n"
+               "Đặt ở đầu script chính. Chạy trọn 1 vòng không lỗi thì đếm lại từ 0.",
     "SCREEN_SWITCH": "SCREEN_SWITCH giây tên1=a.txt tên2=b.txt ... [ELSE=c.txt] — Nhận ra máy đang ở màn hình nào → chạy đúng script của màn đó.\n"
                      "Không nhận ra trong 'giây' → chạy ELSE (vd KEY BACK / đóng popup) để tự phục hồi.",
     "APP_START": "APP_START gói — Mở game / app (vd com.abc.game).",
@@ -1875,6 +1911,8 @@ BTN_HELP = {
     "🔀 Theo màn hình": "SCREEN_SWITCH: nhận ra máy đang ở màn hình nào → chạy đúng script của màn đó;\n"
                        "không nhận ra → chạy ELSE (vd BACK / đóng popup) để tự phục hồi.",
     "📱 App / Link": "Mở / tắt / mở lại game, 'bị văng thì mở lại' (ENSURE_APP), hoặc mở 1 đường link. Không cần chạm.",
+    "🛟 Khi lỗi → chạy": "ON_FAIL: khi 1 lệnh làm script DỪNG (chờ ảnh / màn hình quá giờ...) → chạy script phục hồi\n"
+                        "(vd BACK, đóng popup, APP_RESTART) rồi chạy lại TỪ ĐẦU; lỗi liền N lần mới dừng hẳn. Không bao giờ kẹt vòng.",
     "🤏 2 ngón (PINCH)": "Chạm 2 ngón để phóng to / thu nhỏ (bản đồ...). Có nút '▶ Thử ngay trên máy'.",
     "⏸ Chờ đứng yên": "Thêm WAIT_STILL: chờ màn hình hết chuyển động (chuyển cảnh, hiệu ứng) rồi mới chạy tiếp — thay SLEEP đoán mò.",
     "MÀU → bấm": "Chế độ MÀU → bấm: click vào giữa nút → lệnh chờ điểm đó đúng màu rồi mới bấm (TAP_COLOR / WAIT_TAP_COLOR).\n"
@@ -2413,7 +2451,8 @@ class RecorderApp(tk.Tk):
         adv.pack(side="left", padx=4, pady=2)
         for text, cmd in (("🎨 Nhiều điểm màu", self.add_colors_cmd), ("🖥 Dấu hiệu màn hình", self.add_screen_def),
                           ("⏳ Chờ màn hình", self.add_wait_screen), ("🔀 Theo màn hình", self.add_screen_switch),
-                          ("📱 App / Link", self.add_app_cmd), ("🤏 2 ngón (PINCH)", self.add_pinch)):
+                          ("📱 App / Link", self.add_app_cmd), ("🤏 2 ngón (PINCH)", self.add_pinch),
+                          ("🛟 Khi lỗi → chạy", self.add_on_fail)):
             ttk.Button(adv, text=text, command=cmd).pack(side="left", padx=2, pady=2)
 
         hist = ttk.LabelFrame(row3, text="Lịch sử")
@@ -2587,6 +2626,10 @@ class RecorderApp(tk.Tk):
                                   command=self.toggle_lead_selected)
         self.ctx_menu.add_command(label="✏ So theo đường viền (nút đổi màu / nhấp nháy / phát sáng): BẬT / TẮT",
                                   command=self.toggle_edge_selected)
+        self.ctx_menu.add_command(label="✔ Phải thấy vài khung liên tiếp mới bấm (CONFIRM)…",
+                                  command=self.set_confirm_selected)
+        self.ctx_menu.add_command(label="👻 Bấm xong kiểm tra nút đã biến mất (GONE)…",
+                                  command=self.set_gone_selected)
         self.ctx_menu.add_command(label="🖥 Dùng ảnh của lệnh này làm dấu hiệu màn hình (SCREEN_DEF)",
                                   command=self.screen_def_from_image)
         self.ctx_menu.add_command(label="🔍 Thử template", command=self.test_template)
@@ -4159,6 +4202,71 @@ class RecorderApp(tk.Tk):
         self.info_label.config(text=f"✏ So theo đường viền: {'BẬT' if on else 'TẮT'} cho {len(idx)} lệnh "
                                     "(nút đổi màu / nhấp nháy / phát sáng vẫn nhận ra).")
 
+    def set_confirm_selected(self):
+        idx = self._sel_at(AT_TYPES + ("tap_colors",))
+        if not idx:
+            self.info_label.config(text="Chọn các dòng TAP_IF / WAIT_TAP_IF / IF_IMG_AT / nhiều điểm màu.")
+            return
+        n = simpledialog.askinteger("✔ CONFIRM", "Phải thấy ảnh / màu bao nhiêu khung liên tiếp (~0.1s/khung) mới bấm?\n"
+                                    "1 = tắt · 2–3 = chống bấm nhầm hình thoáng qua (hiệu ứng, flash).",
+                                    initialvalue=int(self.actions[idx[0]].get("confirm", 2) or 2),
+                                    minvalue=1, maxvalue=5, parent=self)
+        if n is None:
+            return
+        for i in idx:
+            if n > 1:
+                self.actions[i]["confirm"] = n
+            else:
+                self.actions[i].pop("confirm", None)
+        self._refresh_list(select=idx)
+        self.info_label.config(text=f"✔ CONFIRM={n} cho {len(idx)} lệnh" if n > 1 else f"Tắt CONFIRM cho {len(idx)} lệnh")
+
+    def set_gone_selected(self):
+        idx = self._sel_at(("tap_if", "wait_tap_if", "tap_colors"))
+        if not idx:
+            self.info_label.config(text="Chọn các dòng TAP_IF / WAIT_TAP_IF / nhiều điểm màu.")
+            return
+        g = simpledialog.askfloat("👻 GONE", "Bấm xong, nút phải BIẾN MẤT trong bao nhiêu giây?\n"
+                                  "Chưa mất → bấm lại 1 lần; vẫn còn → chạy file lỗi (WAIT) hoặc báo cảnh báo.\n0 = tắt.",
+                                  initialvalue=float(self.actions[idx[0]].get("gone", 2) or 2),
+                                  minvalue=0, maxvalue=60, parent=self)
+        if g is None:
+            return
+        for i in idx:
+            if g > 0:
+                self.actions[i]["gone"] = round(g, 2)
+            else:
+                self.actions[i].pop("gone", None)
+        self._refresh_list(select=idx)
+        self.info_label.config(text=f"👻 GONE={g:g}s cho {len(idx)} lệnh" if g > 0 else f"Tắt GONE cho {len(idx)} lệnh")
+
+    def add_on_fail(self, index=None):
+        a0 = self.actions[index] if index is not None else {}
+        if index is None:
+            ex = next((i for i, q in enumerate(self.actions) if q.get("type") == "on_fail"), None)
+            if ex is not None:
+                index, a0 = ex, self.actions[ex]
+        cur = getattr(self, "current_file", None)
+        path = filedialog.askopenfilename(
+            title="🛟 Script PHỤC HỒI khi lỗi (vd KEY 4 / đóng popup / APP_RESTART)",
+            filetypes=[("Script", "*.txt"), ("Tất cả", "*.*")],
+            initialdir=os.path.dirname(a0.get("fail", "")) or (os.path.dirname(cur) if cur else None),
+            parent=self)
+        if not path:
+            return
+        n = simpledialog.askinteger("🛟 ON_FAIL", "Lỗi liền bao nhiêu lần thì dừng hẳn?\n"
+                                    "(chạy trọn 1 vòng không lỗi thì đếm lại từ 0)",
+                                    initialvalue=int(a0.get("times", 3)), minvalue=1, maxvalue=50, parent=self)
+        if n is None:
+            return
+        a = {"type": "on_fail", "fail": os.path.abspath(path), "times": n}
+        if index is not None:
+            self._put_action(a, index, a0)
+        else:
+            self.actions.insert(0, a)                   # nhánh thoát đặt ở đầu script
+            self._refresh_list(select=[0])
+            self.info_label.config(text=f"Đã thêm 🛟 ON_FAIL → {os.path.basename(path)} ở ĐẦU script.")
+
     def add_app_cmd(self, index=None):
         a0 = self.actions[index] if index is not None else {}
         win = tk.Toplevel(self)
@@ -4346,6 +4454,13 @@ class RecorderApp(tk.Tk):
         ok, worst, bad = self._colors_check(d, d.get("points") or [], int(d.get("tol", 30)), serial, screen)
         return ok, (bad or f"lệch {worst}")
 
+    def _state_to(self, new, why=""):
+        """Log rõ mỗi lần đổi màn hình: 'sanh → tran', '? → ELSE'."""
+        old = getattr(self._tls, "state", None)
+        if old != new:
+            self._tls.state = new
+            self._log(f"🔀 STATE {old or 'bắt đầu'} → {new}" + (f" ({why})" if why else ""))
+
     def _exec_new(self, a, serial, screen, depth, sh, XY):
         """Chạy thử TAP_COLORS / IF_COLORS / SCREEN_* / APP_* / PINCH (giống toolclick)."""
         t = a.get("type")
@@ -4359,8 +4474,14 @@ class RecorderApp(tk.Tk):
                 return "thiếu điểm màu"
             to = float(a.get("timeout", 0) or 0) if t == "tap_colors" else 0.0
             end = time.time() + to
+            n_c = int(a.get("confirm", 1) or 1) if t == "tap_colors" else 1
             while True:
                 ok, worst, bad = self._colors_check(a, pts, tol, serial, screen)
+                for _ in range(n_c - 1 if ok else 0):       # CONFIRM: giữ đúng màu vài khung
+                    self._sleep(0.1)
+                    if not self._colors_check(a, pts, tol, serial, screen)[0]:
+                        ok, bad = False, "chỉ thoáng qua"
+                        break
                 if ok or self._test_stop.is_set() or time.time() >= end:
                     break
                 self._sleep(0.15)
@@ -4374,7 +4495,8 @@ class RecorderApp(tk.Tk):
             if ok:
                 self._log(f"{len(pts)} điểm đúng màu (lệch ≤ {worst}) → tap ({x},{y})")
                 sh("input", "tap", x, y)
-                return None
+                return self._wait_gone(a, serial, screen, depth, sh, x, y,
+                                       lambda: self._colors_check(a, pts, tol, serial, screen)[0])
             if self._test_stop.is_set():
                 return None
             msg = f"{len(pts)} điểm chưa đúng màu ±{tol}: {bad}"
@@ -4402,6 +4524,7 @@ class RecorderApp(tk.Tk):
                 ok, note = self._screen_is(d, serial, screen)
                 if ok:
                     self._log(f"Đã ở màn hình «{nm}»")
+                    self._state_to(nm)
                     return None
                 if self._test_stop.is_set():
                     return None
@@ -4427,11 +4550,13 @@ class RecorderApp(tk.Tk):
                     break
                 self._sleep(0.2)
             if hit:
+                self._state_to(hit[0])
                 self._log(f"Đang ở «{hit[0]}» → chạy {b(hit[1])}")
                 self._run_script(hit[1], serial, screen, depth)
             elif self._test_stop.is_set():
                 return None
             elif a.get("else"):
+                self._state_to("?", f"lạ → {b(a['else'])}")
                 self._log(f"Không nhận ra màn hình nào → chạy ELSE {b(a['else'])}")
                 self._run_script(a["else"], serial, screen, depth)
             else:
@@ -5733,9 +5858,25 @@ class RecorderApp(tk.Tk):
         self._log("▶ Bắt đầu chạy thử...")
         self._test_err = None
         self._tls.screens = {}
+        self._tls.state = None
         self._tls.single = True
+        of = next((q for q in acts if q.get("type") == "on_fail" and q.get("fail")), None)
+        streak = 0
         try:
-            self._run_actions(acts, serial, screen, 0)
+            while True:
+                self._run_actions(acts, serial, screen, 0)
+                if not (self._test_err and of and streak < int(of.get("times", 3))):
+                    break
+                streak += 1                               # 🛟 nhánh thoát: chạy script phục hồi rồi chạy lại từ đầu
+                step = self._test_err[0]
+                self._log(f"🛟 Bước #{(step if step is not None else -1) + 1} lỗi: {self._test_err[1]} → chạy "
+                          f"{os.path.basename(of['fail'])} rồi chạy lại từ đầu (lần {streak}/{int(of.get('times', 3))})")
+                self._state_to("LỖI")
+                self._test_err = None
+                self._test_stop.clear()
+                self._run_script(of["fail"], serial, screen, 1)
+                if self._test_stop.is_set():
+                    break
         except Exception as e:
             self._log(f"Lỗi khi chạy thử: {e}")
             return
@@ -5904,6 +6045,69 @@ class RecorderApp(tk.Tk):
         cx, cy = mo["m10"] / mo["m00"] + x1, mo["m01"] / mo["m00"] + y1
         return int(cx / s), int(cy / s), int(best[0] / (s * s)), t2
 
+    def _confirm_hit(self, a, serial, screen, hx, hy):
+        """CONFIRM=n: thấy ảnh thêm n-1 khung liên tiếp (~0.1s), cùng chỗ, mới tính là thấy."""
+        n = int(a.get("confirm", 1) or 1)
+        if n <= 1:
+            return True
+        b_ = dict(a, confirm=1)
+        tol = max(15, int(30 * (screen[0] / 1080.0 if screen and screen[0] else 1.0)))
+        q0 = getattr(self._tls, "quiet", False)
+        self._tls.quiet = True
+        try:
+            for _ in range(n - 1):
+                self._sleep(0.1)
+                h = self._find_near(b_, serial, screen, 0, frames=1)
+                if not h or (not a.get("lead") and abs(h[0] - hx) + abs(h[1] - hy) > tol):
+                    self._log(f"{os.path.basename(a.get('path', ''))} chỉ thoáng qua (không giữ {n} khung) → chưa bấm")
+                    return False
+        finally:
+            self._tls.quiet = q0
+        return True
+
+    def _wait_gone(self, a, serial, screen, depth, sh, tx, ty, present):
+        """GONE=giây: bấm xong nút phải biến mất; chưa mất → bấm lại 1 lần; vẫn còn → lỗi.txt / cảnh báo."""
+        g = float(a.get("gone", 0) or 0)
+        if g <= 0:
+            return None
+        for attempt in (1, 2):
+            t_g = time.time()
+            while time.time() - t_g < g and not self._test_stop.is_set():
+                self._sleep(0.2)
+                if not present():
+                    self._log(f"✅ Nút đã biến mất sau {time.time() - t_g:.1f}s → bấm thành công")
+                    return None
+            if self._test_stop.is_set():
+                return None
+            if attempt == 1:
+                self._log(f"Nút chưa biến mất sau {g:g}s → bấm lại 1 lần ({tx},{ty})")
+                sh("input", "tap", tx, ty)
+        msg = f"bấm 2 lần mà nút vẫn còn sau {g:g}s → thao tác chưa ăn"
+        if a.get("fail") and (a.get("type") == "wait_tap_if" or float(a.get("timeout", 0) or 0) > 0):
+            self._log(msg + f" → chạy {os.path.basename(a['fail'])}")
+            self._run_script(a["fail"], serial, screen, depth)
+            return None
+        return "~" + msg
+
+    def _present_fn(self, a, serial, screen, XY):
+        """Hàm 'nút còn trên màn hình không' (ảnh hoặc màu COL) cho GONE."""
+        b_ = dict(a, confirm=1)
+
+        def present():
+            q0 = getattr(self._tls, "quiet", False)
+            self._tls.quiet = True
+            try:
+                if os.path.isfile(a.get("path", "")) and self._find_near(b_, serial, screen, 0, frames=1):
+                    return True
+            finally:
+                self._tls.quiet = q0
+            if a.get("color"):
+                cx_, cy_ = XY(a["x"], a["y"])
+                rgb = self._color_now(serial, screen, cx_, cy_)
+                return rgb is not None and color_diff(rgb, a["color"]) <= int(a.get("ctol", 30))
+            return False
+        return present
+
     def _find_near(self, a, serial, screen, timeout, frames=3):
         """Tìm ảnh CHỈ quanh toạ độ của lệnh (giống TAP_IF của toolclick). Trả về (x, y, score) theo toạ độ máy.
         Không thấy → self._tls.last_best / last_reason cho biết vì sao (màn hình đen, ảnh nằm chỗ khác...)."""
@@ -5973,11 +6177,14 @@ class RecorderApp(tk.Tk):
                         continue
                 else:
                     r = None
-                    for q in paths:
-                        rq = match_template(crop, q, ratio, edge=bool(a.get("edge")))
-                        if rq is not None and (r is None or rq[0] > r[0]):
-                            r = rq
-                            self._tls.last_used = os.path.basename(q)
+                    for edge_ in ((False, True) if a.get("edge") else (False,)):   # ảnh thường → đường viền
+                        for q in paths:
+                            rq = match_template(crop, q, ratio, edge=edge_)
+                            if rq is not None and (r is None or rq[0] > r[0]):
+                                r = rq
+                                self._tls.last_used = os.path.basename(q) + (" (viền)" if edge_ else "")
+                        if r is not None and r[0] >= float(a.get("min_score", 0.75)):
+                            break
                     if r is None:
                         reason = (f"ảnh mẫu {tw}x{th} lớn hơn vùng tìm {bx2 - bx1}x{by2 - by1} "
                                   f"(ảnh chụp {img.size[0]}x{img.size[1]})")
@@ -5986,8 +6193,12 @@ class RecorderApp(tk.Tk):
                         best = max(best, sc)
                         fx, fy = bx1 + mx + mw / 2.0, by1 + my + mh / 2.0
                         if sc >= float(a.get("min_score", 0.75)) and abs(fx - cx) <= rr + 2 and abs(fy - cy) <= rr + 2:
-                            return int(fx / k) - odx, int(fy / k) - ody, sc
-                        reason = ""
+                            hx, hy = int(fx / k) - odx, int(fy / k) - ody
+                            if self._confirm_hit(a, serial, screen, hx, hy):
+                                return hx, hy, sc
+                            reason = f"chỉ thoáng qua, không giữ đủ {int(a.get('confirm', 1))} khung"
+                        else:
+                            reason = ""
             n_fr += 1
             if timeout <= 0:                     # TAP_IF: thử vài khung hình liên tiếp (hiệu ứng nhấp nháy)
                 if n_fr >= max(1, frames):
@@ -6107,16 +6318,26 @@ class RecorderApp(tk.Tk):
             if a.get("color"):                     # ảnh HOẶC màu: cái nào đúng trước thì bấm
                 end = time.time() + wait_s
                 cx_, cy_ = XY(a["x"], a["y"])
+                n_c = int(a.get("confirm", 1) or 1)
+
+                def col_ok():
+                    rgb_ = self._color_now(serial, screen, cx_, cy_)
+                    return rgb_ is not None and color_diff(rgb_, a["color"]) <= int(a.get("ctol", 30)), rgb_
+                found = None
                 while True:
+                    ok_c, rgb = col_ok()                 # 1) màu tại điểm chạm (nhanh) → 2) ảnh → 3) viền
+                    if ok_c:
+                        for _ in range(n_c - 1):         # CONFIRM: màu phải giữ vài khung
+                            self._sleep(0.1)
+                            if not col_ok()[0]:
+                                ok_c = False
+                                break
+                        if ok_c:
+                            col_hit = (cx_, cy_, color_diff(rgb, a["color"]))
+                            break
                     found = self._find_near(a, serial, screen, 0, frames=1)
                     if found:
                         break
-                    rgb = self._color_now(serial, screen, cx_, cy_)
-                    if rgb is not None:
-                        dif = color_diff(rgb, a["color"])
-                        if dif <= int(a.get("ctol", 30)):
-                            col_hit = (cx_, cy_, dif)
-                            break
                     if self._test_stop.is_set() or time.time() >= end:
                         break
                     self._sleep(0.4)
@@ -6127,8 +6348,10 @@ class RecorderApp(tk.Tk):
                 self._log(f"{'CÓ' if found else ('ĐÚNG MÀU' if col_hit else 'KHÔNG có')} {name} quanh ({a['x']},{a['y']})")
                 self._run_script(a.get("then") if ok_ else a.get("else"), serial, screen, depth)
             elif col_hit:
-                self._log(f"Không thấy {name} nhưng ĐÚNG MÀU #{a['color']} (lệch {col_hit[2]}) → tap ({col_hit[0]},{col_hit[1]})")
+                self._log(f"ĐÚNG MÀU #{a['color']} (lệch {col_hit[2]}) tại điểm bấm → tap ({col_hit[0]},{col_hit[1]})")
                 sh("input", "tap", col_hit[0], col_hit[1])
+                return self._wait_gone(a, serial, screen, depth, sh, col_hit[0], col_hit[1],
+                                       self._present_fn(a, serial, screen, XY))
             elif found:
                 tx, ty = XY(a["x"], a["y"]) if a.get("exact") else (found[0], found[1])
                 used = getattr(self._tls, "last_used", name)
@@ -6149,6 +6372,7 @@ class RecorderApp(tk.Tk):
                     ty = max(0, min(int(screen[1]) - 1, ty))
                 self._log(f"Thấy {used} ({found[2]:.3f}) → tap ({tx},{ty}){lead_txt}")
                 sh("input", "tap", tx, ty)
+                return self._wait_gone(a, serial, screen, depth, sh, tx, ty, self._present_fn(a, serial, screen, XY))
             elif a.get("fallback") and t in ("tap_if", "wait_tap_if") and not self._test_stop.is_set():
                 tx, ty = XY(a["x"], a["y"])
                 self._log(f"Không thấy {name} → vẫn bấm toạ độ ({tx},{ty})")
@@ -6280,6 +6504,9 @@ class RecorderApp(tk.Tk):
             self._run_script(a.get("path"), serial, screen, depth)
         elif t in ("notify_after", "watch_tap"):
             self._log(f"Bỏ qua {t.upper()} khi chạy thử (chỉ có tác dụng trong toolclick).")
+        elif t == "on_fail":
+            if depth > 0:
+                self._log("ON_FAIL chỉ có tác dụng trong script chính (đang ở script con → bỏ qua)")
         elif t == "raw":
             self._log(f"Bỏ qua dòng không nhận dạng: {a.get('line', '')}")
 
@@ -6964,6 +7191,9 @@ class RecorderApp(tk.Tk):
         elif t == "pinch":
             self.add_pinch(index=i)
             return
+        elif t == "on_fail":
+            self.add_on_fail(index=i)
+            return
         elif t == "loop":
             n = A.askinteger("Sửa LOOP", "Số lần lặp:", initialvalue=a.get("count", 1), minvalue=1)
             if n is None:
@@ -7499,6 +7729,13 @@ class RecorderApp(tk.Tk):
     # ------------------------------------------------------------------
     IMG_EXT = (".png", ".jpg", ".jpeg", ".bmp")
 
+    def current_file_is(self, path):
+        cur = getattr(self, "current_file", None)
+        try:
+            return bool(cur) and os.path.normcase(os.path.abspath(cur)) == os.path.normcase(os.path.abspath(path))
+        except Exception:
+            return False
+
     def _script_issues(self):
         """Trả về (danh sách (mức, bước, nội dung), danh sách ảnh có thể dư)."""
         from PIL import ImageStat
@@ -7576,7 +7813,12 @@ class RecorderApp(tk.Tk):
                     add("❌ Lỗi", i, "SCREEN_SWITCH chưa gán script cho màn hình nào")
                 if not a.get("else"):
                     add("⚠ Nên sửa", i, "SCREEN_SWITCH không có ELSE → không nhận ra màn hình thì không tự phục hồi")
-            if t == "wait_screen" and not a.get("fail"):
+            if t == "on_fail":
+                if any(q.get("type") == "on_fail" for q in acts[:i]):
+                    add("⚠ Nên sửa", i, "Có nhiều ON_FAIL → chỉ dòng đầu tiên có tác dụng")
+                if a.get("fail") and self.current_file_is(a["fail"]):
+                    add("❌ Lỗi", i, "ON_FAIL gọi lại chính script này → lặp vô hạn; chọn 1 script phục hồi riêng")
+            if t == "wait_screen" and not a.get("fail") and not any(q.get("type") == "on_fail" for q in acts):
                 add("⚠ Nên sửa", i, "WAIT_SCREEN hết giờ sẽ DỪNG script → chọn file chạy khi lỗi nếu muốn chạy tiếp")
             if t == "app" and a.get("op") != "OPEN_URL" and not PKG_RE.match(str(a.get("pkg", ""))):
                 add("❌ Lỗi", i, f"'{a.get('pkg', '')}' không phải tên gói app (vd com.abc.game)")

@@ -7380,7 +7380,7 @@ class App(tk.Tk):
             last_ok = st.get("last_ok")
             out.append((lvl, nums.get(serial, 0), serial, [
                 str(nums.get(serial, "")), info.get("base_label", serial)[:22],
-                {2: "🔴 Lỗi", 1: "🟠 Cần xem", 0: "🟢 Chạy", -1: "⚪ Nghỉ"}[lvl],
+                {2: "● Lỗi", 1: "● Cần xem", 0: "● Chạy", -1: "○ Nghỉ"}[lvl],
                 scr, line, str(st.get("taps", 0)), str(st.get("miss", 0)),
                 f"{st.get('recover', 0)} / {st.get('stuck', 0)}",
                 (dur(now - last_ok) + " trước") if (running and last_ok) else "",
@@ -7514,7 +7514,14 @@ class App(tk.Tk):
             c = self._dash_counts()
             b = getattr(self, "dash_btn", None)
             if b is not None:
-                b.config(text=f"📊 Theo dõi  🔴{c[2]} 🟠{c[1]} 🟢{c[0]}")
+                if not getattr(self, "_dash_styled", False):
+                    stl = ttk.Style(self)
+                    stl.configure("DashBad.TButton", foreground="#c0392b", font=("Segoe UI", 9, "bold"))
+                    stl.configure("DashWarn.TButton", foreground="#d35400", font=("Segoe UI", 9, "bold"))
+                    self._dash_styled = True
+                parts = [f"{c[2]} lỗi" if c[2] else "", f"{c[1]} cần xem" if c[1] else "", f"{c[0]} chạy"]
+                b.config(text="📊 Theo dõi: " + " · ".join(x for x in parts if x),
+                         style="DashBad.TButton" if c[2] else "DashWarn.TButton" if c[1] else "TButton")
         except Exception:
             pass
         self.after(2000, self._dash_tick)
@@ -7530,7 +7537,12 @@ class App(tk.Tk):
         top = ttk.Frame(win)
         top.pack(fill="x", padx=6, pady=4)
         summary = tk.StringVar()
-        ttk.Label(top, textvariable=summary, font=("Segoe UI", 10, "bold")).pack(side="left")
+        cnt_lbl = {}
+        for lv_, col_, txt_ in ((2, "#c0392b", "dừng lỗi"), (1, "#e67e22", "cần xem"),
+                                (0, "#27ae60", "chạy tốt"), (-1, "#888888", "nghỉ")):
+            cnt_lbl[lv_] = (tk.Label(top, text="", fg=col_, font=("Segoe UI", 10, "bold")), txt_)
+            cnt_lbl[lv_][0].pack(side="left", padx=(0, 10))
+        ttk.Label(top, textvariable=summary, foreground="#555").pack(side="left")
         only_bad = tk.BooleanVar(value=False)
         ttk.Checkbutton(top, text="Chỉ máy có vấn đề", variable=only_bad).pack(side="left", padx=12)
         cols = (("so", "#", 40), ("ten", "Máy", 150), ("tt", "Trạng thái", 90), ("man", "Màn hình", 120),
@@ -7540,8 +7552,9 @@ class App(tk.Tk):
         for k, t, wd in cols:
             tree.heading(k, text=t)
             tree.column(k, width=wd, anchor="w", stretch=(k == "ly"))
-        tree.tag_configure("2", background="#f8d0d0")
-        tree.tag_configure("1", background="#fde7c4")
+        tree.tag_configure("2", background="#f8d0d0", foreground="#a01818")
+        tree.tag_configure("1", background="#fde7c4", foreground="#a04000")
+        tree.tag_configure("0", foreground="#1e7e34")
         tree.tag_configure("-1", foreground="#888888")
         sb = ttk.Scrollbar(win, orient="vertical", command=tree.yview)
         tree.configure(yscrollcommand=sb.set)
@@ -7615,8 +7628,10 @@ class App(tk.Tk):
             c = {2: 0, 1: 0, 0: 0, -1: 0}
             for r in rows:
                 c[r[0]] += 1
-            if not summary.get().startswith(("▶", "📄")) or int(time.time()) % 6 == 0:
-                summary.set(f"🔴 {c[2]} dừng lỗi · 🟠 {c[1]} cần xem · 🟢 {c[0]} chạy tốt · ⚪ {c[-1]} nghỉ")
+            for lv_, (lb_, txt_) in cnt_lbl.items():
+                lb_.config(text=f"{'●' if lv_ >= 0 else '○'} {c[lv_]} {txt_}")
+            if summary.get() and int(time.time()) % 6 == 0:
+                summary.set("")
             keep = set(tree.selection())
             want = [r for r in rows if not only_bad.get() or r[0] >= 1]
             have = list(tree.get_children())

@@ -2187,7 +2187,7 @@ class RecorderApp(tk.Tk):
         self.ctx_menu.add_command(label="🖼 Xem ảnh mẫu của dòng này", command=self.view_template)
         self.ctx_menu.add_command(label="↪ Không thấy ảnh vẫn bấm toạ độ: BẬT / TẮT (các dòng đang chọn)",
                                   command=self.toggle_fallback)
-        self.ctx_menu.add_command(label="🎯 Bỏ ảnh → TAP thường tại toạ độ này (chỗ hình động, ảnh mẫu không khớp)",
+        self.ctx_menu.add_command(label="🎯 Bỏ ảnh / màu → chỉ TAP toạ độ (dòng đang chọn, không chọn = cả script)",
                                   command=self.image_to_tap)
         self.ctx_menu.add_command(label="📷 Thêm / lấy lại ảnh mẫu tại điểm này (từ màn hình đang hiện)",
                                   command=self.recapture_template)
@@ -5551,28 +5551,51 @@ class RecorderApp(tk.Tk):
         self.info_label.config(text=f"{'BẬT' if on else 'TẮT'} 'không thấy ảnh vẫn bấm toạ độ' cho {len(idx)} dòng.")
 
     def image_to_tap(self):
-        """Lệnh ảnh + toạ độ ở chỗ hình động (không khớp được) → TAP thường đúng toạ độ đó."""
-        idx = [i for i in self._sel_actions() if self.actions[i].get("type") in AT_TYPES + ("find_tap", "wait_tap")
-               and "x" in self.actions[i]]
+        """Lệnh ảnh / màu (+ toạ độ) → TAP thường đúng toạ độ đó. Không chọn dòng nào → hỏi đổi cả script."""
+        kinds = ("tap_if", "wait_tap_if", "find_tap", "wait_tap", "tap_color")
+        sel = self._sel_actions()
+        pool = sel
+        if not sel:
+            n_all = sum(1 for a in self.actions if a.get("type") in kinds and "x" in a)
+            if not n_all or not messagebox.askyesno(
+                    "Đổi sang chỉ toạ độ", f"Chưa chọn dòng nào.\n\nĐổi CẢ {n_all} lệnh ảnh / màu trong script thành "
+                                          "TAP thường theo toạ độ?\n(↶ Hoàn tác được)"):
+                if not n_all:
+                    self.info_label.config(text="Không có lệnh ảnh / màu có toạ độ để đổi.")
+                return
+            pool = range(len(self.actions))
+        idx = [i for i in pool if self.actions[i].get("type") in kinds and "x" in self.actions[i]]
+        skipped = sum(1 for i in pool if self.actions[i].get("type") == "if_img_at")
         if not idx:
-            self.info_label.config(text="Chọn dòng WAIT_TAP_IF / TAP_IF có toạ độ muốn đổi thành TAP.")
+            self.info_label.config(text="Chọn dòng WAIT_TAP_IF / TAP_IF / MÀU → bấm có toạ độ muốn đổi thành TAP."
+                                   + (" (IF_IMG_AT là lệnh rẽ nhánh, không đổi được thành TAP)" if skipped else ""))
             return
-        added = 0
+        added = restored = 0
         for i in sorted(idx, reverse=True):
             a = self.actions[i]
-            new = {"type": "tap", "x": a["x"], "y": a["y"], "note": "từ ảnh"}
+            waited = a.get("type") in ("wait_tap_if", "wait_tap") or (a.get("type") == "tap_color" and a.get("timeout"))
+            new = {"type": "tap", "x": a["x"], "y": a["y"], "note": "từ ảnh" if a.get("type") != "tap_color" else "từ màu"}
             if a.get("res"):
                 new["res"] = a["res"]
             self.actions[i] = new
+            if not waited:
+                continue
+            # lệnh ảnh / màu tự chờ màn hình; TAP thường thì cần SLEEP đủ lâu trước nó
             prev = self.actions[i - 1] if i > 0 else None
-            # lệnh ảnh tự chờ; TAP thường thì cần chờ màn hình hiện ra
-            if a.get("type") == "wait_tap_if" and not (prev and prev.get("type") in ("sleep", "wait_r")
-                                                       and (prev.get("ms", 0) >= 1500 or prev.get("type") == "wait_r")):
+            if prev and prev.get("type") == "sleep" and prev.get("rec_ms"):
+                prev["ms"] = int(prev.pop("rec_ms"))           # trả lại thời gian chờ thật lúc ghi
+                restored += 1
+            elif prev and prev.get("type") == "sleep" and prev.get("ms", 0) < 1500:
+                prev["ms"] = 2000                              # SLEEP ngắn (300ms) → 2 giây cho màn hình kịp hiện
+                added += 1
+            elif not (prev and prev.get("type") in ("sleep", "wait_r")):
                 self.actions.insert(i, {"type": "sleep", "ms": 2000})
                 added += 1
         self._refresh_list()
-        self.info_label.config(text=f"Đã đổi {len(idx)} lệnh ảnh thành TAP"
-                                    + (f", thêm {added} SLEEP 2000ms để chờ màn hình" if added else "")
+        self.info_label.config(text=f"Đã đổi {len(idx)} lệnh ảnh / màu thành TAP"
+                                    + (f", trả {restored} SLEEP về thời gian chờ thật" if restored else "")
+                                    + (f", đặt {added} SLEEP = 2000ms để chờ màn hình (sửa lại nếu cần)" if added else "")
+                                    + (f"; bỏ qua {skipped} IF_IMG_AT (lệnh rẽ nhánh)" if skipped else "")
                                     + " (↶ Hoàn tác nếu nhầm).")
 
     def swipe_to_tap(self):

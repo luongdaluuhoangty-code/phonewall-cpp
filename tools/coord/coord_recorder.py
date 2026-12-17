@@ -639,6 +639,126 @@ def _shared_json(name):
     return data
 
 
+# ----------------------------------------------------------------------
+# 🔧 Đồng bộ máy: so cài đặt màn hình của mọi máy với 1 máy mẫu + đo lệch giao diện game
+# ----------------------------------------------------------------------
+SYNC_KEYS = (   # (nhóm settings, khoá, tên hiển thị) — khoá máy không có thì đọc ra "null" → bỏ qua
+    ("system", "font_scale", "Cỡ chữ"),
+    ("global", "navigation_bar_gesture_while_hidden", "Điều hướng cử chỉ (Samsung)"),
+    ("global", "navigationbar_hide_bar_enabled", "Nút ẩn thanh điều hướng (Samsung)"),
+    ("global", "navigation_bar_gesture_hint", "Gợi ý cử chỉ (Samsung)"),
+    ("secure", "navigation_mode", "Kiểu điều hướng (Android 10+)"),
+    ("global", "window_animation_scale", "Hiệu ứng cửa sổ"),
+    ("global", "transition_animation_scale", "Hiệu ứng chuyển cảnh"),
+    ("global", "animator_duration_scale", "Thời lượng hiệu ứng"),
+    ("system", "accelerometer_rotation", "Tự xoay"),
+    ("system", "user_rotation", "Hướng xoay"),
+)
+
+
+def scan_display(serial):
+    """Đọc 1 lần (1 lệnh adb shell): wm size / density + các khoá SYNC_KEYS."""
+    cmd = "wm size; wm density; " + "; ".join(f"echo @{ns}/{k}=$(settings get {ns} {k})" for ns, k, _ in SYNC_KEYS)
+    r = adb(serial, "shell", cmd, timeout=15)
+    out = (r.stdout or "") if r.returncode == 0 else ""
+    d = {"ok": bool(out), "phys": "", "size": "", "phys_dpi": "", "dpi": "", "keys": {}}
+    for ln in out.splitlines():
+        ln = ln.strip()
+        m = re.match(r"(Physical|Override) size:\s*(\d+x\d+)", ln)
+        if m:
+            d["phys" if m.group(1) == "Physical" else "size"] = m.group(2)
+        m = re.match(r"(Physical|Override) density:\s*(\d+)", ln)
+        if m:
+            d["phys_dpi" if m.group(1) == "Physical" else "dpi"] = m.group(2)
+        m = re.match(r"@(\w+)/(\w+)=(.*)", ln)
+        if m:
+            v = m.group(3).strip()
+            d["keys"][f"{m.group(1)}/{m.group(2)}"] = "" if v in ("null", "") else v
+    d["size_eff"] = d["size"] or d["phys"]
+    d["dpi_eff"] = d["dpi"] or d["phys_dpi"]
+    return d
+
+
+def _same_ratio(a, b):
+    try:
+        (w1, h1), (w2, h2) = [tuple(int(v) for v in x.split("x")) for x in (a, b)]
+        return abs(w1 / h1 - w2 / h2) < 0.01
+    except Exception:
+        return False
+
+
+def display_diffs(ref, d):
+    """Danh sách khác biệt (tên, máy mẫu, máy này) — chỉ những thứ làm lệch toạ độ / thời gian."""
+    out = []
+    if not (ref.get("ok") and d.get("ok")):
+        return out
+    if ref["size_eff"] != d["size_eff"]:
+        out.append(("Độ phân giải", ref["size_eff"], d["size_eff"]))
+    if ref["dpi_eff"] != d["dpi_eff"]:
+        out.append(("DPI (thu phóng màn hình)", ref["dpi_eff"], d["dpi_eff"]))
+    for ns, k, name in SYNC_KEYS:
+        a, b = ref["keys"].get(f"{ns}/{k}", ""), d["keys"].get(f"{ns}/{k}", "")
+        if a and a != b:
+            out.append((name, a, b or "(chưa đặt)"))
+    return out
+
+
+def apply_display(serial, ref, d):
+    """Đặt máy giống máy mẫu: wm size / density (chỉ khi cùng tỉ lệ gốc) + settings put. Trả về danh sách đã làm."""
+    done = []
+    if ref["size_eff"] != d["size_eff"]:
+        if _same_ratio(ref["phys"] or ref["size_eff"], d["phys"] or d["size_eff"]):
+            if d["phys"] == ref["size_eff"]:
+                adb(serial, "shell", "wm", "size", "reset", timeout=10)
+            else:
+                adb(serial, "shell", "wm", "size", ref["size_eff"], timeout=10)
+            done.append(f"độ phân giải → {ref['size_eff']}")
+        else:
+            done.append(f"⚠ BỎ QUA độ phân giải: màn gốc khác tỉ lệ ({d['phys']} vs {ref['phys']})")
+    if ref["dpi_eff"] != d["dpi_eff"] and ref["dpi_eff"]:
+        if d["phys_dpi"] == ref["dpi_eff"]:
+            adb(serial, "shell", "wm", "density", "reset", timeout=10)
+        else:
+            adb(serial, "shell", "wm", "density", ref["dpi_eff"], timeout=10)
+        done.append(f"DPI → {ref['dpi_eff']}")
+    for ns, k, name in SYNC_KEYS:
+        a, b = ref["keys"].get(f"{ns}/{k}", ""), d["keys"].get(f"{ns}/{k}", "")
+        if a and a != b:
+            adb(serial, "shell", "settings", "put", ns, k, a, timeout=10)
+            done.append(f"{name} → {a}")
+    return done
+
+
+def layout_offset(ref_img, img, tol=8):
+    """So giao diện 2 máy đang ở CÙNG 1 màn hình game: tìm dải trên + dải dưới của máy mẫu trên máy kia.
+    Trả về (dy_trên, dy_dưới, dx, điểm) theo pixel của máy mẫu; None = không giống (khác màn hình)."""
+    if not CV2_AVAILABLE or ref_img is None or img is None:
+        return None
+    W = 360
+    rw, rh = ref_img.size
+    k = W / rw
+    a = np.asarray(ref_img.convert("L").resize((W, max(1, int(rh * k)))))
+    iw, ih = img.size
+    b = np.asarray(img.convert("L").resize((W, max(1, int(ih * W / iw)))))
+    H = a.shape[0]
+    res = []
+    for y0, y1 in ((0.12, 0.32), (0.68, 0.88)):
+        crop = a[int(H * y0):int(H * y1), int(W * 0.12):int(W * 0.88)]
+        if crop.shape[0] >= b.shape[0] or crop.shape[1] >= b.shape[1] or crop.std() < 4:
+            res.append(None)
+            continue
+        m = cv2.matchTemplate(b, crop, cv2.TM_CCOEFF_NORMED)
+        _, sc, _, loc = cv2.minMaxLoc(m)
+        res.append((round((loc[1] - int(H * y0)) / k), round((loc[0] - int(W * 0.12)) / k), sc))
+    if not any(r and r[2] >= 0.6 for r in res):
+        return None
+    top, bot = res
+    return {"top": top[0] if top and top[2] >= 0.6 else None,
+            "bot": bot[0] if bot and bot[2] >= 0.6 else None,
+            "dx": max((r for r in res if r), key=lambda r: r[2])[1],
+            "score": max(r[2] for r in res if r)}
+
+
 def device_numbers(devs):
     """Số thứ tự máy y như View Phone (#n); máy chưa có số → xếp sau theo serial."""
     m = {str(k): int(v) for k, v in (_shared_json("device_order.json").get("order") or {}).items()}
@@ -1963,6 +2083,9 @@ BTN_HELP = {
     "Chụp màn hình": "Chụp màn hình máy đang chọn để lấy toạ độ / cắt ảnh mẫu.",
     "📐 Kiểm tra độ phân giải": "So độ phân giải của máy đang chọn: máy thật / Coord / script xuất / ToolClick / PhoneWall có trùng nhau không.\n"
                                "Khác nhau là nguyên nhân hay gặp nhất của bấm lệch.",
+    "🔧 Đồng bộ máy": "So TẤT CẢ máy với 1 máy mẫu: độ phân giải, DPI, cỡ chữ, thanh điều hướng, hiệu ứng, xoay.\n"
+                     "Bấm ✅ Đồng bộ để đặt các máy lệch giống máy mẫu → script làm trên 1 máy chạy đúng trên máy khác.\n"
+                     "📸 Đo lệch giao diện: để mọi máy cùng 1 màn hình game → biết máy nào giao diện bị dời (thanh điều hướng, toàn màn hình...).",
     "TAP": "Chế độ TAP: click lên ảnh → thêm lệnh chạm tại điểm đó.",
     "SWIPE (kéo)": "Chế độ SWIPE: kéo chuột trên ảnh → thêm lệnh vuốt từ điểm đầu tới điểm cuối.",
     "NHẤN GIỮ": "Chế độ NHẤN GIỮ: click lên ảnh → thêm lệnh nhấn giữ (LONG_PRESS).",
@@ -2435,6 +2558,7 @@ class RecorderApp(tk.Tk):
         ttk.Button(row1, text="Đặt tên máy", command=self.rename_device).pack(side="left", padx=4)
         ttk.Button(row1, text="Chụp màn hình", command=self.capture_screen).pack(side="left", padx=6)
         ttk.Button(row1, text="📐 Kiểm tra độ phân giải", command=self.check_resolution).pack(side="left", padx=2)
+        ttk.Button(row1, text="🔧 Đồng bộ máy", command=self.sync_devices_ui).pack(side="left", padx=2)
 
         ttk.Separator(row1, orient="vertical").pack(side="left", fill="y", padx=8)
         ttk.Label(row1, text="Mode:").pack(side="left")
@@ -7765,6 +7889,203 @@ class RecorderApp(tk.Tk):
     # ------------------------------------------------------------------
     # Độ phân giải
     # ------------------------------------------------------------------
+    def sync_devices_ui(self):
+        """🔧 Đồng bộ máy: bảng so mọi máy với máy mẫu + đặt giống + đo lệch giao diện game."""
+        devs = list(getattr(self, "_devs", []) or [])
+        if not devs:
+            messagebox.showinfo("🔧 Đồng bộ máy", "Chưa thấy máy nào.")
+            return
+        nums = device_numbers(devs)
+        lab = {s: f"#{nums.get(s, '?')} " + (get_nickname(s) or s) for s in devs}
+        win = tk.Toplevel(self)
+        win.title("🔧 Đồng bộ màn hình các máy")
+        win.geometry("1180x560")
+        top = ttk.Frame(win)
+        top.pack(fill="x", padx=8, pady=6)
+        ttk.Label(top, text="Máy mẫu (máy bạn ghi script):").pack(side="left")
+        ref_var = tk.StringVar(value=lab.get(self.serial, lab[devs[0]]))
+        ttk.Combobox(top, textvariable=ref_var, values=[lab[s] for s in devs], state="readonly", width=24).pack(side="left", padx=4)
+        status = tk.StringVar(value="Đang đọc cài đặt các máy...")
+        ttk.Label(top, textvariable=status, foreground="#555").pack(side="left", padx=10)
+        cols = (("may", "Máy", 150), ("res", "Độ phân giải", 135), ("dpi", "DPI", 50), ("font", "Cỡ chữ", 60),
+                ("nav", "Điều hướng", 120), ("anim", "Hiệu ứng", 90), ("lech", "Lệch giao diện", 150),
+                ("kl", "Kết luận", 380))
+        tree = ttk.Treeview(win, columns=[c[0] for c in cols], show="headings", selectmode="extended")
+        for c, t, w in cols:
+            tree.heading(c, text=t)
+            tree.column(c, width=w, anchor="w" if c in ("may", "kl", "nav") else "center")
+        tree.tag_configure("bad", background="#f8d0d0", foreground="#a01818")
+        tree.tag_configure("ok", foreground="#1e7e34")
+        tree.tag_configure("ref", background="#dbe9ff")
+        tree.pack(fill="both", expand=True, padx=8)
+        ttk.Label(win, foreground="#555", justify="left", text=(
+            "Xanh dương = máy mẫu · Đỏ = khác máy mẫu → script ghi trên máy mẫu chạy trên máy này sẽ lệch.\n"
+            "Lệch giao diện: để TẤT CẢ máy cùng 1 màn hình game (vd sảnh) rồi bấm 📸 — đo được cả lệch do thanh điều hướng, "
+            "toàn màn hình của game, game tự co giãn... (những thứ cài đặt không cho thấy)."), wraplength=1140).pack(anchor="w", padx=8, pady=4)
+        bf = ttk.Frame(win)
+        bf.pack(fill="x", padx=8, pady=6)
+        data, shots, offs = {}, {}, {}
+        busy = {"n": 0, "done": []}     # luồng ngầm chỉ ghi dữ liệu; vẽ lại do vòng poll ở luồng giao diện
+
+        def poll():
+            if not win.winfo_exists():
+                return
+            busy["dirty"] = False
+            while busy["done"]:
+                busy["done"].pop(0)()
+            redraw()
+            if busy["n"] > 0 or busy.get("dirty"):
+                win.after(250, poll)
+            else:
+                busy["polling"] = False
+
+        def bg(fn):
+            busy["n"] += 1
+
+            def run():
+                try:
+                    fn()
+                finally:
+                    busy["n"] -= 1
+                    busy["dirty"] = True
+            threading.Thread(target=run, daemon=True).start()
+            if not busy.get("polling"):
+                busy["polling"] = True
+                win.after(250, poll)
+
+        def ref():
+            return next((s for s in devs if lab[s] == ref_var.get()), devs[0])
+
+        def nav_txt(d):
+            k = d.get("keys", {})
+            g = k.get("global/navigation_bar_gesture_while_hidden", "")
+            m = k.get("secure/navigation_mode", "")
+            if g:
+                return "cử chỉ" if g == "1" else "3 nút"
+            if m:
+                return {"0": "3 nút", "1": "2 nút", "2": "cử chỉ"}.get(m, m)
+            return "?"
+
+        def redraw():
+            r = ref()
+            rd = data.get(r)
+            for s in devs:
+                d = data.get(s)
+                if d is None:
+                    vals = (lab[s], "…", "", "", "", "", "", "đang đọc...")
+                    tag = ""
+                elif not d.get("ok"):
+                    vals = (lab[s], "?", "", "", "", "", "", "❌ không đọc được (máy mất kết nối?)")
+                    tag = "bad"
+                else:
+                    k = d["keys"]
+                    anim = "/".join((k.get(f"global/{n}_scale", "") or "1") for n in ("window_animation", "transition_animation", "animator_duration"))
+                    o = offs.get(s)
+                    if s == r:
+                        lech = "(mẫu)" if s in shots else ""
+                    elif o is None:
+                        lech = ""
+                    elif o == "khac":
+                        lech = "❓ khác màn hình"
+                    else:
+                        parts = []
+                        for nm, v in (("trên", o["top"]), ("dưới", o["bot"])):
+                            if v is not None:
+                                parts.append(f"{nm} {v:+d}")
+                        lech = ("✅ " if all(v is None or abs(v) <= 8 for v in (o["top"], o["bot"])) and abs(o["dx"]) <= 8
+                                else "⚠ ") + " ".join(parts) + (f" ngang {o['dx']:+d}" if abs(o["dx"]) > 8 else "") + " px"
+                    if s == r:
+                        kl, tag = "MÁY MẪU", "ref"
+                    else:
+                        dif = display_diffs(rd, d) if rd else []
+                        if dif:
+                            kl = "❌ " + "; ".join(f"{n}: {b} (mẫu {a})" for n, a, b in dif)
+                            tag = "bad"
+                        elif lech.startswith("⚠"):
+                            kl, tag = "❌ cài đặt giống nhưng giao diện game bị dời → xem thanh điều hướng / toàn màn hình của game", "bad"
+                        else:
+                            kl, tag = "✅ giống máy mẫu", "ok"
+                    vals = (lab[s], d["size_eff"] + (" (đã đổi)" if d["size"] else ""), d["dpi_eff"],
+                            k.get("system/font_scale", "") or "1.0", nav_txt(d), anim, lech, kl)
+                if tree.exists(s):
+                    tree.item(s, values=vals, tags=(tag,))
+                else:
+                    tree.insert("", "end", iid=s, values=vals, tags=(tag,))
+            bad = [s for s in devs if "bad" in tree.item(s, "tags")]
+            status.set(f"{len(bad)} máy khác máy mẫu" if bad else "✅ Tất cả máy giống máy mẫu")
+
+        def scan(only=None):
+            todo = only or devs
+            for s in todo:
+                data.pop(s, None)
+                offs.pop(s, None)        # đã đổi cài đặt → số đo lệch cũ không còn đúng, đo lại
+            redraw()
+            status.set("Đang đọc cài đặt các máy...")
+
+            def work():
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=8) as ex:
+                    for s, d in zip(todo, ex.map(scan_display, todo)):
+                        data[s] = d
+            bg(work)
+
+        def measure():
+            if not CV2_AVAILABLE:
+                messagebox.showwarning("📸", "Cần OpenCV (pip install opencv-python numpy).", parent=win)
+                return
+            status.set("📸 Đang chụp màn hình tất cả máy (để mọi máy cùng 1 màn hình game)...")
+            offs.clear()
+            shots.clear()
+            r = ref()
+
+            def work():
+                from concurrent.futures import ThreadPoolExecutor
+                with ThreadPoolExecutor(max_workers=6) as ex:
+                    for s, im in zip(devs, ex.map(lambda x: grab_screen(x, fast=True), devs)):
+                        if im is not None:
+                            shots[s] = im
+                for s in devs:
+                    if s != r and s in shots and r in shots:
+                        o = layout_offset(shots[r], shots[s])
+                        offs[s] = o if o else "khac"
+            bg(work)
+
+        def apply():
+            r = ref()
+            rd = data.get(r)
+            if not rd or not rd.get("ok"):
+                messagebox.showwarning("Đồng bộ", "Chưa đọc được máy mẫu.", parent=win)
+                return
+            pick = [s for s in tree.selection() if s != r] or [s for s in devs if s != r and data.get(s) and display_diffs(rd, data[s])]
+            pick = [s for s in pick if data.get(s) and display_diffs(rd, data[s])]
+            if not pick:
+                messagebox.showinfo("Đồng bộ", "Không có máy nào khác cài đặt máy mẫu.", parent=win)
+                return
+            lines = [f"{lab[s]}: " + ", ".join(f"{n} {b}→{a}" for n, a, b in display_diffs(rd, data[s])) for s in pick[:12]]
+            if not messagebox.askyesno("✅ Đồng bộ theo máy mẫu", f"Đặt {len(pick)} máy giống {lab[r]}:\n\n" + "\n".join(lines)
+                                       + ("\n..." if len(pick) > 12 else "")
+                                       + "\n\nGame đang mở nên TẮT và MỞ LẠI sau khi đổi. Làm luôn?", parent=win):
+                return
+            status.set("Đang đặt cài đặt...")
+
+            def work():
+                log = []
+                for s in pick:
+                    log.append(f"{lab[s]}: " + ", ".join(apply_display(s, rd, data[s])))
+                print("[ĐỒNG BỘ]\n" + "\n".join(log))
+                busy["done"].append(lambda: (scan(pick), self.info_label.config(
+                    text=f"🔧 Đã đồng bộ {len(pick)} máy theo {lab[r]}. "
+                         "Tắt / mở lại game rồi bấm 📸 Đo lệch giao diện để chắc chắn.")))
+            bg(work)
+
+        ttk.Button(bf, text="🔍 Quét lại", command=lambda: scan()).pack(side="left", padx=3)
+        ttk.Button(bf, text="📸 Đo lệch giao diện game", command=measure).pack(side="left", padx=3)
+        ttk.Button(bf, text="✅ Đồng bộ theo máy mẫu (máy chọn / tất cả máy đỏ)", command=apply).pack(side="left", padx=3)
+        ttk.Button(bf, text="Đóng", command=win.destroy).pack(side="right", padx=3)
+        ref_var.trace_add("write", lambda *a: (offs.clear(), redraw()))
+        win._keep = (ref_var, status)
+        scan()
+
     def check_resolution(self):
         """📐 So độ phân giải máy đang chọn giữa: máy thật, Coord, script xuất, ToolClick, PhoneWall."""
         serial = self.serial

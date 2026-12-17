@@ -1962,6 +1962,8 @@ BTN_HELP = {
                           "rồi chạy lại từ đầu. Mỗi màn hình 1 giới hạn riêng (trận dài, sảnh ngắn); '?' = màn hình lạ.",
     "🛟 Khi lỗi → chạy": "ON_FAIL: khi 1 lệnh làm script DỪNG (chờ ảnh / màn hình quá giờ...) → chạy script phục hồi\n"
                         "(vd BACK, đóng popup, APP_RESTART) rồi chạy lại TỪ ĐẦU; lỗi liền N lần mới dừng hẳn. Không bao giờ kẹt vòng.",
+    "📸 Ảnh động": "BẬT: mỗi lần cắt / lấy lại ảnh mẫu, Coord quay thêm 12 khung THẬT của ô đó (ảnh trên Coord chỉ là 1 khung tĩnh).\n"
+                  "Nút động → lấy khung chuẩn nhất + ảnh khung khác + mặt nạ bỏ glow + SCALE + XY + CONFIRM=2.",
     "📸 Nút động": "Chọn dòng ảnh của nút động rồi bấm: quay 12 khung → tự thêm ảnh khung (a|b|c), mặt nạ bỏ glow,\n"
                   "đo phóng to/thu nhỏ (SCALE), nút động tại chỗ thì bật XY + CONFIRM=2. Máy phải đang ở cảnh có nút.",
     "🤏 2 ngón (PINCH)": "Chạm 2 ngón để phóng to / thu nhỏ (bản đồ...). Có nút '▶ Thử ngay trên máy'.",
@@ -2441,6 +2443,13 @@ class RecorderApp(tk.Tk):
             c_["rec_color"] = self.rec_col_var.get()
             save_config(c_)
         ttk.Checkbutton(row1, text="🎨 Kèm màu", variable=self.rec_col_var, command=_save_col).pack(side="left", padx=2)
+        self.anim_auto_var = tk.BooleanVar(value=load_config().get("anim_auto", True))
+
+        def _save_anim():
+            c_ = load_config()
+            c_["anim_auto"] = self.anim_auto_var.get()
+            save_config(c_)
+        ttk.Checkbutton(row1, text="📸 Ảnh động", variable=self.anim_auto_var, command=_save_anim).pack(side="left", padx=2)
         ttk.Button(row1, text="📷+ Ảnh cho TAP vừa ghi", command=self.image_for_last_tap).pack(side="left", padx=2)
         ttk.Button(row1, text="📝 Ghi chú", command=self.add_note).pack(side="left", padx=4)
 
@@ -3908,7 +3917,20 @@ class RecorderApp(tk.Tk):
             messagebox.showinfo("📸 Chụp nhiều khung", "Chọn các dòng TAP_IF / WAIT_TAP_IF / IF_IMG_AT có ảnh mẫu,\n"
                                 "máy phải đang ở cảnh có nút đó.")
             return
-        if not self.serial or not self.screen_w:
+        self._capture_frames_for(idx)
+
+    def grab_frames(self, n=12, gap=0.1, serial=None):
+        """Quay n khung hình liên tiếp của máy (ảnh động thật, không phải 1 ảnh tĩnh)."""
+        out = []
+        for _ in range(n):
+            img = grab_screen(serial or self.serial, fast=True, live=True)
+            if img is not None:
+                out.append(img)
+            time.sleep(gap)
+        return out
+
+    def _capture_frames_for(self, idx, prefix="📸 "):
+        if not self.serial or not self.screen_w or not idx:
             return
         serial = self.serial
         self.info_label.config(text="📸 Đang quay 12 khung (~1.2 giây) của nút... (đừng bấm gì trên máy)")
@@ -3923,7 +3945,7 @@ class RecorderApp(tk.Tk):
             res_ = [self._analyse_frames(self.actions[i], frames) for i in idx] if len(frames) >= 3 else \
                 ["không chụp được đủ khung hình"]
             self.after(0, lambda: (self._refresh_list(select=idx),
-                                   self.info_label.config(text="📸 " + " | ".join(
+                                   self.info_label.config(text=prefix + " | ".join(
                                        f"#{i + 1}: {r}" for i, r in zip(idx, res_))[:400])))
         threading.Thread(target=work, daemon=True).start()
 
@@ -5600,7 +5622,7 @@ class RecorderApp(tk.Tk):
     def _preview_and_save_template(self, crop_img, x1, y1, x2, y2):
         win = tk.Toplevel(self)
         win.title("Xem trước template")
-        win.geometry("480x660")
+        win.geometry("500x800")
         win.transient(self)
         win.grab_set()
         win.resizable(False, False)
@@ -5614,6 +5636,70 @@ class RecorderApp(tk.Tk):
         lbl.image = photo
         lbl.pack(pady=4)
         ttk.Label(win, text="Mẹo: cắt sát đối tượng, tránh quá nhiều nền trống.", foreground="gray").pack(pady=2)
+
+        # 📸 Ảnh trên Coord chỉ là 1 khung tĩnh → quay thêm 12 khung THẬT của ô này để biết nút có động không
+        anim = {"frames": [], "crops": [], "best": None, "pct": 0.0, "k": 0}
+        anim_var = tk.BooleanVar(value=False)
+        anim_status = tk.StringVar(value="📸 Đang quay 12 khung của ô này để xem nút có động không..." if self.serial
+                                   else "📸 Không có máy → chỉ dùng ảnh tĩnh này")
+        win._anim_keep = (anim_var, anim_status)      # giữ biến sống theo cửa sổ (không bị dọn khi luồng quay xong)
+        af = ttk.LabelFrame(win, text="Nút động (nhấp nháy / glow / phóng to thu nhỏ / đổi khung)")
+        af.pack(fill="x", padx=10, pady=4)
+        ttk.Label(af, textvariable=anim_status, wraplength=450, justify="left").pack(anchor="w")
+        ttk.Checkbutton(af, variable=anim_var,
+                        text="Dùng khung CHUẨN nhất làm ảnh mẫu + thêm các khung khác,\n"
+                             "mặt nạ bỏ glow, SCALE, XY + CONFIRM=2 (khuyên dùng khi nút động)").pack(anchor="w")
+
+        def _alive_win():
+            try:
+                return bool(win.winfo_exists())
+            except Exception:
+                return False
+
+        def _play():                                    # xem trước chạy lại các khung thật (thấy rõ phần động)
+            if not _alive_win() or not anim["crops"]:
+                return
+            c_ = anim["crops"][anim["k"] % len(anim["crops"])]
+            anim["k"] += 1
+            ph = ImageTk.PhotoImage(c_.resize((max(1, int(w * scale)), max(1, int(h * scale))), RS_NEAREST))
+            lbl.configure(image=ph)
+            lbl.image = ph
+            win.after(150, _play)
+
+        def _grab():
+            frames = self.grab_frames(12, 0.1)
+            if len(frames) < 3:
+                self.after(0, lambda: _alive_win() and anim_status.set("📸 Không quay được khung hình → dùng ảnh tĩnh này"))
+                return
+            ow, oh = self.original_img.size
+            crops = []
+            for f in frames:
+                kx, ky = f.size[0] / float(ow), f.size[1] / float(oh)
+                crops.append(f.crop((int(x1 * kx), int(y1 * ky), int(x2 * kx), int(y2 * ky))).resize((w, h)))
+            arr = np.stack([np.asarray(c_.convert("RGB"), dtype=np.float32) for c_ in crops])
+            med = np.median(arr, axis=0)
+            best = int(np.argmin([np.abs(a_ - med).mean() for a_ in arr]))      # khung giống "trung bình" nhất
+            _, pct = make_motion_mask(crops)
+            diff_now = float(np.abs(np.asarray(crop_img.convert("RGB"), dtype=np.float32) - med).mean())
+            anim.update(frames=frames, crops=crops, best=crops[best], pct=pct)
+            moving = pct >= 3.0 or float(arr.std(axis=0).mean()) > 6
+            msg = (f"⚠ Nút ĐANG ĐỘNG ({pct:.0f}% ô thay đổi giữa các khung) — ảnh tĩnh vừa cắt "
+                   + ("lệch khá nhiều so với khung thường gặp" if diff_now > 12 else "tạm ổn")
+                   + ". Nên bật ô dưới. Ảnh xem trước đang chạy lại 12 khung thật."
+                   if moving else "✅ Nút đứng yên giữa các khung → dùng ảnh này là chuẩn.")
+
+            def _ui():
+                if not _alive_win():
+                    return
+                anim_status.set(msg)
+                anim_var.set(moving)
+                if moving:
+                    _play()
+            self.after(0, _ui)
+        if self.serial and self.original_img is not None and self.anim_auto_var.get():
+            threading.Thread(target=_grab, daemon=True).start()
+        elif self.serial:
+            anim_status.set("📸 Đang tắt 'Ảnh động' (hàng Ghi chạm) → chỉ dùng ảnh tĩnh này")
 
         cx, cy = (x1 + x2) // 2, (y1 + y2) // 2
         kind_var = tk.StringVar(value="wait_tap_if")
@@ -5646,8 +5732,9 @@ class RecorderApp(tk.Tk):
                     return
                 else_s = filedialog.askopenfilename(parent=win, title="KHÔNG có → chạy script nào? (Cancel = bỏ qua)",
                                                     filetypes=[("Text", "*.txt"), ("All", "*.*")])
+            use_anim = bool(anim_var.get() and anim["best"] is not None)
             try:
-                crop_img.save(path, "PNG")
+                (anim["best"] if use_anim else crop_img).save(path, "PNG")
             except Exception as e:
                 messagebox.showerror("Lỗi", str(e), parent=win)
                 return
@@ -5661,9 +5748,18 @@ class RecorderApp(tk.Tk):
                 if kind == "if_img_at":
                     act.update(then=os.path.abspath(then_s), **{"else": os.path.abspath(else_s) if else_s else ""})
                 self._add_action(act)
+                if use_anim:                            # khung khác + mặt nạ + SCALE + XY + CONFIRM từ 12 khung đã quay
+                    frames = anim["frames"]
+
+                    def _an():
+                        r_ = self._analyse_frames(act, frames)
+                        self.after(0, lambda: (self._refresh_list(),
+                                               self.info_label.config(text=f"📸 {os.path.basename(path)}: {r_}"[:400])))
+                    threading.Thread(target=_an, daemon=True).start()
             win.destroy()
             self.info_label.config(text=f"Đã lưu template {os.path.basename(path)} và thêm {kind.upper()}"
-                                        + ("" if kind == "find_tap" else f" tại ({cx},{cy})."))
+                                        + ("" if kind == "find_tap" else f" tại ({cx},{cy}).")
+                                        + (" 📸 Đang thêm khung / mặt nạ / SCALE..." if use_anim and kind != "find_tap" else ""))
 
         bf = ttk.Frame(win)
         bf.pack(pady=10)
@@ -7202,6 +7298,9 @@ class RecorderApp(tk.Tk):
             done += 1
         self._refresh_list(select=idx)
         self.info_label.config(text=f"Đã lấy lại ảnh mẫu cho {done} dòng (cỡ {box}px). Bấm ▶ Mục chọn để thử.")
+        at_idx = [i for i in idx if self.actions[i].get("type") in AT_TYPES and os.path.isfile(self.actions[i].get("path", ""))]
+        if at_idx and getattr(self, "anim_auto_var", None) is not None and self.anim_auto_var.get():
+            self._capture_frames_for(at_idx, prefix=f"📷 Lấy lại {done} ảnh mẫu · 📸 ")   # nút động → khung + mặt nạ + SCALE
 
     def view_template(self):
         idx = [i for i in self._sel_actions() if self.actions[i].get("path")]

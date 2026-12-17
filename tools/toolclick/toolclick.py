@@ -1993,6 +1993,7 @@ def get_device_info(serial):
 
 LOG_DIR = "logs"
 CONFIG_FILE = "adb_gui_config.json"
+LAST_LINES_FILE = "last_lines.json"   # mỗi máy đang chạy tới lệnh số mấy (mở lại tool vẫn biết)
 os.makedirs(LOG_DIR, exist_ok=True)
 
 # -------------------- Config persistence --------------------
@@ -5786,6 +5787,8 @@ class DeviceWorker:
         self._idle_notified = False
         self.start_line = 1        # chạy từ lệnh số mấy (chỉ lượt đầu; Loop quay lại từ lệnh 1)
         self.cur_line = 0          # lệnh đang chạy (đếm như danh sách lệnh của Coord: bỏ dòng trống / #)
+        self.resume_line = None    # lần mở tool trước đang ở lệnh này (⏯ Chạy tiếp)
+        self.resume_info = None
         self._jump = None          # đang chạy mà muốn nhảy sang lệnh khác
         self.end_reason = ""       # lý do lần chạy gần nhất kết thúc (hiện trong cửa sổ Chạy từ dòng)
 
@@ -6996,6 +6999,10 @@ class App(tk.Tk):
         self.dash_btn = ttk.Button(top, text="📊 Theo dõi", command=self.open_dashboard)
         self.dash_btn.pack(side="left", padx=4)
         self.after(3000, self._dash_tick)
+        self.resume_btn = ttk.Button(top, text="⏯ Chạy tiếp", command=self.resume_all)
+        self._last_lines = self._load_last_lines()
+        self._lines_key = None
+        self.after(2500, self._lines_tick)
         ttk.Label(top, text="Delay mult:").pack(side="left", padx=(16, 4))
         self.global_delay_var = tk.StringVar(value=self.config_data.get("global_delay", "1.0"))
         ttk.Entry(top, textvariable=self.global_delay_var, width=6).pack(side="left")
@@ -7368,6 +7375,8 @@ class App(tk.Tk):
             line = ""
             if w is not None and running:
                 line = f"{getattr(w, 'cur_line', 0)}"
+            elif w is not None and getattr(w, "resume_line", None):
+                line = f"⏸{w.resume_line}"
             last_ok = st.get("last_ok")
             out.append((lvl, nums.get(serial, 0), serial, [
                 str(nums.get(serial, "")), info.get("base_label", serial)[:22],
@@ -7384,6 +7393,120 @@ class App(tk.Tk):
         for r in self._dash_rows():
             c[r[0]] += 1
         return c
+
+    # ------------------------------------------------------------------
+    # Nhớ dòng lệnh từng máy → mở lại tool / tắt PC vẫn chạy tiếp đúng chỗ
+    # ------------------------------------------------------------------
+    def _load_last_lines(self):
+        try:
+            with open(LAST_LINES_FILE, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            return {k: v for k, v in d.items() if isinstance(v, dict) and v.get("line")}
+        except Exception:
+            return {}
+
+    @staticmethod
+    def _same_file(a, b):
+        try:
+            return bool(a and b) and os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+        except Exception:
+            return False
+
+    def _save_last_lines(self):
+        data = dict(self._last_lines)
+        for serial, info in list(getattr(self, "rows", {}).items()):
+            w = info.get("worker")
+            if w is None:
+                continue
+            path = w.file_var.get().strip()
+            if w.is_running() and w.cur_line and path:
+                data[serial] = {"file": os.path.abspath(path), "line": w.cur_line, "running": True,
+                                "t": time.strftime("%d/%m %H:%M")}
+            elif w.cur_line and path and w.end_reason and not w.resume_line:
+                old = data.get(serial) or {}
+                if old.get("running") or not self._same_file(old.get("file"), path) or old.get("line") != w.cur_line:
+                    data[serial] = {"file": os.path.abspath(path), "line": w.cur_line, "running": False,
+                                    "t": time.strftime("%d/%m %H:%M"), "reason": w.end_reason[:80]}
+        self._last_lines = data
+        key = json.dumps(data, sort_keys=True, ensure_ascii=False)
+        if key == self._lines_key:
+            return
+        try:
+            tmp = LAST_LINES_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                f.write(key)
+            os.replace(tmp, LAST_LINES_FILE)
+            self._lines_key = key
+        except Exception as e:
+            print(f"[last_lines] {e}")
+
+    def _script_cmds(self, path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return [ln.strip() for ln in f if ln.strip() and not ln.strip().startswith("#")]
+        except Exception:
+            return []
+
+    def _lines_tick(self):
+        """Mỗi 3 giây: lưu dòng đang chạy; máy vừa hiện ra → báo lần trước dừng ở đâu."""
+        try:
+            for serial, info in list(getattr(self, "rows", {}).items()):
+                w = info.get("worker")
+                if w is None:
+                    continue
+                if w.is_running():
+                    w.resume_line = w.resume_info = None
+                    continue
+                if getattr(w, "_resume_checked", False):
+                    continue
+                w._resume_checked = True
+                e = self._last_lines.get(serial)
+                path = w.file_var.get().strip()
+                if not e or not self._same_file(e.get("file"), path) or w.cur_line:
+                    continue
+                cmds = self._script_cmds(path)
+                n = int(e.get("line") or 0)
+                if not cmds or not 1 <= n <= len(cmds):
+                    continue
+                w.resume_line, w.resume_info = n, e
+                how = "đang chạy" if e.get("running") else "đã dừng"
+                why = f" ({e['reason']})" if not e.get("running") and e.get("reason") else ""
+                self.log(serial, f"↩ Lần trước ({e.get('t', '?')}) {how} ở lệnh {n}/{len(cmds)}{why}: {cmds[n - 1][:60]} "
+                                 f"— bấm ⏯ Chạy tiếp hoặc chuột phải ▶ để chạy từ lệnh này")
+            self._save_last_lines()
+            waiting = [s for s, i in getattr(self, "rows", {}).items()
+                       if i.get("worker") is not None and i["worker"].resume_line and not i["worker"].is_running()]
+            if waiting:
+                self.resume_btn.config(text=f"⏯ Chạy tiếp ({len(waiting)} máy)")
+                if not self.resume_btn.winfo_ismapped():
+                    self.resume_btn.pack(side="left", padx=4, after=self.dash_btn)
+            elif self.resume_btn.winfo_ismapped():
+                self.resume_btn.pack_forget()
+        except Exception as e:
+            print(f"[last_lines] {e}")
+        self.after(3000, self._lines_tick)
+
+    def resume_all(self):
+        """Chạy tiếp mọi máy từ đúng lệnh lần trước (máy lần trước đang chạy; máy đã dừng thì hỏi)."""
+        items = [(s, i["worker"]) for s, i in getattr(self, "rows", {}).items()
+                 if i.get("worker") is not None and i["worker"].resume_line and not i["worker"].is_running()]
+        if not items:
+            return
+        was_running = [(s, w) for s, w in items if (w.resume_info or {}).get("running")]
+        stopped = [(s, w) for s, w in items if not (w.resume_info or {}).get("running")]
+        go = list(was_running)
+        if stopped and messagebox.askyesno(
+                "Chạy tiếp",
+                f"{len(was_running)} máy lần trước đang chạy → chạy tiếp từ đúng lệnh.\n"
+                f"{len(stopped)} máy lần trước đã dừng (hết script / lỗi / bấm Stop).\n\n"
+                "Chạy tiếp cả các máy đã dừng không?"):
+            go += stopped
+        for s, w in go:
+            n = w.resume_line
+            w.resume_line = w.resume_info = None
+            w.start_from(n)
+        if go:
+            self.log("SYSTEM", f"⏯ Chạy tiếp {len(go)} máy từ đúng lệnh lần trước")
 
     def _dash_tick(self):
         """Nút 📊 trên thanh công cụ luôn hiện số máy lỗi / cần xem (không phải mở bảng)."""
@@ -9159,7 +9282,7 @@ class App(tk.Tk):
         bot = ttk.Frame(win)
         bot.pack(fill="x", padx=8, pady=6)
         ttk.Label(bot, text="Lệnh số:").pack(side="left")
-        num = tk.StringVar(value=str(max(1, worker.cur_line or 1)))
+        num = tk.StringVar(value=str(max(1, worker.cur_line or worker.resume_line or 1)))
         ent = ttk.Entry(bot, textvariable=num, width=6)
         ent.pack(side="left", padx=4)
         state = tk.StringVar()
@@ -9192,16 +9315,21 @@ class App(tk.Tk):
             if not win.winfo_exists():
                 return
             n = worker.cur_line if worker.is_running() else 0
+            r = 0 if n else (worker.resume_line or 0)
             state.set(f"Đang chạy lệnh {n}" if n else
+                      f"⏸ Lần trước ({(worker.resume_info or {}).get('t', '?')}) ở lệnh {r} (tô vàng) — bấm ▶ để chạy tiếp"
+                      if r else
                       ("Không chạy — " + worker.end_reason)[:90] if worker.end_reason else "Không chạy")
             for i in range(lb.size()):
-                want = "#c8f7c5" if i + 1 == n else ""
+                want = "#c8f7c5" if i + 1 == n else ("#fff3b0" if i + 1 == r else "")
                 if lb.itemcget(i, "background") != want:
                     lb.itemconfig(i, background=want)
             win.after(500, tick)
         tick()
-        if worker.cur_line:
-            lb.see(max(0, worker.cur_line - 1))
+        if worker.cur_line or worker.resume_line:
+            k = max(0, (worker.cur_line or worker.resume_line) - 1)
+            lb.see(k)
+            lb.selection_set(k)
 
     def schedule_device_ui(self, serial):
         nick = self.config_data.get("nicknames", {}).get(serial, serial)
@@ -10837,6 +10965,10 @@ class App(tk.Tk):
 
     def on_close(self):
         self.save_device_configs()
+        try:
+            self._save_last_lines()          # trước khi dừng máy → lần sau vẫn biết máy nào đang chạy
+        except Exception:
+            pass
         self._sched_stop.set()
         self._scan_stop.set()
         stop_api_server()

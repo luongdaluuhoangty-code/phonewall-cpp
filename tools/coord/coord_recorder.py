@@ -1188,8 +1188,26 @@ def parse_line(line):
     return {"type": "raw", "line": line}
 
 
+def _find_file(p, base_dir=None):
+    """Đường dẫn tuyệt đối của file template/script (tương đối, trong templates/, hoặc thư mục ảnh mẫu chung)."""
+    if os.path.isabs(p) and os.path.exists(p):
+        return p
+    cands = []
+    if base_dir:
+        if not os.path.isabs(p):
+            cands.append(os.path.join(base_dir, p))
+        cands.append(os.path.join(base_dir, "templates", os.path.basename(p)))
+    cands.append(os.path.join(TEMPLATES_DIR, os.path.basename(p)))
+    for c in cands:
+        if os.path.isfile(c):
+            return os.path.abspath(c)
+    return None
+
+
 def resolve_paths(a, base_dir=None):
     """Tìm lại file template/script nếu đường dẫn tương đối hoặc đã bị chuyển máy."""
+    if isinstance(a.get("alts"), list):               # ảnh phụ a.png|b.png: tìm như ảnh chính
+        a["alts"] = [(_find_file(q, base_dir) or q) if isinstance(q, str) and q else q for q in a["alts"]]
     for pair in a.get("map") or []:                    # SCREEN_SWITCH: tên=script.txt
         if isinstance(pair, list) and len(pair) == 2 and pair[1] and not os.path.isabs(pair[1]) and base_dir:
             cand = os.path.join(base_dir, pair[1])

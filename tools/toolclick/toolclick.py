@@ -2392,6 +2392,27 @@ def _scrcpy_input(serial, cmd):
         return False
     return False
 
+_POLL_CACHE = {}
+
+
+def _poll_gap(serial):
+    """Khoảng nghỉ giữa 2 lần kiểm tra trong vòng chờ ảnh/màu: có hình scrcpy (lấy khung gần như tức thì)
+    → 0,12 giây (bấm sát lúc nút hiện); chỉ có screencap PNG (mỗi lần chụp đã mất 1-3 giây) → 0,4 giây."""
+    now = time.time()
+    c = _POLL_CACHE.get(serial)
+    if c and now - c[0] < 5:
+        return c[1]
+    gap = 0.4
+    link = _scrcpy_link(serial)
+    if link is not None:
+        try:
+            if link.frame() is not None:
+                gap = 0.12
+        except Exception:
+            pass
+    _POLL_CACHE[serial] = (now, gap)
+    return gap
+
 def _scrcpy_frame(serial):
     """Ảnh màn hình BGR từ luồng scrcpy (đúng cỡ màn hình thật) hoặc None."""
     link = _scrcpy_link(serial, wait=4.0)
@@ -4459,7 +4480,7 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
                     elif log_fn:
                         log_fn(serial, msg + " → bỏ qua")
                     break
-                _isleep(serial, 0.4)
+                _isleep(serial, _poll_gap(serial))
 
         elif op in ("TAP_IF", "WAIT_TAP_IF", "IF_IMG_AT") and len(tokens) >= 4:
             # Ảnh phải hiện ĐÚNG chỗ (quanh x,y trong bán kính r) mới bấm — lệnh do Coord Recorder xuất
@@ -4532,7 +4553,7 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
                     continue
                 if time.time() - start >= timeout:
                     break
-                _isleep(serial, 0.4)
+                _isleep(serial, _poll_gap(serial))
             if stop_ev is not None and stop_ev.is_set() and not hit and col_hit is None:
                 return slept_ms                        # bấm Stop lúc đang chờ → thoát êm
             if col and not hit and col_hit is None and col_seen:
@@ -5559,6 +5580,117 @@ def last_touch_xy(serial):
             x, y = m[-1]
             return float(x), float(y)
     return None
+
+
+def measure_speed(serial, log):
+    """⏱ Đo xem 1 bước script tốn thời gian ở khâu nào (không bấm gì lên màn hình). → dict kết quả."""
+    res = {"serial": serial}
+
+    def ms(t0):
+        return int((time.time() - t0) * 1000)
+    size = get_screen_size(serial, force_refresh=True)
+    res["size"] = size
+    m = re.search(r"Override density:\s*(\d+)", _raw_adb(serial, ["shell", "wm", "density"])) or \
+        re.search(r"(\d+)", _raw_adb(serial, ["shell", "wm", "density"]))
+    res["dpi"] = int(m.group(1)) if m else 0
+    log(f"Màn hình: {size[0]}x{size[1]} · {res['dpi']}dpi")
+    t0 = time.time()
+    _raw_adb(serial, ["shell", "echo", "1"])
+    res["adb_ms"] = ms(t0)
+    log(f"1 lệnh adb mở mới (khởi động adb.exe): {res['adb_ms']} ms")
+    try:                                               # 'input' của Android: mỗi lần chạy phải khởi động Java
+        with _SHELLS_LOCK:
+            sess = _SHELLS.get(serial)
+            if sess is None:
+                sess = _SHELLS[serial] = _ShellSession(serial)
+        sess.run("echo 1", 6)
+        t0 = time.time()
+        sess.run("input keyevent 0", 8)                # phím 0 = KEYCODE_UNKNOWN: không làm gì trên máy
+        res["input_ms"] = ms(t0)
+        log(f"Bấm qua adb 'input' (shell mở sẵn): {res['input_ms']} ms / lần")
+    except Exception as e:
+        res["input_ms"] = None
+        log(f"Bấm qua adb 'input': lỗi {e}")
+    link = _scrcpy_link(serial, 4.0)
+    res["link"] = link is not None
+    res["frame_ms"] = res["key_ms"] = None
+    if link is None:
+        log("🚀 scrcpy: KHÔNG có kết nối cho máy này"
+            + (" (thiếu scrcpy_link.py / scrcpy-server cạnh toolclick.py)" if _SL is None else
+               " (chưa bật 🚀 trong cài đặt hiệu năng)" if not PERF.get("scrcpy") else ""))
+    else:
+        try:
+            t0 = time.time()
+            link.key(0)
+            res["key_ms"] = ms(t0)
+            log(f"Bấm qua 🚀 scrcpy: {res['key_ms']} ms / lần")
+        except Exception:
+            pass
+        try:
+            t0 = time.time()
+            arr = link.frame()
+            res["frame_ms"] = ms(t0) if arr is not None else None
+            if arr is not None:
+                log(f"Lấy hình qua 🚀 scrcpy: {res['frame_ms']} ms (khung {arr.shape[1]}x{arr.shape[0]})")
+            else:
+                log("🚀 scrcpy có kết nối nhưng KHÔNG có hình (thiếu PyAV: pip install av)")
+        except Exception:
+            pass
+    t0 = time.time()
+    png = _raw_adb(serial, ["exec-out", "screencap", "-p"], timeout=20, binary=True)
+    res["png_ms"] = ms(t0) if png and len(png) > 2000 else None
+    log(f"Chụp màn hình PNG (adb screencap): {res['png_ms']} ms" if res["png_ms"] else "Chụp PNG: lỗi")
+    res["match_ms"] = None
+    if OPENCV_AVAILABLE:
+        g = np.random.randint(0, 255, (int(size[1] * 0.5), int(size[0] * 0.5)), np.uint8)
+        tp = g[100:160, 100:200].copy()
+        cv2.matchTemplate(g[0:400, 0:400], tp, cv2.TM_CCOEFF_NORMED)      # lần đầu chậm (khởi động) → bỏ
+        t0 = time.time()
+        for _ in range(5):
+            cv2.matchTemplate(g[0:400, 0:400], tp, cv2.TM_CCOEFF_NORMED)
+        res["match_ms"] = max(1, ms(t0) // 5)
+        log(f"Dò 1 ảnh mẫu quanh toạ độ (CPU máy tính): ~{res['match_ms']} ms")
+    return res
+
+
+def speed_verdict(res, n_running=0):
+    """Kết quả đo → các dòng kết luận + việc nên làm (tiếng Việt)."""
+    out = []
+    tap = res.get("key_ms") if res.get("link") and res.get("key_ms") is not None else res.get("input_ms")
+    cap = res.get("frame_ms") if res.get("frame_ms") is not None else res.get("png_ms")
+    gap = 0.12 if res.get("frame_ms") is not None else 0.4
+    if tap is not None and cap is not None:
+        est = int(cap + (res.get("match_ms") or 0) + gap * 500 + tap)
+        out.append(f"⏱ Từ lúc nút hiện ra tới lúc bấm: trung bình ~{est} ms "
+                   f"(chụp {cap} + dò {res.get('match_ms') or 0} + chờ vòng ~{int(gap * 500)} + bấm {tap}).")
+    if not res.get("link"):
+        out.append("❗ Chưa có 🚀 scrcpy → mỗi cú bấm phải khởi động 'input' của Android"
+                   + (f" ({res['input_ms']} ms)" if res.get("input_ms") else "")
+                   + " và mỗi lần nhìn màn hình phải chụp PNG"
+                   + (f" ({res['png_ms']} ms)" if res.get("png_ms") else "")
+                   + ". Đây là nguyên nhân chậm lớn nhất: bật 🚀 (cần scrcpy_link.py + scrcpy-server cạnh toolclick.py).")
+    elif res.get("frame_ms") is None:
+        out.append("❗ 🚀 scrcpy chỉ đang bấm, chưa lấy được hình → vẫn chụp PNG mỗi lần"
+                   + (f" ({res['png_ms']} ms)" if res.get("png_ms") else "") + ". Cài: pip install av, rồi mở lại toolclick.")
+    else:
+        out.append("✅ Đang dùng 🚀 scrcpy cho cả bấm lẫn hình — đường nhanh nhất. "
+                   "Bấm '🎯 Đo độ lệch bấm' 1 lần để chắc toạ độ qua scrcpy không lệch.")
+    if res.get("input_ms") and res["input_ms"] > 300 and not res.get("link"):
+        out.append(f"   ('input' {res['input_ms']} ms/lần là bình thường trên S9 — chỉ scrcpy mới nhanh hơn hẳn.)")
+    w = (res.get("size") or (0, 0))[0]
+    if w > 1080:
+        out.append(f"⚠ Máy đang {w}px ngang ({res.get('dpi')}dpi). Hạ về 1080x2220 · 480dpi (đổi CẢ độ phân giải "
+                   "và dpi cùng tỉ lệ) → máy nhẹ hơn, chụp/dò nhanh hơn ~1,8 lần, toạ độ vẫn đúng.")
+    if res.get("adb_ms") and res["adb_ms"] > 400:
+        out.append(f"⚠ 1 lệnh adb mất {res['adb_ms']} ms → adb đang nghẽn (quá nhiều máy / tool khác cùng gọi adb, "
+                   "cáp/hub USB yếu). Tắt bớt 'Tự làm mới' của Coord, hub USB có nguồn riêng.")
+    if res.get("match_ms") and res["match_ms"] > 30:
+        out.append(f"⚠ CPU máy tính dò ảnh chậm (~{res['match_ms']} ms) → bật 'dò ảnh nhanh', giảm chất lượng "
+                   "PhoneWall khi đang chạy script.")
+    if n_running >= 20:
+        out.append(f"ℹ Đang chạy {n_running} máy: mỗi máy vừa phát hình cho PhoneWall vừa cho toolclick (2 luồng mã hoá). "
+                   "Khi chạy script nên thu nhỏ PhoneWall / chọn chất lượng thấp để điện thoại đỡ nóng, đỡ giật.")
+    return out
 
 
 def measure_tap_offset(serial, log, shot_dir=None):
@@ -7928,6 +8060,40 @@ class App(tk.Tk):
                          f"(lúc {time.strftime('%H:%M:%S', time.localtime(time.time() + delay_sec))}): {msg}")
         self._tick_schedules(once=True)
 
+    def measure_speed_ui(self, serial):
+        """⏱ Đo tốc độ: bấm/chụp/dò tốn bao lâu → chỉ ra khâu làm chậm. Không bấm gì lên màn hình."""
+        nick = self.config_data.get("nicknames", {}).get(serial, serial)
+        win = tk.Toplevel(self)
+        win.title(f"⏱ Đo tốc độ — {nick}")
+        win.geometry("760x460")
+        out = tk.Text(win, wrap="word", font=("Consolas", 10))
+        out.pack(fill="both", expand=True, padx=6, pady=6)
+
+        def put(t):
+            try:
+                win.after(0, lambda: (out.insert("end", t + "\n"), out.see("end")))
+            except Exception:
+                pass
+
+        def work():
+            put("Đang đo (không bấm gì lên màn hình, mất ~5 giây)...\n")
+            try:
+                res = measure_speed(serial, put)
+            except Exception as e:
+                put(f"Lỗi khi đo: {e}")
+                return
+            n_run = 0
+            for info in list(self.rows.values()):
+                try:
+                    if info["worker"].is_running():
+                        n_run += 1
+                except Exception:
+                    pass
+            put("\n===== KẾT LUẬN =====")
+            for ln in speed_verdict(res, n_run):
+                put(ln)
+        threading.Thread(target=work, daemon=True).start()
+
     def measure_offset_ui(self, serial):
         """🎯 Đo độ lệch bấm: bấm thử vài điểm, đọc lại toạ độ Android nhận được → chỉ ra lệch ở đâu."""
         nick = self.config_data.get("nicknames", {}).get(serial, serial)
@@ -8482,6 +8648,7 @@ class App(tk.Tk):
         ttk.Button(r3, text="⏰ Hẹn giờ", command=lambda: self.schedule_device_ui(serial)).pack(side="left", padx=2)
         ttk.Button(r3, text="⏭ Chạy từ dòng...", command=lambda: self.run_from_line_ui(serial)).pack(side="left", padx=2)
         ttk.Button(r3, text="🎯 Đo độ lệch bấm", command=lambda: self.measure_offset_ui(serial)).pack(side="left", padx=2)
+        ttk.Button(r3, text="⏱ Đo tốc độ", command=lambda: self.measure_speed_ui(serial)).pack(side="left", padx=2)
 
         # Ghi chú
         edit_fr = ttk.LabelFrame(win, text="Ghi chú")

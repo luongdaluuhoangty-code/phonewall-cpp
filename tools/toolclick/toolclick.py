@@ -4505,6 +4505,9 @@ def _screen_match(serial, d, max_age=0.0):
 
 
 _STATE = {}         # serial -> màn hình (state) đang ở
+_STATE_T = {}       # serial -> lúc bắt đầu ở màn hình đó (cho STATE_MAX)
+_WD_GEN = {}        # serial -> lượt chạy hiện tại (luồng canh cũ của lượt trước tự nghỉ)
+_STUCK = {}         # serial -> lý do kẹt (luồng canh STATE_MAX đặt) → lệnh đang chờ ném ScriptStop
 
 
 def _state_to(serial, new, log_fn=None, why=""):
@@ -4512,6 +4515,7 @@ def _state_to(serial, new, log_fn=None, why=""):
     old = _STATE.get(serial)
     if old != new:
         _STATE[serial] = new
+        _STATE_T[serial] = time.time()
         if log_fn:
             log_fn(serial, f"🔀 STATE {old or 'bắt đầu'} → {new}" + (f" ({why})" if why else ""))
 
@@ -4552,12 +4556,20 @@ def _run_script_file(serial, path, delay_mul, global_rand, log_fn):
 _STOP_EVENTS = {}   # serial -> threading.Event của worker (để SLEEP dài bấm Stop là dừng ngay)
 
 def _isleep(serial, sec):
-    """time.sleep nhưng thoát ngay khi worker của máy bị Stop."""
+    """time.sleep nhưng thoát ngay khi worker của máy bị Stop; máy bị đánh dấu KẸT (STATE_MAX) → ScriptStop."""
     ev = _STOP_EVENTS.get(serial)
-    if ev is None:
-        time.sleep(sec)
-    else:
-        ev.wait(max(0.0, sec))
+    end = time.time() + max(0.0, sec)
+    while True:
+        why = _STUCK.get(serial)
+        if why:
+            raise ScriptStop(why)
+        left = end - time.time()
+        if left <= 0:
+            return
+        if ev is None:
+            time.sleep(min(0.25, left))
+        elif ev.wait(min(0.25, left)):
+            return
 
 def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), log_fn=None, base_dir=None):
     """Thực thi lệnh trên thiết bị."""
@@ -4739,9 +4751,9 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
             elif log_fn:
                 log_fn(serial, f"TAP_MOTION: {to_:g}s không thấy gì chuyển động quanh ({x_},{y_}) → bỏ qua")
 
-        elif op == "ON_FAIL":
-            # ON_FAIL phuc_hoi.txt [n] — do worker xử lý (đặt ở script chính); trong script con thì bỏ qua
-            if log_fn: log_fn(serial, "ON_FAIL chỉ có tác dụng trong script chính (đang ở script con → bỏ qua)")
+        elif op in ("ON_FAIL", "STATE_MAX", "STATE_WATCH"):
+            # do worker xử lý (đặt ở script chính); trong script con thì bỏ qua
+            if log_fn: log_fn(serial, f"{op} chỉ có tác dụng trong script chính (đang ở script con → bỏ qua)")
 
         elif op in ("TAP_COLORS", "WAIT_TAP_COLORS") and len(tokens) >= 5:
             # TAP_COLORS x y sai_số x1,y1,màu ... [FB] | WAIT_TAP_COLORS x y sai_số giây x1,y1,màu ... [FB] [lỗi.txt]
@@ -5822,7 +5834,7 @@ class DeviceWorker:
         _STOP_EVENTS[self.serial] = self._stop
         
         self._stop.clear()
-        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread = threading.Thread(target=self._run_guarded, daemon=True)
         self._thread.start()
         self.status_var.set("Running")
         self.log(self.serial, f"OK: {os.path.basename(path)}")
@@ -5835,6 +5847,51 @@ class DeviceWorker:
         else:
             self.log(self.serial, "Không có tác vụ chạy.")
             self.status_var.set("Idle")
+
+    def _run_guarded(self):
+        """Chạy script + luồng canh STATE_MAX / STATE_WATCH (kẹt quá lâu ở 1 màn hình → phục hồi)."""
+        self._state_cfg = ({}, 0.0)
+        self._recovering = False
+        self._wd_on = True
+        gen = _WD_GEN[self.serial] = _WD_GEN.get(self.serial, 0) + 1
+        _STUCK.pop(self.serial, None)
+        _STATE.pop(self.serial, None)
+        _STATE_T.pop(self.serial, None)
+        wd = threading.Thread(target=self._state_watchdog, args=(gen,), daemon=True)
+        wd.start()
+        try:
+            self._run()
+        finally:
+            self._wd_on = False
+            wd.join(2)
+            _STUCK.pop(self.serial, None)
+
+    def _state_watchdog(self, gen=None):
+        serial, last_det = self.serial, 0.0
+        while self._wd_on and not self._stop.is_set() and _WD_GEN.get(serial) == gen:
+            self._stop.wait(0.5)
+            lims, watch = getattr(self, "_state_cfg", ({}, 0.0))
+            if not lims or self._recovering or _STUCK.get(serial):
+                continue
+            now = time.time()
+            names = list(_SCREEN_DEFS.get(serial, {}))
+            if watch and names and now - last_det >= watch:
+                last_det = now
+                try:
+                    hit = _which_screen(serial, names)
+                except Exception:
+                    hit = _STATE.get(serial)
+                if not self._recovering:
+                    _state_to(serial, hit or "?", self.log, "" if hit else "không khớp màn hình nào")
+            st = _STATE.get(serial)
+            if st is None:
+                continue
+            lim = lims.get(st, lims.get("*"))
+            spent = time.time() - _STATE_T.get(serial, now)
+            if lim and spent > lim and self._wd_on and _WD_GEN.get(serial) == gen:
+                why = f"⏰ Kẹt ở «{st}» {spent:.0f}s > giới hạn {lim:g}s"
+                self.log(serial, why + " → phục hồi")
+                _STUCK[serial] = why
 
     def _run(self):
         _SEARCH_REGION.pop(self.serial, None)   # mỗi lần chạy bắt đầu tìm toàn màn hình
@@ -5916,6 +5973,21 @@ class DeviceWorker:
                         if raw.strip() and not raw.strip().startswith("#")]
                 on_fail = None                 # (script phục hồi, số lần tối đa) — do dòng ON_FAIL đặt
                 fail_streak = getattr(self, "_fail_streak", 0)
+                lims_, watch_ = {}, 0.0         # STATE_MAX tên giây · STATE_WATCH giây (đọc trước cả file)
+                for _, raw_ in cmds:
+                    tk_ = parse_script_line(raw_.strip()) or []
+                    try:
+                        if len(tk_) >= 3 and tk_[0].upper() == "STATE_MAX":
+                            nm_ = tk_[1] if tk_[1] in ("?", "*") else screen_name(tk_[1])
+                            lims_[nm_] = max(1.0, float(tk_[2]))
+                        elif len(tk_) >= 2 and tk_[0].upper() == "STATE_WATCH":
+                            watch_ = max(1.0, float(tk_[1]))
+                    except ValueError:
+                        self.log(self.serial, f"[WARN] Sai dòng: {raw_.strip()}")
+                if lims_ and lims_ != getattr(self, "_state_cfg", ({}, 0))[0]:
+                    self.log(self.serial, "⏰ Giới hạn màn hình: " + ", ".join(f"{k} {v:g}s" for k, v in lims_.items())
+                             + (f" · tự dò màn hình mỗi {watch_:g}s" if watch_ else " · (chưa có STATE_WATCH: chỉ biết màn hình qua WAIT_SCREEN / SCREEN_SWITCH)"))
+                self._state_cfg = (lims_, watch_)
                 k = 0
                 if self.start_line > 1 and cmds:
                     k = min(self.start_line, len(cmds)) - 1
@@ -5946,6 +6018,8 @@ class DeviceWorker:
                         # Không log mỗi lệnh để tăng tốc
                         # self.log(self.serial, f"→ {tokens[0]} {tokens[1] if len(tokens)>1 else ''}")
                         # Đăng ký WATCH_TAP (không thực thi ngay)
+                        if tokens[0].upper() in ("STATE_MAX", "STATE_WATCH"):     # đã đọc trước, luồng canh xử lý
+                            continue
                         if tokens[0].upper() == "ON_FAIL" and len(tokens) >= 2:   # nhánh thoát khi script bị DỪNG
                             first_ = on_fail is None
                             on_fail = (_resolve_script(tokens[1], os.path.dirname(path)),
@@ -5966,6 +6040,8 @@ class DeviceWorker:
                         try:
                             # Kiểm tra watch trước mỗi lệnh
                             self._check_watches()
+                            if _STUCK.get(self.serial):
+                                raise ScriptStop(_STUCK[self.serial])
                             exec_command_on_device(
                                 self.serial, tokens,
                                 delay_mul=delay_mul,
@@ -5975,8 +6051,10 @@ class DeviceWorker:
                             )
                             consecutive_fail = 0
                         except ScriptStop as e:
+                            _STUCK.pop(self.serial, None)
                             if on_fail and fail_streak < on_fail[1] and not self._stop.is_set():
                                 fail_streak += 1
+                                self._recovering = True          # luồng canh tạm nghỉ khi đang phục hồi
                                 _state_to(self.serial, "LỖI", self.log, f"lệnh {k}: {str(e)[:60]}")
                                 self.log(self.serial, f"🛟 Lệnh {k} lỗi: {e} → chạy {os.path.basename(on_fail[0])}, "
                                                       f"rồi chạy lại từ đầu (lần {fail_streak}/{on_fail[1]})")
@@ -5984,6 +6062,10 @@ class DeviceWorker:
                                     _run_script_file(self.serial, on_fail[0], delay_mul, (gr_min, gr_max), self.log)
                                 except ScriptStop as e2:
                                     self.log(self.serial, f"🛟 Script phục hồi cũng lỗi: {e2}")
+                                finally:
+                                    _STUCK.pop(self.serial, None)
+                                    _STATE_T[self.serial] = time.time()      # đếm lại thời gian ở màn hình
+                                    self._recovering = False
                                 k = 0
                                 continue
                             self.end_reason = f"Lệnh {k}: {e}" + (f" (đã phục hồi {fail_streak} lần vẫn lỗi)" if on_fail else "")
@@ -6077,6 +6159,11 @@ CMD_HELP = {
                   "Đặt ở đầu script (hoặc 1 file chung rồi INCLUDE).",
     "WAIT_SCREEN": "WAIT_SCREEN tên giây [lỗi.txt] — Chờ tới khi máy ở đúng màn hình 'tên' (theo SCREEN_DEF).\n"
                    "Hết giờ: có lỗi.txt → chạy file đó; không có → DỪNG script.",
+    "STATE_MAX": "STATE_MAX tên giây — Ở màn hình 'tên' (SCREEN_DEF) quá ngần ấy giây = KẸT → coi như lỗi: chạy ON_FAIL rồi chạy lại từ đầu\n"
+                 "(không có ON_FAIL → dừng máy + báo). Tên '?' = màn hình lạ (popup...), '*' = mọi màn hình còn lại.\n"
+                 "Vd: STATE_MAX sanh 120 · STATE_MAX tran 900 · STATE_MAX ? 30 · STATE_MAX * 300. Đặt ở script chính.",
+    "STATE_WATCH": "STATE_WATCH giây — Cứ ngần ấy giây tự dò máy đang ở màn hình nào (theo các SCREEN_DEF) để STATE_MAX đếm giờ.\n"
+                   "Không có dòng này thì chỉ biết màn hình khi chạy tới WAIT_SCREEN / SCREEN_SWITCH. Nên 2–5 giây.",
     "ON_FAIL": "ON_FAIL phuc_hoi.txt [n=3] — Nhánh thoát: khi 1 lệnh làm script DỪNG (chờ ảnh/màn hình quá giờ...),\n"
                "chạy phuc_hoi.txt (vd KEY 4, đóng popup, APP_RESTART) rồi chạy lại TỪ ĐẦU. Lỗi liền n lần mới dừng hẳn.\n"
                "Đặt ở đầu script chính. Chạy trọn 1 vòng không lỗi thì đếm lại từ 0.",

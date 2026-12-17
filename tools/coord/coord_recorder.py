@@ -1107,6 +1107,11 @@ def parse_line(line):
                 elif tk_.lower().endswith(".txt"):
                     a["fail"] = tk_
             return a
+        if op == "STATE_MAX" and n >= 3:
+            return {"type": "state_max", "name": parts[1] if parts[1] in ("?", "*") else screen_name(parts[1]),
+                    "sec": max(1.0, float(parts[2]))}
+        if op == "STATE_WATCH" and n >= 2:
+            return {"type": "state_watch", "sec": max(1.0, float(parts[1]))}
         if op == "ON_FAIL" and n >= 2:
             return {"type": "on_fail", "fail": parts[1], "times": int(float(parts[2])) if n >= 3 else 3}
         if op == "IF_COLORS" and n >= 4:
@@ -1433,6 +1438,12 @@ def action_lines(a, ctx):
         if to > 0 and a.get("fail"):
             line += f" {script_ref(a['fail'], ctx, True)}"
         return [line]
+    if t in ("state_max", "state_watch"):
+        ctx["needs"].add("STATE_MAX / STATE_WATCH (toolclick bản mới)")
+        if t == "state_watch":
+            return [f"STATE_WATCH {float(a.get('sec', 3)):g}"]
+        nm = a.get("name") if a.get("name") in ("?", "*") else screen_name(a.get("name"))
+        return [f"STATE_MAX {nm} {float(a.get('sec', 300)):g}"]
     if t == "on_fail":
         ctx["needs"].add("ON_FAIL (toolclick bản mới)")
         return [f"ON_FAIL {script_ref(a.get('fail', ''), ctx, True)} {int(a.get('times', 3))}"]
@@ -1692,6 +1703,11 @@ def describe_action(a):
         if a.get("fail"):
             s += f" | sai → {b(a['fail'])}"
         return s
+    if t == "state_max":
+        nm = {"?": "màn hình lạ (?)", "*": "mọi màn hình khác (*)"}.get(a.get("name"), f"«{a.get('name')}»")
+        return f"⏰ STATE_MAX ở {nm} quá {float(a.get('sec', 300)):g}s = KẸT → phục hồi"
+    if t == "state_watch":
+        return f"⏰ STATE_WATCH tự dò màn hình mỗi {float(a.get('sec', 3)):g}s"
     if t == "on_fail":
         return f"🛟 ON_FAIL lỗi → chạy {b(a.get('fail', ''))} rồi chạy lại từ đầu (tối đa {int(a.get('times', 3))} lần liền)"
     if t == "if_colors":
@@ -1789,6 +1805,11 @@ CMD_HELP = {
                   "Đặt ở đầu script (hoặc 1 file chung rồi INCLUDE).",
     "WAIT_SCREEN": "WAIT_SCREEN tên giây [lỗi.txt] — Chờ tới khi máy ở đúng màn hình 'tên' (theo SCREEN_DEF).\n"
                    "Hết giờ: có lỗi.txt → chạy file đó; không có → DỪNG script.",
+    "STATE_MAX": "STATE_MAX tên giây — Ở màn hình 'tên' (SCREEN_DEF) quá ngần ấy giây = KẸT → coi như lỗi: chạy ON_FAIL rồi chạy lại từ đầu\n"
+                 "(không có ON_FAIL → dừng máy + báo). Tên '?' = màn hình lạ (popup...), '*' = mọi màn hình còn lại.\n"
+                 "Vd: STATE_MAX sanh 120 · STATE_MAX tran 900 · STATE_MAX ? 30 · STATE_MAX * 300. Đặt ở script chính.",
+    "STATE_WATCH": "STATE_WATCH giây — Cứ ngần ấy giây tự dò máy đang ở màn hình nào (theo các SCREEN_DEF) để STATE_MAX đếm giờ.\n"
+                   "Không có dòng này thì chỉ biết màn hình khi chạy tới WAIT_SCREEN / SCREEN_SWITCH. Nên 2–5 giây.",
     "ON_FAIL": "ON_FAIL phuc_hoi.txt [n=3] — Nhánh thoát: khi 1 lệnh làm script DỪNG (chờ ảnh/màn hình quá giờ...),\n"
                "chạy phuc_hoi.txt (vd KEY 4, đóng popup, APP_RESTART) rồi chạy lại TỪ ĐẦU. Lỗi liền n lần mới dừng hẳn.\n"
                "Đặt ở đầu script chính. Chạy trọn 1 vòng không lỗi thì đếm lại từ 0.",
@@ -1911,6 +1932,8 @@ BTN_HELP = {
     "🔀 Theo màn hình": "SCREEN_SWITCH: nhận ra máy đang ở màn hình nào → chạy đúng script của màn đó;\n"
                        "không nhận ra → chạy ELSE (vd BACK / đóng popup) để tự phục hồi.",
     "📱 App / Link": "Mở / tắt / mở lại game, 'bị văng thì mở lại' (ENSURE_APP), hoặc mở 1 đường link. Không cần chạm.",
+    "⏰ Giới hạn màn hình": "STATE_MAX / STATE_WATCH: ở 1 màn hình quá lâu (popup lạ, lặp mà không lỗi) = KẸT → chạy 🛟 ON_FAIL\n"
+                          "rồi chạy lại từ đầu. Mỗi màn hình 1 giới hạn riêng (trận dài, sảnh ngắn); '?' = màn hình lạ.",
     "🛟 Khi lỗi → chạy": "ON_FAIL: khi 1 lệnh làm script DỪNG (chờ ảnh / màn hình quá giờ...) → chạy script phục hồi\n"
                         "(vd BACK, đóng popup, APP_RESTART) rồi chạy lại TỪ ĐẦU; lỗi liền N lần mới dừng hẳn. Không bao giờ kẹt vòng.",
     "🤏 2 ngón (PINCH)": "Chạm 2 ngón để phóng to / thu nhỏ (bản đồ...). Có nút '▶ Thử ngay trên máy'.",
@@ -2452,7 +2475,7 @@ class RecorderApp(tk.Tk):
         for text, cmd in (("🎨 Nhiều điểm màu", self.add_colors_cmd), ("🖥 Dấu hiệu màn hình", self.add_screen_def),
                           ("⏳ Chờ màn hình", self.add_wait_screen), ("🔀 Theo màn hình", self.add_screen_switch),
                           ("📱 App / Link", self.add_app_cmd), ("🤏 2 ngón (PINCH)", self.add_pinch),
-                          ("🛟 Khi lỗi → chạy", self.add_on_fail)):
+                          ("🛟 Khi lỗi → chạy", self.add_on_fail), ("⏰ Giới hạn màn hình", self.add_state_max)):
             ttk.Button(adv, text=text, command=cmd).pack(side="left", padx=2, pady=2)
 
         hist = ttk.LabelFrame(row3, text="Lịch sử")
@@ -4240,6 +4263,72 @@ class RecorderApp(tk.Tk):
         self._refresh_list(select=idx)
         self.info_label.config(text=f"👻 GONE={g:g}s cho {len(idx)} lệnh" if g > 0 else f"Tắt GONE cho {len(idx)} lệnh")
 
+    def _top_block_end(self):
+        """Vị trí ngay sau khối 'cài đặt' ở đầu script (SCREEN_DEF / ON_FAIL / STATE_*)."""
+        k = 0
+        for i, q in enumerate(self.actions):
+            if q.get("type") in ("screen_def", "on_fail", "state_max", "state_watch"):
+                k = i + 1
+        return k
+
+    def add_state_max(self, index=None):
+        a0 = self.actions[index] if index is not None else {}
+        win = tk.Toplevel(self)
+        win.title("⏰ Giới hạn thời gian ở 1 màn hình (STATE_MAX)")
+        win.transient(self)
+        f = ttk.Frame(win, padding=10)
+        f.pack(fill="both", expand=True)
+        names = self._screen_names() + ["?", "*"]
+        ttk.Label(f, text="Màn hình (? = màn hình lạ / popup, * = mọi màn hình còn lại):").grid(row=0, column=0, sticky="w")
+        nm_var = tk.StringVar(value=a0.get("name") or (names[0] if names else "?"))
+        ttk.Combobox(f, textvariable=nm_var, values=names, width=24).grid(row=0, column=1, sticky="w", padx=4)
+        ttk.Label(f, text="Ở quá bao nhiêu giây thì coi là KẸT:").grid(row=1, column=0, sticky="w")
+        sec_var = tk.StringVar(value=f"{float(a0.get('sec', 300)):g}")
+        ttk.Entry(f, textvariable=sec_var, width=10).grid(row=1, column=1, sticky="w", padx=4)
+        w0 = next((q for q in self.actions if q.get("type") == "state_watch"), None)
+        ttk.Label(f, text="Tự dò màn hình mỗi (giây, 0 = không dò) — STATE_WATCH:").grid(row=2, column=0, sticky="w")
+        wt_var = tk.StringVar(value=f"{float(w0.get('sec', 3)):g}" if w0 else "3")
+        ttk.Entry(f, textvariable=wt_var, width=10).grid(row=2, column=1, sticky="w", padx=4)
+        ttk.Label(f, foreground="#555", justify="left",
+                  text="Gợi ý: sảnh 120 · trận 900 · loading 90 · ? 30 · * 300 — đặt rộng 1,5–2 lần thời gian thật.\n"
+                       "Kẹt → chạy 🛟 ON_FAIL rồi chạy lại từ đầu (không có ON_FAIL → dừng máy + báo).").grid(
+            row=3, column=0, columnspan=2, sticky="w", pady=(6, 0))
+
+        def ok():
+            nm = nm_var.get().strip()
+            nm = nm if nm in ("?", "*") else screen_name(nm)
+            try:
+                sec = float(sec_var.get())
+                wt = float(wt_var.get() or 0)
+                if sec < 1 or wt < 0:
+                    raise ValueError
+            except ValueError:
+                messagebox.showerror("Sai số", "Nhập số giây hợp lệ (≥ 1).", parent=win)
+                return
+            a = {"type": "state_max", "name": nm, "sec": sec}
+            ex = next((i for i, q in enumerate(self.actions) if q.get("type") == "state_max"
+                       and q.get("name") == nm and i != index), None)
+            if index is not None:
+                self._put_action(a, index, a0)
+            elif ex is not None:
+                self._put_action(a, ex, self.actions[ex])       # màn hình này đã có giới hạn → sửa luôn
+            else:
+                self.actions.insert(self._top_block_end(), a)
+            wi = next((i for i, q in enumerate(self.actions) if q.get("type") == "state_watch"), None)
+            if wt > 0 and wi is None:
+                self.actions.insert(self._top_block_end(), {"type": "state_watch", "sec": max(1.0, wt)})
+            elif wt > 0:
+                self.actions[wi]["sec"] = max(1.0, wt)
+            elif wi is not None:
+                del self.actions[wi]
+            self._refresh_list()
+            self.info_label.config(text=f"⏰ STATE_MAX {nm} {sec:g}s" + (f" · tự dò mỗi {wt:g}s" if wt > 0 else ""))
+            win.destroy()
+        bf = ttk.Frame(f)
+        bf.grid(row=4, column=0, columnspan=2, pady=(8, 0))
+        ttk.Button(bf, text="✔ OK", command=ok).pack(side="left", padx=4)
+        ttk.Button(bf, text="Huỷ", command=win.destroy).pack(side="left", padx=4)
+
     def add_on_fail(self, index=None):
         a0 = self.actions[index] if index is not None else {}
         if index is None:
@@ -4454,12 +4543,50 @@ class RecorderApp(tk.Tk):
         ok, worst, bad = self._colors_check(d, d.get("points") or [], int(d.get("tol", 30)), serial, screen)
         return ok, (bad or f"lệch {worst}")
 
-    def _state_to(self, new, why=""):
-        """Log rõ mỗi lần đổi màn hình: 'sanh → tran', '? → ELSE'."""
-        old = getattr(self._tls, "state", None)
+    def _state_to(self, new, why="", serial=None):
+        """Log rõ mỗi lần đổi màn hình: 'sanh → tran', '? → ELSE'. Nhớ lúc vào màn hình (cho STATE_MAX)."""
+        st = self.__dict__.setdefault("_states", {})
+        old = (st.get(serial) or (None, 0))[0]
         if old != new:
-            self._tls.state = new
+            st[serial] = (new, time.time())
             self._log(f"🔀 STATE {old or 'bắt đầu'} → {new}" + (f" ({why})" if why else ""))
+
+    def _state_watchdog(self, acts, serial, screen, ctl):
+        """Chạy thử: STATE_MAX / STATE_WATCH giống toolclick — kẹt quá lâu → dừng lượt chạy (rồi ON_FAIL phục hồi)."""
+        lims, watch = {}, 0.0
+        for q in acts:
+            if q.get("type") == "state_max":
+                lims[q.get("name")] = float(q.get("sec", 300))
+            elif q.get("type") == "state_watch":
+                watch = float(q.get("sec", 3))
+        if not lims:
+            return
+        defs = [q for q in acts if q.get("type") == "screen_def"]
+        last = 0.0
+        while ctl["on"]:
+            time.sleep(0.3)
+            if ctl["pause"] or self._test_stop.is_set():
+                continue
+            if watch and defs and time.time() - last >= watch:
+                last = time.time()
+                hit = None
+                for d in defs:
+                    try:
+                        if self._screen_is(d, serial, screen)[0]:
+                            hit = screen_name(d.get("name"))
+                            break
+                    except Exception:
+                        pass
+                if ctl["pause"] or self._test_stop.is_set():
+                    continue
+                self._state_to(hit or "?", "" if hit else "không khớp màn hình nào", serial)
+            cur, t0 = self.__dict__.get("_states", {}).get(serial) or (None, 0)
+            lim = lims.get(cur, lims.get("*")) if cur else None
+            if lim and time.time() - t0 > lim:
+                why = f"⏰ Kẹt ở «{cur}» {time.time() - t0:.0f}s > giới hạn {lim:g}s"
+                self._log(why)
+                self._test_err = (None, why)
+                self._test_stop.set()
 
     def _exec_new(self, a, serial, screen, depth, sh, XY):
         """Chạy thử TAP_COLORS / IF_COLORS / SCREEN_* / APP_* / PINCH (giống toolclick)."""
@@ -4524,7 +4651,7 @@ class RecorderApp(tk.Tk):
                 ok, note = self._screen_is(d, serial, screen)
                 if ok:
                     self._log(f"Đã ở màn hình «{nm}»")
-                    self._state_to(nm)
+                    self._state_to(nm, serial=serial)
                     return None
                 if self._test_stop.is_set():
                     return None
@@ -4550,13 +4677,13 @@ class RecorderApp(tk.Tk):
                     break
                 self._sleep(0.2)
             if hit:
-                self._state_to(hit[0])
+                self._state_to(hit[0], serial=serial)
                 self._log(f"Đang ở «{hit[0]}» → chạy {b(hit[1])}")
                 self._run_script(hit[1], serial, screen, depth)
             elif self._test_stop.is_set():
                 return None
             elif a.get("else"):
-                self._state_to("?", f"lạ → {b(a['else'])}")
+                self._state_to("?", f"lạ → {b(a['else'])}", serial)
                 self._log(f"Không nhận ra màn hình nào → chạy ELSE {b(a['else'])}")
                 self._run_script(a["else"], serial, screen, depth)
             else:
@@ -5858,10 +5985,12 @@ class RecorderApp(tk.Tk):
         self._log("▶ Bắt đầu chạy thử...")
         self._test_err = None
         self._tls.screens = {}
-        self._tls.state = None
+        self.__dict__.setdefault("_states", {}).pop(serial, None)
         self._tls.single = True
         of = next((q for q in acts if q.get("type") == "on_fail" and q.get("fail")), None)
         streak = 0
+        ctl = {"on": True, "pause": False}
+        threading.Thread(target=self._state_watchdog, args=(acts, serial, screen, ctl), daemon=True).start()
         try:
             while True:
                 self._run_actions(acts, serial, screen, 0)
@@ -5869,21 +5998,29 @@ class RecorderApp(tk.Tk):
                     break
                 streak += 1                               # 🛟 nhánh thoát: chạy script phục hồi rồi chạy lại từ đầu
                 step = self._test_err[0]
-                self._log(f"🛟 Bước #{(step if step is not None else -1) + 1} lỗi: {self._test_err[1]} → chạy "
+                self._log((f"🛟 Bước #{step + 1} lỗi: " if step is not None else "🛟 Lỗi: ") + f"{self._test_err[1]} → chạy "
                           f"{os.path.basename(of['fail'])} rồi chạy lại từ đầu (lần {streak}/{int(of.get('times', 3))})")
-                self._state_to("LỖI")
+                ctl["pause"] = True                       # luồng canh nghỉ khi đang phục hồi
+                self._state_to("LỖI", "", serial)
                 self._test_err = None
                 self._test_stop.clear()
-                self._run_script(of["fail"], serial, screen, 1)
+                try:
+                    self._run_script(of["fail"], serial, screen, 1)
+                finally:
+                    st_ = self.__dict__.setdefault("_states", {})
+                    st_[serial] = ((st_.get(serial) or ("LỖI", 0))[0], time.time())   # đếm lại giờ
+                    ctl["pause"] = False
                 if self._test_stop.is_set():
                     break
         except Exception as e:
+            ctl["on"] = False
             self._log(f"Lỗi khi chạy thử: {e}")
             return
+        ctl["on"] = False
         self._tls.single = False
         if self._test_err:
             step = self._test_err[0]
-            self._log(f"⛔ Dừng ở bước #{(step if step is not None else -1) + 1}: {self._test_err[1]}")
+            self._log((f"⛔ Dừng ở bước #{step + 1}: " if step is not None else "⛔ Dừng: ") + str(self._test_err[1]))
             self.after(0, lambda: self.bell())
         else:
             self._log("■ Đã dừng chạy thử." if self._test_stop.is_set() else "✔ Chạy thử xong.")
@@ -5928,7 +6065,8 @@ class RecorderApp(tk.Tk):
             src = a.get("_src") if (depth == 0 and single) else None
             self._mark_step(src, "run")
             err = self._exec_one(a, serial, screen, depth)
-            if single and not err and depth == 0 and self._test_err and self._test_err[0] is None:
+            if single and not err and depth == 0 and self._test_err and self._test_err[0] is None \
+                    and not str(self._test_err[1]).startswith("⏰"):
                 err = "trong script con: " + self._test_err[1]        # lỗi xảy ra trong script được gọi
             if err and single:
                 if err.startswith("~"):                   # không phải lỗi: không thấy ảnh ở lệnh "thấy thì bấm"
@@ -6504,9 +6642,9 @@ class RecorderApp(tk.Tk):
             self._run_script(a.get("path"), serial, screen, depth)
         elif t in ("notify_after", "watch_tap"):
             self._log(f"Bỏ qua {t.upper()} khi chạy thử (chỉ có tác dụng trong toolclick).")
-        elif t == "on_fail":
+        elif t in ("on_fail", "state_max", "state_watch"):
             if depth > 0:
-                self._log("ON_FAIL chỉ có tác dụng trong script chính (đang ở script con → bỏ qua)")
+                self._log(f"{t.upper()} chỉ có tác dụng trong script chính (đang ở script con → bỏ qua)")
         elif t == "raw":
             self._log(f"Bỏ qua dòng không nhận dạng: {a.get('line', '')}")
 
@@ -7194,6 +7332,15 @@ class RecorderApp(tk.Tk):
         elif t == "on_fail":
             self.add_on_fail(index=i)
             return
+        elif t == "state_max":
+            self.add_state_max(index=i)
+            return
+        elif t == "state_watch":
+            v = simpledialog.askfloat("⏰ STATE_WATCH", "Tự dò màn hình mỗi bao nhiêu giây? (2–5 là hợp lý)",
+                                      initialvalue=float(a.get("sec", 3)), minvalue=1, maxvalue=600, parent=self)
+            if v is None:
+                return
+            a["sec"] = v
         elif t == "loop":
             n = A.askinteger("Sửa LOOP", "Số lần lặp:", initialvalue=a.get("count", 1), minvalue=1)
             if n is None:
@@ -7813,6 +7960,24 @@ class RecorderApp(tk.Tk):
                     add("❌ Lỗi", i, "SCREEN_SWITCH chưa gán script cho màn hình nào")
                 if not a.get("else"):
                     add("⚠ Nên sửa", i, "SCREEN_SWITCH không có ELSE → không nhận ra màn hình thì không tự phục hồi")
+            if t == "state_max":
+                nm_ = a.get("name")
+                if nm_ not in ("?", "*") and nm_ not in {screen_name(q.get("name")) for q in acts if q.get("type") == "screen_def"}:
+                    add("❌ Lỗi", i, f"STATE_MAX «{nm_}»: chưa có SCREEN_DEF tên này → không bao giờ nhận ra màn hình đó")
+                if float(a.get("sec", 0)) < 10:
+                    add("⚠ Nên sửa", i, "STATE_MAX dưới 10 giây → dễ bị phục hồi oan (máy lag, load chậm)")
+                if not any(q.get("type") == "on_fail" for q in acts):
+                    add("⚠ Nên sửa", i, "Có STATE_MAX mà chưa có 🛟 ON_FAIL → kẹt sẽ DỪNG máy thay vì tự phục hồi")
+                if not any(q.get("type") == "state_watch" for q in acts) and \
+                        not any(q.get("type") == "state_max" for q in acts[:i]):
+                    add("⚠ Nên sửa", i, "Chưa có STATE_WATCH → chỉ biết màn hình khi chạy tới WAIT_SCREEN / SCREEN_SWITCH")
+                if any(q.get("type") == "state_max" and q.get("name") == nm_ for q in acts[:i]):
+                    add("⚠ Nên sửa", i, f"STATE_MAX «{nm_}» bị đặt 2 lần → dòng sau thắng")
+            if t == "state_watch":
+                if not any(q.get("type") == "state_max" for q in acts):
+                    add("⚠ Nên sửa", i, "STATE_WATCH mà không có STATE_MAX nào → chỉ tốn công dò màn hình")
+                if not any(q.get("type") == "screen_def" for q in acts):
+                    add("❌ Lỗi", i, "STATE_WATCH cần các SCREEN_DEF để biết màn hình nào là màn hình nào")
             if t == "on_fail":
                 if any(q.get("type") == "on_fail" for q in acts[:i]):
                     add("⚠ Nên sửa", i, "Có nhiều ON_FAIL → chỉ dòng đầu tiên có tác dụng")

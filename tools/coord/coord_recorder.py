@@ -4563,6 +4563,8 @@ class RecorderApp(tk.Tk):
             return
         defs = [q for q in acts if q.get("type") == "screen_def"]
         last = 0.0
+        if ctl.get("sink"):
+            self._tls.sink = ctl["sink"]                    # Nhiều máy: log vào đúng cửa sổ / đúng máy
         while ctl["on"]:
             time.sleep(0.3)
             if ctl["pause"] or self._test_stop.is_set():
@@ -4584,6 +4586,11 @@ class RecorderApp(tk.Tk):
             lim = lims.get(cur, lims.get("*")) if cur else None
             if lim and time.time() - t0 > lim:
                 why = f"⏰ Kẹt ở «{cur}» {time.time() - t0:.0f}s > giới hạn {lim:g}s"
+                if ctl.get("multi"):
+                    if not ctl.get("kick"):
+                        self._log(why)
+                        ctl["kick"] = why
+                    continue
                 self._log(why)
                 self._test_err = (None, why)
                 self._test_stop.set()
@@ -6031,7 +6038,10 @@ class RecorderApp(tk.Tk):
 
     def _sleep(self, sec):
         end = time.time() + max(0.0, sec)
+        ctl = getattr(self._tls, "ctl", None)
         while not self._test_stop.is_set():
+            if ctl is not None and ctl.get("kick"):          # Nhiều máy: máy này bị đánh dấu KẸT → ngắt lệnh đang chờ
+                raise RuntimeError(ctl["kick"])
             left = end - time.time()
             if left <= 0:
                 break
@@ -6043,7 +6053,12 @@ class RecorderApp(tk.Tk):
         goto_used = {}
         pc = 0
         steps = 0
+        ctl = getattr(self._tls, "ctl", None)
         while pc < len(flat) and not self._test_stop.is_set():
+            if ctl is not None and ctl.get("kick"):          # Nhiều máy: kẹt → thoát ra để phục hồi
+                if depth == 0:
+                    self._tls.err = (pc, ctl["kick"])
+                return
             a = flat[pc]
             steps += 1
             if steps > 20000:
@@ -6068,6 +6083,10 @@ class RecorderApp(tk.Tk):
             if single and not err and depth == 0 and self._test_err and self._test_err[0] is None \
                     and not str(self._test_err[1]).startswith("⏰"):
                 err = "trong script con: " + self._test_err[1]        # lỗi xảy ra trong script được gọi
+            if err and not single and depth == 0 and getattr(self._tls, "guard", False) \
+                    and not err.startswith("~"):
+                self._tls.err = (pc, err)                    # Nhiều máy có ON_FAIL / STATE_MAX: lỗi → phục hồi / dừng máy này
+                return
             if err and single:
                 if err.startswith("~"):                   # không phải lỗi: không thấy ảnh ở lệnh "thấy thì bấm"
                     self._mark_step(src, "warn")
@@ -6860,14 +6879,57 @@ class RecorderApp(tk.Tk):
             try:
                 screen = get_screen_size(serial) or (self.screen_w, self.screen_h)
                 self._log(f"▶ bắt đầu ({screen[0]}x{screen[1]}, model {device_model(serial) or '?'})")
-                self._run_actions(acts, serial, screen, 0)
-                self._log("■ đã dừng" if self._test_stop.is_set() else "✔ xong")
+                if self._run_multi_guarded(acts, serial, screen) is not False:
+                    self._log("■ đã dừng" if self._test_stop.is_set() else "✔ xong")
             except Exception as e:
                 self._log(f"✘ lỗi: {e}")
 
         self._multi_threads = [threading.Thread(target=run, args=(s,), daemon=True) for s in devs]
         for t in self._multi_threads:
             t.start()
+
+    def _run_multi_guarded(self, acts, serial, screen):
+        """Nhiều máy: mỗi máy có ON_FAIL + STATE_MAX / STATE_WATCH riêng (giống toolclick); máy này kẹt không làm dừng máy khác."""
+        self.__dict__.setdefault("_states", {}).pop(serial, None)
+        of = next((q for q in acts if q.get("type") == "on_fail" and q.get("fail")), None)
+        if not of and not any(q.get("type") == "state_max" for q in acts):
+            self._run_actions(acts, serial, screen, 0)       # không có nhánh thoát → chạy như cũ (lỗi vẫn chạy tiếp)
+            return True
+        ctl = {"on": True, "pause": False, "multi": True, "kick": None, "sink": getattr(self._tls, "sink", None)}
+        self._tls.ctl, self._tls.guard = ctl, True
+        threading.Thread(target=self._state_watchdog, args=(acts, serial, screen, ctl), daemon=True).start()
+        streak, times = 0, int(of.get("times", 3)) if of else 0
+        try:
+            while not self._test_stop.is_set():
+                self._tls.err = None
+                self._run_actions(acts, serial, screen, 0)
+                err = self._tls.err or ((None, ctl["kick"]) if ctl.get("kick") else None)
+                if not err or self._test_stop.is_set():
+                    break
+                step, msg = err
+                msg = str(msg).replace("lỗi: ⏰", "⏰")
+                where = f"bước #{step + 1}: " if step is not None else ""
+                if of and streak < times:
+                    streak += 1
+                    ctl["pause"] = True                      # luồng canh nghỉ khi đang phục hồi
+                    self._log(f"🛟 Lỗi {where}{msg} → chạy {os.path.basename(of['fail'])} rồi chạy lại từ đầu "
+                              f"(lần {streak}/{times})")
+                    self._state_to("LỖI", "", serial)
+                    ctl["kick"] = None
+                    try:
+                        self._run_script(of["fail"], serial, screen, 1)
+                    finally:
+                        st_ = self.__dict__.setdefault("_states", {})
+                        st_[serial] = ((st_.get(serial) or ("LỖI", 0))[0], time.time())
+                        ctl["kick"] = None
+                        ctl["pause"] = False
+                    continue
+                self._log(f"⛔ Dừng máy này: {where}{msg}" + (f" (đã phục hồi {streak} lần vẫn lỗi)" if of else ""))
+                return False
+            return True
+        finally:
+            ctl["on"] = False
+            self._tls.ctl, self._tls.guard = None, False
 
     # ---------- 2. So máy khác: xem điểm đã ghi vẽ lên màn hình máy khác
     def open_compare(self, serial=None):

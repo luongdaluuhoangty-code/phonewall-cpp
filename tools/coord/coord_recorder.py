@@ -547,9 +547,26 @@ def _edge_img(bgr):
     return cv2.GaussianBlur(e, (5, 5), 0)
 
 
-def match_template(screen_pil, tpl_path, tpl_scale=1.0, edge=False):
+def scale_steps(sc):
+    """SCALE=(lo, hi) → các cỡ cần thử (giống toolclick: bước ~0.05, 3–9 cỡ)."""
+    if not sc:
+        return [1.0]
+    lo, hi = float(sc[0]), float(sc[1])
+    n = max(3, min(9, int(round((hi - lo) / 0.05)) + 1))
+    return [lo + (hi - lo) * k / (n - 1) for k in range(n)]
+
+
+def match_template(screen_pil, tpl_path, tpl_scale=1.0, edge=False, scales=None):
     """Trả về (score, (x, y, w, h)) của vị trí khớp nhất, hoặc None.
-    tpl_scale: thu/phóng ảnh mẫu khi máy khác độ phân giải với máy cắt mẫu."""
+    tpl_scale: thu/phóng ảnh mẫu khi máy khác độ phân giải với máy cắt mẫu.
+    scales: (lo, hi) — nút phóng to / thu nhỏ: thử thêm nhiều cỡ quanh tpl_scale, lấy cỡ khớp nhất."""
+    if scales:
+        best = None
+        for s_ in scale_steps(scales):
+            r_ = match_template(screen_pil, tpl_path, tpl_scale * s_, edge)
+            if r_ is not None and (best is None or r_[0] > best[0]):
+                best = r_
+        return best
     if not CV2_AVAILABLE or screen_pil is None or not tpl_path or not os.path.isfile(tpl_path):
         return None
     try:
@@ -1062,6 +1079,10 @@ def parse_line(line):
                     a["edge"] = True
                 elif tk_.upper().startswith("GONE="):       # bấm xong nút phải biến mất
                     a["gone"] = float(tk_[5:])
+                elif tk_.upper().startswith("SCALE="):      # nút phóng to / thu nhỏ
+                    lo_, _, hi_ = tk_[6:].partition("-")
+                    lo_, hi_ = float(lo_), float(hi_ or lo_)
+                    a["scale"] = [max(0.5, min(lo_, hi_)), min(2.0, max(lo_, hi_))]
                 elif tk_.upper().startswith("CONFIRM="):    # thấy n khung liên tiếp mới bấm
                     a["confirm"] = max(1, min(5, int(float(tk_[8:]))))
                 elif tk_.upper().startswith("LEAD="):       # vật đang chạy → bấm đón đầu
@@ -1390,6 +1411,8 @@ def action_lines(a, ctx):
             xy += " EDGE"
         if a.get("lead") and t in ("tap_if", "wait_tap_if"):
             xy += f" LEAD={int(a['lead'])}"
+        if a.get("scale"):
+            xy += f" SCALE={float(a['scale'][0]):g}-{float(a['scale'][1]):g}"
         if int(a.get("confirm", 1) or 1) > 1:
             xy += f" CONFIRM={int(a['confirm'])}"
         if a.get("gone") and t in ("tap_if", "wait_tap_if"):
@@ -1625,6 +1648,8 @@ def describe_action(a):
             s += " ⏸đứng yên"
         if a.get("edge"):
             s += " ✏viền"
+        if a.get("scale"):
+            s += f" ↔{float(a['scale'][0]):g}-{float(a['scale'][1]):g}"
         if int(a.get("confirm", 1) or 1) > 1:
             s += f" ✔{a['confirm']}khung"
         if a.get("gone"):
@@ -1770,6 +1795,7 @@ CMD_HELP = {
               "Có COL: thấy ảnh HOẶC (x, y) đúng màu là bấm. 🎭 = có mặt nạ bỏ phần động; '+N ảnh' = nhiều trạng thái.\n"
               "STILL (⏸): chờ đứng yên rồi mới tìm. LEAD=ms (🏃): vật đang chạy → bấm đón đầu.\n"
               "EDGE (✏): ảnh thường không khớp thì thử tiếp theo ĐƯỜNG VIỀN (bỏ qua màu/độ sáng) → nút đổi màu, nhấp nháy, phát sáng vẫn nhận ra.\n"
+              "SCALE=0.85-1.15 (↔): nút phóng to / thu nhỏ (nhịp đập) → thử ảnh mẫu nhiều cỡ (chậm hơn 2–3 lần, chỉ bật cho nút cần).\n"
               "Thứ tự thử: màu COL (nhanh) → ảnh → đường viền. CONFIRM=n: phải thấy n khung liên tiếp (~0.1s/khung) mới bấm → tránh bấm nhầm hình thoáng qua.\n"
               "GONE=giây: bấm xong nút phải BIẾN MẤT trong ngần ấy giây; chưa mất → bấm lại 1 lần, vẫn còn → (WAIT) chạy lỗi.txt / cảnh báo.\n"
               "Thấy → bấm. Không thấy → bỏ qua (có FB thì vẫn bấm theo toạ độ).\n"
@@ -1936,6 +1962,8 @@ BTN_HELP = {
                           "rồi chạy lại từ đầu. Mỗi màn hình 1 giới hạn riêng (trận dài, sảnh ngắn); '?' = màn hình lạ.",
     "🛟 Khi lỗi → chạy": "ON_FAIL: khi 1 lệnh làm script DỪNG (chờ ảnh / màn hình quá giờ...) → chạy script phục hồi\n"
                         "(vd BACK, đóng popup, APP_RESTART) rồi chạy lại TỪ ĐẦU; lỗi liền N lần mới dừng hẳn. Không bao giờ kẹt vòng.",
+    "📸 Nút động": "Chọn dòng ảnh của nút động rồi bấm: quay 12 khung → tự thêm ảnh khung (a|b|c), mặt nạ bỏ glow,\n"
+                  "đo phóng to/thu nhỏ (SCALE), nút động tại chỗ thì bật XY + CONFIRM=2. Máy phải đang ở cảnh có nút.",
     "🤏 2 ngón (PINCH)": "Chạm 2 ngón để phóng to / thu nhỏ (bản đồ...). Có nút '▶ Thử ngay trên máy'.",
     "⏸ Chờ đứng yên": "Thêm WAIT_STILL: chờ màn hình hết chuyển động (chuyển cảnh, hiệu ứng) rồi mới chạy tiếp — thay SLEEP đoán mò.",
     "MÀU → bấm": "Chế độ MÀU → bấm: click vào giữa nút → lệnh chờ điểm đó đúng màu rồi mới bấm (TAP_COLOR / WAIT_TAP_COLOR).\n"
@@ -2475,7 +2503,8 @@ class RecorderApp(tk.Tk):
         for text, cmd in (("🎨 Nhiều điểm màu", self.add_colors_cmd), ("🖥 Dấu hiệu màn hình", self.add_screen_def),
                           ("⏳ Chờ màn hình", self.add_wait_screen), ("🔀 Theo màn hình", self.add_screen_switch),
                           ("📱 App / Link", self.add_app_cmd), ("🤏 2 ngón (PINCH)", self.add_pinch),
-                          ("🛟 Khi lỗi → chạy", self.add_on_fail), ("⏰ Giới hạn màn hình", self.add_state_max)):
+                          ("🛟 Khi lỗi → chạy", self.add_on_fail), ("⏰ Giới hạn màn hình", self.add_state_max),
+                          ("📸 Nút động", self.capture_frames_selected)):
             ttk.Button(adv, text=text, command=cmd).pack(side="left", padx=2, pady=2)
 
         hist = ttk.LabelFrame(row3, text="Lịch sử")
@@ -2641,6 +2670,10 @@ class RecorderApp(tk.Tk):
                                   command=self.toggle_color_on_images)
         self.ctx_menu.add_command(label="🎭 Tạo mặt nạ bỏ phần hình động (quay máy 2 giây — máy phải đang ở cảnh có nút)",
                                   command=self.make_mask_selected)
+        self.ctx_menu.add_command(label="📸 Chụp nhiều khung nút động → tự thêm ảnh khung + mặt nạ + SCALE (máy phải đang ở cảnh có nút)",
+                                  command=self.capture_frames_selected)
+        self.ctx_menu.add_command(label="↔ Nút phóng to / thu nhỏ: đặt SCALE (thử ảnh mẫu nhiều cỡ)…",
+                                  command=self.set_scale_selected)
         self.ctx_menu.add_command(label="➕ Thêm ảnh trạng thái khác của nút (từ màn hình đang hiện)",
                                   command=self.add_alt_state_selected)
         self.ctx_menu.add_command(label="⏸ Chờ đứng yên rồi mới tìm ảnh: BẬT / TẮT (các dòng đang chọn)",
@@ -3836,6 +3869,145 @@ class RecorderApp(tk.Tk):
             self.after(0, lambda: (self._refresh_list(select=idx),
                                    self.info_label.config(text="🎭 " + " | ".join(out)[:300])))
         threading.Thread(target=work, daemon=True).start()
+
+    def set_scale_selected(self):
+        idx = self._sel_at()
+        if not idx:
+            self.info_label.config(text="Chọn các dòng TAP_IF / WAIT_TAP_IF / IF_IMG_AT.")
+            return
+        sc = self.actions[idx[0]].get("scale") or [0.85, 1.15]
+        v = simpledialog.askstring("↔ SCALE", "Nút phóng to / thu nhỏ trong khoảng nào? (vd 0.85-1.15)\n"
+                                   "Để trống = tắt. Bật làm tìm ảnh chậm hơn 2–3 lần → chỉ bật cho nút cần.",
+                                   initialvalue=f"{sc[0]:g}-{sc[1]:g}", parent=self)
+        if v is None:
+            return
+        v = v.strip()
+        try:
+            if v:
+                lo, _, hi = v.partition("-")
+                lo, hi = float(lo), float(hi or lo)
+                lo, hi = max(0.5, min(lo, hi)), min(2.0, max(lo, hi))
+                if hi - lo < 0.02:
+                    raise ValueError
+        except ValueError:
+            messagebox.showerror("Sai định dạng", "Ví dụ: 0.85-1.15", parent=self)
+            return
+        for i in idx:
+            if v:
+                self.actions[i]["scale"] = [round(lo, 2), round(hi, 2)]
+            else:
+                self.actions[i].pop("scale", None)
+        self._refresh_list(select=idx)
+        self.info_label.config(text=(f"↔ SCALE={lo:g}-{hi:g}" if v else "Tắt SCALE") + f" cho {len(idx)} lệnh")
+
+    def capture_frames_selected(self):
+        """📸 Quay ~1.2 giây (12 khung) ô của nút động → (1) thêm 2–3 khung khác nhau làm ảnh phụ a|b|c,
+        (2) mặt nạ bỏ phần nhấp nháy / glow, (3) đo nút phóng to thu nhỏ → đặt SCALE, (4) nút động tại chỗ → bật XY."""
+        idx = [i for i in self._sel_at() if os.path.isfile(self.actions[i].get("path", ""))]
+        if not idx:
+            messagebox.showinfo("📸 Chụp nhiều khung", "Chọn các dòng TAP_IF / WAIT_TAP_IF / IF_IMG_AT có ảnh mẫu,\n"
+                                "máy phải đang ở cảnh có nút đó.")
+            return
+        if not self.serial or not self.screen_w:
+            return
+        serial = self.serial
+        self.info_label.config(text="📸 Đang quay 12 khung (~1.2 giây) của nút... (đừng bấm gì trên máy)")
+
+        def work():
+            frames = []
+            for _ in range(12):
+                img = grab_screen(serial, fast=True, live=True)
+                if img is not None:
+                    frames.append(img)
+                time.sleep(0.1)
+            res_ = [self._analyse_frames(self.actions[i], frames) for i in idx] if len(frames) >= 3 else \
+                ["không chụp được đủ khung hình"]
+            self.after(0, lambda: (self._refresh_list(select=idx),
+                                   self.info_label.config(text="📸 " + " | ".join(
+                                       f"#{i + 1}: {r}" for i, r in zip(idx, res_))[:400])))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _analyse_frames(self, a, frames):
+        try:
+            x1, y1, x2, y2, tsz = self._tpl_box(a)
+            crops = []
+            for f in frames:
+                kx, ky = f.size[0] / float(self.screen_w), f.size[1] / float(self.screen_h)
+                crops.append(f.crop((int(x1 * kx), int(y1 * ky), int(x2 * kx), int(y2 * ky))).resize(tsz))
+            notes = []
+            g = lambda im: np.asarray(im.convert("L"), dtype=np.float32)
+            base = g(Image.open(a["path"]).convert("RGB").resize(tsz))
+            # 1) đo cỡ + vị trí khớp từng khung (ô nới rộng 35%)
+            w_, h_ = x2 - x1, y2 - y1
+            ex1, ey1 = max(0, x1 - int(w_ * 0.35)), max(0, y1 - int(h_ * 0.35))
+            ex2, ey2 = min(self.screen_w, x2 + int(w_ * 0.35)), min(self.screen_h, y2 + int(h_ * 0.35))
+            tpl_res = a.get("tpl_res") or a.get("res") or [self.screen_w, self.screen_h]
+            sizes, pos = [], []
+            for f in frames:
+                kx, ky = f.size[0] / float(self.screen_w), f.size[1] / float(self.screen_h)
+                big = f.crop((int(ex1 * kx), int(ey1 * ky), int(ex2 * kx), int(ey2 * ky)))
+                ratio = f.size[0] / float(tpl_res[0])
+                best = None
+                for s_ in scale_steps([0.8, 1.2]):
+                    r_ = match_template(big, a["path"], ratio * s_)
+                    if r_ is not None and (best is None or r_[0] > best[0]):
+                        best = (r_[0], s_, r_[1])
+                if best and best[0] >= 0.5:
+                    sizes.append(best[1])
+                    bx, by, bw, bh = best[2]
+                    pos.append(((bx + bw / 2.0) / kx, (by + bh / 2.0) / ky))
+            if len(sizes) >= 3 and max(sizes) - min(sizes) >= 0.06:
+                lo_, hi_ = round(max(0.5, min(sizes) - 0.03), 2), round(min(2.0, max(sizes) + 0.03), 2)
+                if a.get("scale"):                     # chụp lại → nới khoảng cũ, không làm hẹp
+                    lo_, hi_ = min(lo_, a["scale"][0]), max(hi_, a["scale"][1])
+                a["scale"] = [lo_, hi_]
+                notes.append(f"phóng to/thu nhỏ {min(sizes):.2f}–{max(sizes):.2f} → SCALE={a['scale'][0]:g}-{a['scale'][1]:g}")
+            # 2) khung khác hẳn ảnh mẫu → ảnh phụ (tối đa 3 ảnh mới, tổng ≤ 4 ảnh phụ)
+            alts = [q for q in (a.get("alts") or []) if os.path.isfile(q)]
+            have = [base] + [g(Image.open(q).convert("RGB").resize(tsz)) for q in alts]
+            cand = sorted(crops, key=lambda c: -float(np.abs(g(c) - base).mean()))
+            stem, added = os.path.splitext(a["path"])[0], 0
+            for c in cand:
+                if added >= 3 or len(alts) >= 4:
+                    break
+                gc = g(c)
+                if min(float(np.abs(gc - h).mean()) for h in have) < 12:      # giống 1 ảnh đã có → bỏ
+                    continue
+                n = len(alts) + 1
+                ap = f"{stem}_f{n}.png"
+                while os.path.exists(ap):
+                    n += 1
+                    ap = f"{stem}_f{n}.png"
+                c.save(ap, "PNG")
+                alts.append(os.path.abspath(ap))
+                have.append(gc)
+                added += 1
+            if added:
+                a["alts"] = alts
+                notes.append(f"+{added} ảnh khung (tổng {len(alts) + 1} ảnh)")
+            # 3) mặt nạ phần nhấp nháy / glow — dùng chung cho ảnh chính và ảnh phụ
+            mk, pct = make_motion_mask(crops + [Image.open(a["path"]).convert("RGB").resize(tsz)])
+            if mk is not None:
+                for q in [a["path"]] + alts:
+                    mk.resize(Image.open(q).size).save(mask_path(q), "PNG")
+                notes.append(f"🎭 bỏ {pct:.0f}% phần động")
+            elif pct > 80:
+                notes.append(f"{pct:.0f}% ô đang động → dựa vào ảnh khung + EDGE / màu lõi")
+            # 4) động tại chỗ (tâm không trôi) → bấm đúng toạ độ ghi (XY); trôi xa → nút bay, không bật XY
+            moving = sizes and (pct >= 3 or added or a.get("scale"))
+            if len(pos) >= 3:
+                drift = max(max(p[0] for p in pos) - min(p[0] for p in pos), max(p[1] for p in pos) - min(p[1] for p in pos))
+                if drift > 15 and drift > 0.25 * max(w_, h_):
+                    notes.append(f"nút trôi {drift:.0f}px → KHÔNG bật XY (nên dùng 🏃 LEAD nếu nó chạy)")
+                elif moving and not a.get("exact"):
+                    a["exact"] = True
+                    notes.append("động tại chỗ → bật XY (luôn bấm tâm đã ghi)")
+            if moving and int(a.get("confirm", 1) or 1) < 2:
+                a["confirm"] = 2
+                notes.append("CONFIRM=2")
+            return ", ".join(notes) if notes else "nút đứng yên — không cần gì thêm"
+        except Exception as e:
+            return f"lỗi {e}"
 
     def add_alt_state_selected(self):
         """➕ Cắt thêm ảnh mẫu ở đúng ô đó từ màn hình đang hiện (nút đang ở trạng thái khác: sáng/tối, có chấm đỏ...)."""
@@ -6311,7 +6483,8 @@ class RecorderApp(tk.Tk):
                 k = img.size[0] / float(screen[0])                 # ảnh chụp có thể nhỏ hơn màn thật (scrcpy)
                 ratio = img.size[0] / float(tpl_res[0])            # thu/phóng ảnh mẫu theo máy
                 rr = float(a.get("radius", 60)) * img.size[0] / float(act_res[0])
-                tw, th = max(1, int(tw0 * ratio)), max(1, int(th0 * ratio))
+                big = float(a["scale"][1]) if a.get("scale") else 1.0      # SCALE: chừa chỗ cho cỡ to nhất
+                tw, th = max(1, int(tw0 * ratio * big)), max(1, int(th0 * ratio * big))
                 cx, cy = x * k, y * k
                 bx1, by1 = max(0, int(cx - tw / 2 - rr)), max(0, int(cy - th / 2 - rr))
                 bx2, by2 = min(img.size[0], int(cx + tw / 2 + rr) + 1), min(img.size[1], int(cy + th / 2 + rr) + 1)
@@ -6336,7 +6509,7 @@ class RecorderApp(tk.Tk):
                     r = None
                     for edge_ in ((False, True) if a.get("edge") else (False,)):   # ảnh thường → đường viền
                         for q in paths:
-                            rq = match_template(crop, q, ratio, edge=edge_)
+                            rq = match_template(crop, q, ratio, edge=edge_, scales=a.get("scale"))
                             if rq is not None and (r is None or rq[0] > r[0]):
                                 r = rq
                                 self._tls.last_used = os.path.basename(q) + (" (viền)" if edge_ else "")
@@ -6370,7 +6543,8 @@ class RecorderApp(tk.Tk):
         # Không thấy quanh điểm → dò cả màn hình để biết ảnh có nằm chỗ khác không
         if not reason and last_img is not None and screen and screen[0]:
             k = last_img.size[0] / float(screen[0])
-            r = match_template(last_img, path, last_img.size[0] / float(tpl_res[0]), edge=bool(a.get("edge")))
+            r = match_template(last_img, path, last_img.size[0] / float(tpl_res[0]), edge=bool(a.get("edge")),
+                               scales=a.get("scale"))
             if r:
                 sc, (mx, my, mw, mh) = r
                 gx, gy = int((mx + mw / 2.0) / k), int((my + mh / 2.0) / k)

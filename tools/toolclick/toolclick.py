@@ -3321,7 +3321,8 @@ def find_template_on_screen(serial, template_path, min_score=0.6, scale_min=0.8,
     best_size = None
 
     # Chế độ nhanh: các máy cùng mật độ điểm ảnh -> chỉ cần tỉ lệ 1.0
-    scales = [1.0] if fast else np.linspace(scale_min, scale_max, max(1, num_scales))
+    forced = getattr(_TL, "scale", None)              # SCALE= của lệnh: luôn thử nhiều cỡ, kể cả chế độ nhanh
+    scales = [1.0] if (fast and not forced) else np.linspace(scale_min, scale_max, max(1, num_scales))
     with _MATCH_SEM:
         for sc in scales:
             m = tmask
@@ -4025,6 +4026,10 @@ def _parse_at_tokens(tokens):
             a["still"] = True
         elif t.upper() == "EDGE":                    # ảnh thường không khớp → thử so theo đường viền
             a["edge"] = True
+        elif t.upper().startswith("SCALE="):         # nút phóng to / thu nhỏ (pulse): thử ảnh mẫu nhiều cỡ
+            lo_, _, hi_ = t[6:].partition("-")
+            lo_, hi_ = float(lo_), float(hi_ or lo_)
+            a["scale"] = (max(0.5, min(lo_, hi_)), min(2.0, max(lo_, hi_)))
         elif t.upper().startswith("GONE="):          # bấm xong ảnh phải biến mất trong GONE giây (xác nhận đã ăn)
             a["gone"] = max(0.0, float(t[5:]))
         elif t.upper().startswith("CONFIRM="):       # phải thấy ảnh N khung liên tiếp mới bấm (tránh flash)
@@ -4085,12 +4090,16 @@ def find_template_at(serial, tmpl, x, y, radius, min_score, base_dir=None, fresh
     rr = max(5.0, float(radius) * k)
     sz = _template_size(path) or (0, 0)
     ratio = _template_ratio(serial)
-    tw, th = sz[0] * ratio, sz[1] * ratio
+    sc_ = getattr(_TL, "scale", None)                # SCALE=lo-hi: nút phóng to / thu nhỏ
+    big = sc_[1] if sc_ else 1.0
+    tw, th = sz[0] * ratio * big, sz[1] * ratio * big
     old = _SEARCH_REGION.get(serial)
     _SEARCH_REGION[serial] = (int(dx - tw / 2 - rr), int(dy - th / 2 - rr),
                               int(dx + tw / 2 + rr) + 1, int(dy + th / 2 + rr) + 1)
     try:
-        cx, cy, score, _, _ = find_template_on_screen(serial, path, min_score, 1.0, 1.0, 1, base_dir=base_dir,
+        lo_s, hi_s = sc_ if sc_ else (1.0, 1.0)
+        n_s = 1 if not sc_ else max(3, min(9, int(round((hi_s - lo_s) / 0.05)) + 1))
+        cx, cy, score, _, _ = find_template_on_screen(serial, path, min_score, lo_s, hi_s, n_s, base_dir=base_dir,
                                                       fresh=fresh)
     finally:
         if old is None:
@@ -5036,6 +5045,7 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
                 for edge_ in ((False, True) if a.get("edge") else (False,)):   # ảnh thường → (EDGE) đường viền
                     for k_, tp_ in enumerate(tpls):
                         _TL.edge = edge_
+                        _TL.scale = a.get("scale")
                         try:
                             r_ = find_template_at(serial, tp_, sx_, sy_, a["radius"], a["min_score"],
                                                   base_dir=base_dir, fresh=fresh)
@@ -5045,6 +5055,7 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
                             continue
                         finally:
                             _TL.edge = False
+                            _TL.scale = None
                         if r_[2] is not None:
                             used[0] = os.path.basename(tp_) + (" (viền)" if edge_ else "")
                             return r_
@@ -6124,6 +6135,7 @@ CMD_HELP = {
               "Có COL: thấy ảnh HOẶC (x, y) đúng màu là bấm. Ảnh có thể là a.png|b.png (nhiều trạng thái).\n"
               "STILL: chờ đứng yên rồi mới tìm. LEAD=ms: vật đang chạy → bấm đón đầu. Ảnh có file .mask.png thì bỏ qua phần động.\n"
               "EDGE: ảnh thường không khớp thì thử tiếp theo ĐƯỜNG VIỀN (bỏ qua màu/độ sáng) → nút đổi màu, nhấp nháy, phát sáng vẫn nhận ra.\n"
+              "SCALE=0.85-1.15: nút phóng to / thu nhỏ (nhịp đập) → thử ảnh mẫu nhiều cỡ (chậm hơn 2–3 lần, chỉ bật cho nút cần).\n"
               "Thứ tự thử: màu COL (nhanh) → ảnh → đường viền. CONFIRM=n: phải thấy n khung liên tiếp (~0.1s/khung) mới bấm → tránh bấm nhầm hình thoáng qua.\n"
               "GONE=giây: bấm xong nút phải BIẾN MẤT trong ngần ấy giây; chưa mất → bấm lại 1 lần, vẫn còn → (WAIT) chạy lỗi.txt / cảnh báo.\n"
               "Thấy → bấm. Không thấy → bỏ qua (có FB thì vẫn bấm theo toạ độ).\n"

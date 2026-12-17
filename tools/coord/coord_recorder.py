@@ -150,6 +150,7 @@ APP_VERSION = "v2.8 (13/12 ảnh + toạ độ: TAP_IF / WAIT_TAP_IF / IF_IMG_AT
 TEMPLATES_DIR = _user_dir("toolclick_templates")
 DATA_DIR = _user_dir(".coord_recorder")
 AUTOSAVE_FILE = os.path.join(DATA_DIR, "autosave.json")
+LAST_SCREEN_FILE = os.path.join(DATA_DIR, "last_screen.png")   # ảnh màn hình máy lúc tắt tool
 RECENT_FILE = os.path.join(DATA_DIR, "recent.json")  # file riêng, không đụng adb_gui_config.json của toolclick
 
 
@@ -2346,7 +2347,7 @@ class RecorderApp(tk.Tk):
                      "Chép scrcpy_link.py + scrcpy-server từ toolclick sang cạnh Coord để nhanh như View Phone."))
         self.after(700, self._offer_restore)
         self.after(1500, self._toggle_auto)  # bật xem trực tiếp sẵn
-        self.after(60000, self._autosave_tick)
+        self.after(10000, self._autosave_tick)
 
     # ------------------------------------------------------------------
     # Giao diện
@@ -2659,6 +2660,7 @@ class RecorderApp(tk.Tk):
             lb.bind(ks, lambda e: (lb.selection_set(0, "end"), self._redraw_markers(), "break")[-1])
         lb.bind("<Button-3>", self._show_context_menu)
         lb.bind("<<ListboxSelect>>", lambda e: (self._redraw_markers(),
+                                                self._autosave_soon(),
                                                 self._compare is not None and self._compare.winfo_exists()
                                                 and self._compare.redraw()))
         lb.bind("<ButtonPress-1>", self._drag_press)
@@ -8517,9 +8519,43 @@ class RecorderApp(tk.Tk):
     # ------------------------------------------------------------------
     # Tự lưu nháp
     # ------------------------------------------------------------------
-    def _autosave(self):
+    def _autosave_soon(self):
+        """Đổi dòng đang chọn → lưu sau 1 giây (tắt máy đột ngột vẫn nhớ đúng dòng)."""
+        if getattr(self, "_autosave_job", None):
+            self.after_cancel(self._autosave_job)
+        self._autosave_job = self.after(1000, self._autosave)
+
+    def _save_last_screen(self, force=False):
+        """Lưu ảnh màn hình đang hiện (chỉ khi đổi, tối đa 10 giây/lần, chạy ngầm)."""
+        img = self.original_img
+        if img is None or img is getattr(self, "_last_screen_saved", None):
+            return
+        now = time.time()
+        if not force and now - getattr(self, "_last_screen_t", 0) < 10:
+            return
+        self._last_screen_saved, self._last_screen_t = img, now
+
+        def work():
+            try:
+                tmp = LAST_SCREEN_FILE + ".tmp.png"
+                img.save(tmp, "PNG", compress_level=1)
+                os.replace(tmp, LAST_SCREEN_FILE)
+            except Exception as e:
+                print(f"[AUTOSAVE] ảnh: {e}")
+        if force:
+            work()
+        else:
+            threading.Thread(target=work, daemon=True).start()
+
+    def _autosave(self, force_screen=False):
+        self._autosave_job = None
         try:
-            key = json.dumps([self.actions, self.script_name_var.get()], ensure_ascii=False)
+            if self.actions:
+                self._save_last_screen(force_screen)
+            sel = self._sel_actions()
+            top = self.actions_list.yview()[0]
+            key = json.dumps([self.actions, self.script_name_var.get(), sel, self.serial, round(top, 3)],
+                             ensure_ascii=False)
             if key == self._last_autosave_key:
                 return
             self._last_autosave_key = key
@@ -8528,7 +8564,9 @@ class RecorderApp(tk.Tk):
                     os.remove(AUTOSAVE_FILE)
                 return
             data = {"saved": time.strftime("%d/%m/%Y %H:%M"), "script_name": self.script_name_var.get(),
-                    "current_file": self.current_file, "actions": self.actions}
+                    "current_file": self.current_file, "actions": self.actions,
+                    "selected": sel, "top": top, "serial": self.serial,
+                    "screen": [self.screen_w, self.screen_h]}
             tmp = AUTOSAVE_FILE + ".tmp"
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(data, f, ensure_ascii=False)
@@ -8538,9 +8576,10 @@ class RecorderApp(tk.Tk):
 
     def _autosave_tick(self):
         self._autosave()
-        self.after(60000, self._autosave_tick)
+        self.after(10000, self._autosave_tick)
 
     def _offer_restore(self):
+        """Mở lại tool → tự hiện đúng script, đúng dòng đang chọn lúc tắt, kèm ảnh màn hình máy lúc đó."""
         if self.actions or not os.path.exists(AUTOSAVE_FILE):
             return
         try:
@@ -8551,18 +8590,41 @@ class RecorderApp(tk.Tk):
             return
         if not acts:
             return
-        if messagebox.askyesno("Khôi phục bản nháp",
-                               f"Có bản nháp tự lưu lúc {data.get('saved', '?')} ({len(acts)} lệnh).\n\nKhôi phục không?"):
-            self.actions = acts
-            self.script_name_var.set(data.get("script_name", ""))
-            self.current_file = data.get("current_file")
-            self._refresh_list()
-            self.info_label.config(text=f"Đã khôi phục {len(acts)} lệnh từ bản nháp.")
-        else:
+        self.actions = acts
+        self.script_name_var.set(data.get("script_name", ""))
+        self.current_file = data.get("current_file")
+        sel = [i for i in data.get("selected") or [] if isinstance(i, int) and 0 <= i < len(acts)]
+        # Ảnh màn hình lần trước: hiện ngay, xem trực tiếp có hình mới thì tự thay
+        shot = ""
+        if self.original_img is None and os.path.exists(LAST_SCREEN_FILE):
             try:
-                os.replace(AUTOSAVE_FILE, os.path.join(DATA_DIR, "autosave_cu.json"))
+                img = Image.open(LAST_SCREEN_FILE).convert("RGB")
+                self.original_img = img
+                self._last_screen_saved = img
+                self.screen_w, self.screen_h = img.size
+                self._display_image()
+                shot = " · đang hiện ảnh màn hình lần trước"
             except Exception:
                 pass
+        # Chọn lại đúng máy đã dùng (nếu đang cắm)
+        sv = data.get("serial")
+        if sv and sv != self.serial and sv in (getattr(self, "_devs", None) or []):
+            lab = next((l for l, s in self._serial_map.items() if s == sv), None)
+            if lab:
+                self.device_var.set(lab)
+                self.on_device_select()
+        self._refresh_list(select=sel or None)
+        try:
+            if not sel:
+                self.actions_list.yview_moveto(float(data.get("top") or 0))
+        except Exception:
+            pass
+        self._last_autosave_key = None
+        where = f"dòng {sel[0] + 1}" if sel else "đầu"
+        if len(sel) > 1:
+            where = f"dòng {sel[0] + 1}–{sel[-1] + 1}"
+        self.info_label.config(text=f"↩ Đã mở lại script lúc tắt ({data.get('saved', '?')}, {len(acts)} lệnh), "
+                                    f"đang ở {where}{shot}.")
 
     def on_close(self):
         self._recording = False
@@ -8572,7 +8634,7 @@ class RecorderApp(tk.Tk):
             except Exception:
                 pass
         self._test_stop.set()
-        self._autosave()
+        self._autosave(force_screen=True)
         if SCRCPY_OK:
             try:
                 _SL.close_all()

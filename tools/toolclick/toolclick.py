@@ -3252,6 +3252,13 @@ def _get_mask(path, shape):
     return m if (m > 0).mean() >= 0.15 else None
 
 
+def _edges(g):
+    """Ảnh xám → ảnh đường viền (làm mềm cho dễ khớp): bỏ qua màu / độ sáng, chỉ so hình dạng."""
+    e = cv2.Canny(cv2.GaussianBlur(g, (3, 3), 0), 50, 150)
+    e = cv2.dilate(e, np.ones((3, 3), np.uint8), iterations=1)
+    return cv2.GaussianBlur(e, (5, 5), 0)
+
+
 def _match_one(screen, t, mask=None):
     """cv2.matchTemplate (có mặt nạ nếu có) → (điểm, vị trí)."""
     if mask is not None and mask.shape == t.shape:
@@ -3302,6 +3309,12 @@ def find_template_on_screen(serial, template_path, min_score=0.6, scale_min=0.8,
         if x2 - x1 >= tmpl.shape[1] and y2 - y1 >= tmpl.shape[0]:
             screen = screen[y1:y2, x1:x2]
             ox, oy = x1, y1
+
+    if getattr(_TL, "edge", False) and OPENCV_AVAILABLE:     # EDGE: so đường viền thay cho màu/độ sáng
+        try:
+            screen, tmpl = _edges(screen), _edges(tmpl)
+        except Exception:
+            pass
 
     best_score = -1.0
     best_loc = None
@@ -4010,6 +4023,8 @@ def _parse_at_tokens(tokens):
             a["off"] = (int(float(ox)), int(float(oy)))
         elif t.upper() == "STILL":                   # chờ vùng quanh nút đứng yên rồi mới tìm
             a["still"] = True
+        elif t.upper() == "EDGE":                    # so theo đường viền (nút đổi màu / nhấp nháy / phát sáng)
+            a["edge"] = True
         elif t.upper().startswith("LEAD="):          # vật đang chạy: bấm đón đầu sau LEAD mili-giây
             a["lead"] = max(0, int(float(t[5:])))
         elif t.upper().startswith("COL="):           # HOẶC điểm chạm đúng màu này cũng bấm
@@ -4225,6 +4240,281 @@ def _color_diff(rgb, hexc):
     return max(abs(rgb[0] - r2), abs(rgb[1] - g2), abs(rgb[2] - b2))
 
 
+# =====================================================================
+# Lệnh mới (dùng chung Coord + ToolClick): nhiều điểm màu · dấu hiệu màn hình · app · 2 ngón (PINCH)
+# =====================================================================
+PT_RE = re.compile(r"^(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),#?([0-9A-Fa-f]{6})$")
+APP_OPS = ("APP_START", "APP_STOP", "APP_RESTART", "ENSURE_APP", "OPEN_URL")
+PKG_RE = re.compile(r"^[A-Za-z][\w]*(\.[A-Za-z_][\w]*)+$")
+
+
+def split_pts(tokens):
+    """['100,200,FF0000', 'FB', ...] → ([[100, 200, 'FF0000']], ['FB', ...])."""
+    pts, rest = [], []
+    for tk_ in tokens:
+        m = PT_RE.match(str(tk_))
+        if m:
+            pts.append([int(float(m.group(1))), int(float(m.group(2))), m.group(3).upper()])
+        else:
+            rest.append(tk_)
+    return pts, rest
+
+
+def screen_name(s):
+    """Tên màn hình: chỉ chữ, số, _ và - (không dấu cách, để script không bị tách sai)."""
+    return re.sub(r"[^\w\-]+", "_", str(s or "").strip()).strip("_") or "man_hinh"
+
+
+def sh_quote(s):
+    return "'" + str(s).replace("'", "'\\''") + "'"
+
+
+def app_shell(op, arg):
+    """Lệnh shell Android cho APP_* / OPEN_URL."""
+    op = op.upper()
+    if op == "APP_STOP":
+        return f"am force-stop {arg}"
+    if op == "OPEN_URL":
+        return "am start -a android.intent.action.VIEW -d " + sh_quote(arg)
+    return f"monkey -p {arg} -c android.intent.category.LAUNCHER 1"     # mở app không cần biết tên Activity
+
+
+def foreground_pkg(run):
+    """Gói (package) của app đang ở trên cùng màn hình. run(['shell', ...]) → chuỗi kết quả."""
+    out = run(["shell", "dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity'"]) or ""
+    m = re.search(r"\s([A-Za-z][\w.]*)/", out)
+    if not m:
+        out = run(["shell", "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'"]) or ""
+        m = re.search(r"\s([A-Za-z][\w.]*)/", out)
+    return m.group(1) if m else ""
+
+
+_TOUCH_INFO = {}
+
+
+def touch_info(serial, run):
+    """Màn cảm ứng của máy (getevent -pl): đường dẫn /dev/input/eventX + giá trị toạ độ tối đa."""
+    if serial in _TOUCH_INFO:
+        return _TOUCH_INFO[serial]
+    out = run(["shell", "getevent", "-pl"]) or ""
+    info = None
+    for blk in re.split(r"\n(?=add device)", out):
+        if "ABS_MT_POSITION_X" not in blk:
+            continue
+        m = re.search(r"add device \d+:\s*(\S+)", blk)
+        mx = re.search(r"ABS_MT_POSITION_X\s*:[^\n]*?max\s+(\d+)", blk)
+        my = re.search(r"ABS_MT_POSITION_Y\s*:[^\n]*?max\s+(\d+)", blk)
+        if m and mx and my:
+            info = {"dev": m.group(1), "maxx": int(mx.group(1)), "maxy": int(my.group(1)),
+                    "major": "ABS_MT_TOUCH_MAJOR" in blk, "pressure": "ABS_MT_PRESSURE" in blk,
+                    "tool": "BTN_TOOL_FINGER" in blk, "btn": "BTN_TOUCH" in blk}
+            break
+    if info:
+        _TOUCH_INFO[serial] = info
+    return info
+
+
+def pinch_frames(cx, cy, d1, d2, angle, n):
+    """Vị trí 2 ngón qua n bước: khoảng cách 2 ngón đổi dần từ d1 → d2, đối xứng quanh (cx, cy)."""
+    import math
+    rad = math.radians(angle)
+    ux, uy = math.cos(rad), math.sin(rad)
+    out = []
+    for k in range(n + 1):
+        h = (d1 + (d2 - d1) * k / float(n)) / 2.0
+        out.append(((cx - ux * h, cy - uy * h), (cx + ux * h, cy + uy * h)))
+    return out
+
+
+def _disp_to_raw(x, y, info, nat, rot):
+    """Toạ độ màn hình (đang xoay rot) → toạ độ thô của màn cảm ứng (luôn theo chiều dọc gốc)."""
+    nw, nh = nat
+    if rot == 1:
+        ux, uy = nw - 1 - y, x
+    elif rot == 2:
+        ux, uy = nw - 1 - x, nh - 1 - y
+    elif rot == 3:
+        ux, uy = y, nh - 1 - x
+    else:
+        ux, uy = x, y
+    ux, uy = max(0.0, min(nw - 1.0, ux)), max(0.0, min(nh - 1.0, uy))
+    rx = int(round(ux * (info["maxx"] + 1) / float(nw)))
+    ry = int(round(uy * (info["maxy"] + 1) / float(nh)))
+    return min(rx, info["maxx"]), min(ry, info["maxy"])
+
+
+def pinch_sendevent(info, frames, nat, rot):
+    """Chuỗi lệnh sendevent (multi-touch kiểu B) cho 2 ngón chạy theo frames — gửi 1 lần adb shell."""
+    dev = info["dev"]
+    cmds = []
+
+    def ev(t, c, v):
+        cmds.append(f"sendevent {dev} {t} {c} {v}")
+    for i, p in enumerate(frames[0]):
+        x, y = _disp_to_raw(p[0], p[1], info, nat, rot)
+        ev(3, 47, i)                 # ABS_MT_SLOT
+        ev(3, 57, 900 + i)           # ABS_MT_TRACKING_ID
+        if info.get("major"):
+            ev(3, 48, 6)             # ABS_MT_TOUCH_MAJOR
+        if info.get("pressure"):
+            ev(3, 58, 40)            # ABS_MT_PRESSURE
+        ev(3, 53, x)                 # ABS_MT_POSITION_X
+        ev(3, 54, y)                 # ABS_MT_POSITION_Y
+    if info.get("btn"):
+        ev(1, 330, 1)                # BTN_TOUCH
+    if info.get("tool"):
+        ev(1, 325, 1)                # BTN_TOOL_FINGER
+    ev(0, 0, 0)
+    for fr in frames[1:]:
+        for i, p in enumerate(fr):
+            x, y = _disp_to_raw(p[0], p[1], info, nat, rot)
+            ev(3, 47, i)
+            ev(3, 53, x)
+            ev(3, 54, y)
+        ev(0, 0, 0)
+    for i in range(len(frames[0])):
+        ev(3, 47, i)
+        ev(3, 57, -1)                # nhấc ngón
+    if info.get("btn"):
+        ev(1, 330, 0)
+    if info.get("tool"):
+        ev(1, 325, 0)
+    ev(0, 0, 0)
+    return ";".join(cmds)
+
+
+def do_pinch(serial, run, link, sl, cx, cy, d1, d2, ms=500, angle=0):
+    """Chạm 2 ngón (phóng to / thu nhỏ). Ưu tiên scrcpy (nếu bản scrcpy_link nhận số ngón), không thì sendevent.
+    → (True/False, 'scrcpy' | 'sendevent' | lý do lỗi)."""
+    n = max(6, min(30, int(ms) // 30))
+    frames = pinch_frames(float(cx), float(cy), float(d1), float(d2), float(angle), n)
+    if link is not None and sl is not None:
+        try:
+            import inspect
+            ps = list(inspect.signature(link.touch).parameters)
+        except Exception:
+            ps = []
+        kw = next((p for p in ps if p in ("pointer_id", "pointerId", "pid", "pointer", "finger", "pointer_index")), None)
+        if kw:
+            try:
+                for i, p in enumerate(frames[0]):
+                    link.touch(sl.ACTION_DOWN, p[0], p[1], **{kw: i})
+                for fr in frames[1:]:
+                    time.sleep(ms / 1000.0 / n)
+                    for i, p in enumerate(fr):
+                        link.touch(sl.ACTION_MOVE, p[0], p[1], **{kw: i})
+                for i, p in enumerate(frames[-1]):
+                    link.touch(sl.ACTION_UP, p[0], p[1], **{kw: i})
+                return True, "scrcpy"
+            except Exception:
+                pass
+    info = touch_info(serial, run)
+    if not info:
+        return False, "không tìm thấy màn cảm ứng (getevent -pl không có ABS_MT_POSITION_X)"
+    sz = run(["shell", "wm", "size"]) or ""
+    m = re.search(r"Override size:\s*(\d+)x(\d+)", sz) or re.search(r"(\d+)x(\d+)", sz)
+    if not m:
+        return False, "không đọc được wm size"
+    nat = (int(m.group(1)), int(m.group(2)))
+    ro = run(["shell", "dumpsys input | grep -m1 SurfaceOrientation"]) or ""
+    mr = re.search(r"SurfaceOrientation:\s*(\d)", ro)
+    rot = int(mr.group(1)) if mr else 0
+    out = run(["shell", pinch_sendevent(info, frames, nat, rot)]) or ""
+    low = out.lower()
+    if "denied" in low or "not found" in low or "could not" in low or "error" in low:
+        return False, "sendevent bị chặn: " + out.strip()[:80]
+    return True, "sendevent"
+
+
+_SCREEN_DEFS = {}    # serial -> {tên màn hình: dấu hiệu} (do SCREEN_DEF khai báo)
+_RGB_FRAME = {}      # serial -> (thời điểm, ảnh BGR) — dùng lại khi kiểm tra nhiều màn hình liền nhau
+
+
+def _screen_rgbs(serial, pts, r=2, max_age=0.0):
+    """Màu trung bình quanh nhiều điểm (toạ độ máy) trên CÙNG 1 khung hình → [(R, G, B), ...] hoặc None."""
+    dw, dh = get_screen_size(serial)
+    arr = None
+    c = _RGB_FRAME.get(serial)
+    if max_age > 0 and c and time.time() - c[0] <= max_age:
+        arr = c[1]
+    if arr is None:
+        arr = _scrcpy_frame(serial)
+    if arr is None:
+        data = screencap_bytes(serial, force_fresh=True)
+        if not data:
+            return None
+        try:
+            if OPENCV_AVAILABLE:
+                arr = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
+            else:
+                import io as _io
+                from PIL import Image as _Image
+                im = _Image.open(_io.BytesIO(data)).convert("RGB")
+                w, h = im.size
+                out = []
+                for x, y in pts:
+                    cx, cy = int(round(x * w / float(dw or w))), int(round(y * h / float(dh or h)))
+                    cx, cy = max(0, min(w - 1, cx)), max(0, min(h - 1, cy))
+                    px = list(im.crop((max(0, cx - r), max(0, cy - r), min(w, cx + r + 1), min(h, cy + r + 1))).getdata())
+                    n = max(1, len(px))
+                    out.append(tuple(int(round(sum(p[k] for p in px) / n)) for k in range(3)))
+                return out
+        except Exception:
+            return None
+    if arr is None:
+        return None
+    _RGB_FRAME[serial] = (time.time(), arr)
+    h, w = arr.shape[:2]
+    out = []
+    for x, y in pts:
+        cx, cy = int(round(x * w / float(dw or w))), int(round(y * h / float(dh or h)))
+        cx, cy = max(0, min(w - 1, cx)), max(0, min(h - 1, cy))
+        box = arr[max(0, cy - r):cy + r + 1, max(0, cx - r):cx + r + 1].reshape(-1, 3)
+        b_, g_, r_ = [int(round(float(v))) for v in box.mean(axis=0)]
+        out.append((r_, g_, b_))
+    return out
+
+
+def _colors_ok(serial, pts, tol, max_age=0.0):
+    """Mọi điểm [x, y, màu] (toạ độ script) đều đúng màu? → (đúng?, lệch lớn nhất, mô tả điểm sai)."""
+    dev = [_adapt_xy(serial, p[0], p[1]) for p in pts]
+    rgbs = _screen_rgbs(serial, dev, max_age=max_age)
+    if not rgbs:
+        return False, 999, "không chụp được màn hình"
+    worst, bad = 0, []
+    for p, rgb in zip(pts, rgbs):
+        d = _color_diff(rgb, p[2])
+        worst = max(worst, d)
+        if d > tol:
+            bad.append(f"({p[0]},{p[1]}) đang #{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X} cần #{p[2]}")
+    return not bad, worst, "; ".join(bad[:3])
+
+
+def _screen_match(serial, d, max_age=0.0):
+    """Máy có đang ở màn hình d (dấu hiệu SCREEN_DEF) không? → (đúng?, ghi chú)."""
+    if d.get("kind") == "img":
+        _, _, fx, _, sc = find_template_at(serial, d["tpl"], d["x"], d["y"], d["r"], d["score"],
+                                           base_dir=d.get("base"), fresh=max_age <= 0)
+        return fx is not None, f"điểm ảnh {sc or 0:.3f}"
+    ok, worst, bad = _colors_ok(serial, d["pts"], d["tol"], max_age)
+    return ok, (bad or f"lệch {worst}")
+
+
+def _which_screen(serial, names):
+    """Tên màn hình đầu tiên (theo thứ tự names) khớp với màn hình hiện tại, hoặc None. Cả lượt dùng chung 1 khung hình."""
+    defs = _SCREEN_DEFS.get(serial, {})
+    first = True
+    for nm in names:
+        d = defs.get(nm)
+        if not d:
+            continue
+        ok, _ = _screen_match(serial, d, 0.0 if first else 1.5)
+        first = False
+        if ok:
+            return nm
+    return None
+
+
 def _run_script_file(serial, path, delay_mul, global_rand, log_fn):
     global INCLUDE_DEPTH
     if not path or not os.path.isfile(path):
@@ -4433,6 +4723,185 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
             elif log_fn:
                 log_fn(serial, f"TAP_MOTION: {to_:g}s không thấy gì chuyển động quanh ({x_},{y_}) → bỏ qua")
 
+        elif op in ("TAP_COLORS", "WAIT_TAP_COLORS") and len(tokens) >= 5:
+            # TAP_COLORS x y sai_số x1,y1,màu ... [FB] | WAIT_TAP_COLORS x y sai_số giây x1,y1,màu ... [FB] [lỗi.txt]
+            tx0, ty0, tol = int(float(tokens[1])), int(float(tokens[2])), int(float(tokens[3]))
+            rest = tokens[4:]
+            timeout = 0.0
+            if op == "WAIT_TAP_COLORS" and rest and not PT_RE.match(rest[0]):
+                timeout = float(rest[0])
+                rest = rest[1:]
+            pts, rest = split_pts(rest)
+            fb = any(t.upper() == "FB" for t in rest)
+            fail = next((t for t in rest if t.lower().endswith(".txt")), "")
+            if not pts:
+                if log_fn: log_fn(serial, f"[WARN] {op}: thiếu điểm màu (dạng x,y,RRGGBB)")
+            else:
+                end = time.time() + timeout
+                stop_ev = _STOP_EVENTS.get(serial)
+                while True:
+                    ok, worst, bad = _colors_ok(serial, pts, tol)
+                    if ok:
+                        px, py = _adapt_xy(serial, tx0, ty0)
+                        tx, ty = precise_tap(serial, px, py, jitter=3)
+                        if log_fn: log_fn(serial, f"{op}: {len(pts)} điểm đúng màu (lệch ≤ {worst}) → TAP {tx},{ty}")
+                        break
+                    if stop_ev is not None and stop_ev.is_set():
+                        break
+                    if time.time() >= end:
+                        msg = f"{op}: {len(pts)} điểm chưa đúng màu ±{tol} — {bad}"
+                        if fb:
+                            px, py = _adapt_xy(serial, tx0, ty0)
+                            tx, ty = precise_tap(serial, px, py, jitter=3)
+                            if log_fn: log_fn(serial, msg + f" → vẫn bấm toạ độ {tx},{ty}")
+                        elif op == "WAIT_TAP_COLORS" and fail:
+                            if log_fn: log_fn(serial, msg + f" → chạy {os.path.basename(fail)}")
+                            _run_script_file(serial, _resolve_script(fail, base_dir), delay_mul, global_rand, log_fn)
+                        elif op == "WAIT_TAP_COLORS":
+                            raise ScriptStop(f"chờ {timeout:g}s — " + msg)
+                        elif log_fn:
+                            log_fn(serial, msg + " → bỏ qua")
+                        break
+                    _isleep(serial, _poll_gap(serial))
+
+        elif op == "IF_COLORS" and len(tokens) >= 4:
+            # IF_COLORS sai_số x1,y1,màu ... a.txt [b.txt]   (dấu - = không chạy gì)
+            tol = int(float(tokens[1]))
+            pts, rest = split_pts(tokens[2:])
+            files = [t for t in rest if t == "-" or t.lower().endswith(".txt")]
+            if not pts:
+                if log_fn: log_fn(serial, "[WARN] IF_COLORS: thiếu điểm màu (dạng x,y,RRGGBB)")
+            else:
+                ok, worst, bad = _colors_ok(serial, pts, tol)
+                target = files[0] if ok and files else (files[1] if not ok and len(files) > 1 else None)
+                if target == "-":
+                    target = None
+                if log_fn: log_fn(serial, f"IF_COLORS {'ĐÚNG' if ok else 'KHÔNG đúng'} {len(pts)} điểm"
+                                          + ("" if ok else f" ({bad})") + (f" → {os.path.basename(target)}" if target else ""))
+                if target:
+                    _run_script_file(serial, _resolve_script(target, base_dir), delay_mul, global_rand, log_fn)
+
+        elif op == "SCREEN_DEF" and len(tokens) >= 4:
+            # SCREEN_DEF tên sai_số x1,y1,màu ... | SCREEN_DEF tên IMG ảnh x y r điểm
+            nm = tokens[1]
+            if tokens[2].upper() == "IMG" and len(tokens) >= 8:
+                d = {"kind": "img", "tpl": tokens[3], "x": int(float(tokens[4])), "y": int(float(tokens[5])),
+                     "r": float(tokens[6]), "score": float(tokens[7]), "base": base_dir}
+            else:
+                pts, _ = split_pts(tokens[3:])
+                d = {"kind": "colors", "tol": int(float(tokens[2])), "pts": pts}
+                if not pts:
+                    d = None
+            if d is None:
+                if log_fn: log_fn(serial, f"[WARN] SCREEN_DEF {nm}: thiếu dấu hiệu (điểm màu x,y,RRGGBB hoặc IMG ảnh x y r điểm)")
+            else:
+                _SCREEN_DEFS.setdefault(serial, {})[nm] = d
+                if log_fn: log_fn(serial, f"SCREEN_DEF: đã nhớ màn hình «{nm}»")
+
+        elif op == "WAIT_SCREEN" and len(tokens) >= 2:
+            # WAIT_SCREEN tên giây [lỗi.txt]
+            nm = tokens[1]
+            timeout = float(tokens[2]) if len(tokens) >= 3 else 10.0
+            fail = tokens[3] if len(tokens) >= 4 and tokens[3].lower().endswith(".txt") else ""
+            d = _SCREEN_DEFS.get(serial, {}).get(nm)
+            if d is None:
+                if log_fn: log_fn(serial, f"[WARN] WAIT_SCREEN: chưa có SCREEN_DEF «{nm}» (đặt SCREEN_DEF ở đầu script) → bỏ qua")
+            else:
+                end = time.time() + timeout
+                stop_ev = _STOP_EVENTS.get(serial)
+                note = ""
+                while True:
+                    ok, note = _screen_match(serial, d)
+                    if ok:
+                        if log_fn: log_fn(serial, f"WAIT_SCREEN: đã ở màn hình «{nm}»")
+                        break
+                    if stop_ev is not None and stop_ev.is_set():
+                        break
+                    if time.time() >= end:
+                        msg = f"WAIT_SCREEN: chờ {timeout:g}s chưa thấy màn hình «{nm}» ({note})"
+                        if fail:
+                            if log_fn: log_fn(serial, msg + f" → chạy {os.path.basename(fail)}")
+                            _run_script_file(serial, _resolve_script(fail, base_dir), delay_mul, global_rand, log_fn)
+                            break
+                        raise ScriptStop(msg)
+                    _isleep(serial, _poll_gap(serial))
+
+        elif op == "SCREEN_SWITCH" and len(tokens) >= 2:
+            # SCREEN_SWITCH giây tên1=a.txt tên2=b.txt ... [ELSE=c.txt]
+            timeout = float(tokens[1])
+            mapping, else_ = [], ""
+            for t in tokens[2:]:
+                k, _, v = t.partition("=")
+                if not v:
+                    continue
+                if k.upper() == "ELSE":
+                    else_ = v
+                else:
+                    mapping.append((k, v))
+            names = [k for k, _ in mapping]
+            missing = [k for k in names if k not in _SCREEN_DEFS.get(serial, {})]
+            if missing and log_fn:
+                log_fn(serial, f"[WARN] SCREEN_SWITCH: chưa có SCREEN_DEF cho {', '.join(missing)}")
+            end = time.time() + timeout
+            stop_ev = _STOP_EVENTS.get(serial)
+            hit = None
+            while True:
+                hit = _which_screen(serial, names)
+                if hit or (stop_ev is not None and stop_ev.is_set()) or time.time() >= end:
+                    break
+                _isleep(serial, _poll_gap(serial))
+            if hit:
+                path = dict(mapping)[hit]
+                if log_fn: log_fn(serial, f"SCREEN_SWITCH: đang ở «{hit}» → chạy {os.path.basename(path)}")
+                _run_script_file(serial, _resolve_script(path, base_dir), delay_mul, global_rand, log_fn)
+            elif not (stop_ev is not None and stop_ev.is_set()):
+                if else_:
+                    if log_fn: log_fn(serial, f"SCREEN_SWITCH: {timeout:g}s không nhận ra màn hình nào → chạy {os.path.basename(else_)}")
+                    _run_script_file(serial, _resolve_script(else_, base_dir), delay_mul, global_rand, log_fn)
+                elif log_fn:
+                    log_fn(serial, f"SCREEN_SWITCH: {timeout:g}s không nhận ra màn hình nào → chạy tiếp")
+
+        elif op in APP_OPS and len(tokens) >= 2:
+            # APP_START gói | APP_STOP gói | APP_RESTART gói [giây] | ENSURE_APP gói [giây] | OPEN_URL link
+            arg = tokens[1]
+
+            def run_(args):
+                return _raw_adb(serial, args, timeout=25)
+            wait_s = float(tokens[2]) if len(tokens) >= 3 and op in ("APP_RESTART", "ENSURE_APP") else 8.0
+            if op != "OPEN_URL" and not PKG_RE.match(arg):
+                if log_fn: log_fn(serial, f"[WARN] {op}: '{arg}' không phải tên gói app (vd com.abc.game)")
+            elif op == "ENSURE_APP":
+                fg = foreground_pkg(run_)
+                if fg == arg:
+                    if log_fn: log_fn(serial, f"ENSURE_APP: {arg} đang mở → bỏ qua")
+                else:
+                    run_(["shell", app_shell("APP_START", arg)])
+                    if log_fn: log_fn(serial, f"ENSURE_APP: đang ở '{fg or '?'}' → mở lại {arg}, chờ {wait_s:g}s")
+                    _isleep(serial, wait_s)
+            elif op == "APP_RESTART":
+                run_(["shell", app_shell("APP_STOP", arg)])
+                _isleep(serial, 1.0)
+                run_(["shell", app_shell("APP_START", arg)])
+                if log_fn: log_fn(serial, f"APP_RESTART: mở lại {arg}, chờ {wait_s:g}s")
+                _isleep(serial, wait_s)
+            else:
+                out = run_(["shell", app_shell(op, arg)])
+                bad = any(w in (out or "").lower() for w in ("error", "no activities found", "exception"))
+                if log_fn: log_fn(serial, f"{op} {arg}" + (f" → LỖI: {out.strip()[:100]}" if bad else " OK"))
+
+        elif op == "PINCH" and len(tokens) >= 5:
+            # PINCH x y d1 d2 [ms] [góc]
+            cx, cy = _adapt_xy(serial, int(float(tokens[1])), int(float(tokens[2])))
+            src = _script_src(serial)
+            k = (get_screen_size(serial)[0] / float(src[0])) if src else 1.0
+            d1, d2 = float(tokens[3]) * k, float(tokens[4]) * k
+            ms = int(float(tokens[5])) if len(tokens) >= 6 else 500
+            ang = float(tokens[6]) if len(tokens) >= 7 else 0.0
+            ok, how = do_pinch(serial, lambda args: _raw_adb(serial, args, timeout=25), _scrcpy_link(serial), _SL,
+                               cx, cy, d1, d2, ms, ang)
+            if log_fn: log_fn(serial, f"PINCH ({cx},{cy}) {int(d1)}→{int(d2)}px "
+                                      f"{'phóng to' if d2 > d1 else 'thu nhỏ'}: " + (f"OK qua {how}" if ok else f"LỖI {how}"))
+
         elif op in ("TAP_COLOR", "WAIT_TAP_COLOR") and len(tokens) >= 5:
             # TAP_COLOR x y RRGGBB sai_số [FB]  |  WAIT_TAP_COLOR x y RRGGBB sai_số giây [FB] [lỗi.txt]
             # Điểm (x, y) đúng màu (lệch mỗi kênh ≤ sai_số) → bấm. Do Coord Recorder xuất (chế độ MÀU → bấm).
@@ -4506,6 +4975,7 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
                 """Thử lần lượt các ảnh của nút → (dx, dy, fx, fy, score) — fx None nếu không ảnh nào khớp."""
                 r0 = None
                 for k_, tp_ in enumerate(tpls):
+                    _TL.edge = bool(a.get("edge"))
                     try:
                         r_ = find_template_at(serial, tp_, sx_, sy_, a["radius"], a["min_score"],
                                               base_dir=base_dir, fresh=fresh)
@@ -4513,6 +4983,8 @@ def exec_command_on_device(serial, tokens, delay_mul=1.0, global_rand=(0, 0), lo
                         if k_ == 0:
                             raise
                         continue
+                    finally:
+                        _TL.edge = False
                     if r_[2] is not None:
                         used[0] = os.path.basename(tp_)
                         return r_
@@ -5439,6 +5911,7 @@ CMD_HELP = {
     "TAP_IF": "TAP_IF ảnh x y r điểm [XY] [OFF=dx,dy] [COL=màu,sai_số] [FB] — Chụp màn hình, tìm ảnh quanh (x, y) trong bán kính r.\n"
               "Có COL: thấy ảnh HOẶC (x, y) đúng màu là bấm. Ảnh có thể là a.png|b.png (nhiều trạng thái).\n"
               "STILL: chờ đứng yên rồi mới tìm. LEAD=ms: vật đang chạy → bấm đón đầu. Ảnh có file .mask.png thì bỏ qua phần động.\n"
+              "EDGE: so theo ĐƯỜNG VIỀN, bỏ qua màu/độ sáng → nút đổi màu, nhấp nháy, phát sáng vẫn nhận ra.\n"
               "Thấy → bấm. Không thấy → bỏ qua (có FB thì vẫn bấm theo toạ độ).\n"
               "XY = bấm đúng toạ độ ghi; OFF = ảnh lệch so với điểm bấm.",
     "WAIT_TAP_IF": "WAIT_TAP_IF ảnh x y giây r điểm [XY] [OFF] [FB] [lỗi.txt] — Chờ tối đa 'giây' cho tới khi thấy ảnh quanh (x, y) rồi bấm.\n"
@@ -5462,6 +5935,26 @@ CMD_HELP = {
                   "Dùng sau chuyển cảnh / hiệu ứng nhận thưởng thay cho SLEEP đoán mò. Hết giờ vẫn chạy tiếp.",
     "TAP_MOTION": "TAP_MOTION x y r [giây] [diện_tích] [LEAD=ms] [FB] — Bấm vào vật ĐANG CHUYỂN ĐỘNG trong vùng quanh (x, y).\n"
                   "LEAD = bấm đón đầu (vật chạy tới đâu sau LEAD ms). Không thấy gì động → bỏ qua (FB: bấm toạ độ).",
+    "TAP_COLORS": "TAP_COLORS x y sai_số x1,y1,màu x2,y2,màu ... [FB] — Kiểm tra NHIỀU điểm màu cùng lúc (1 lần chụp). Tất cả đúng → bấm (x, y).\n"
+                  "Chắc chắn hơn 1 điểm màu, nhanh hơn dò ảnh nhiều. Sai → bỏ qua (FB: vẫn bấm toạ độ).",
+    "WAIT_TAP_COLORS": "WAIT_TAP_COLORS x y sai_số giây x1,y1,màu ... [FB] [lỗi.txt] — Chờ tối đa 'giây' tới khi MỌI điểm đúng màu rồi bấm (x, y).\n"
+                       "Hết giờ: FB → bấm toạ độ; lỗi.txt → chạy file đó; không có → DỪNG script.",
+    "IF_COLORS": "IF_COLORS sai_số x1,y1,màu ... a.txt [b.txt] — Mọi điểm đúng màu → chạy a.txt, không → chạy b.txt (dấu - = không chạy gì).",
+    "SCREEN_DEF": "SCREEN_DEF tên sai_số x1,y1,màu ...  hoặc  SCREEN_DEF tên IMG ảnh x y r điểm — Khai báo DẤU HIỆU nhận ra 1 màn hình\n"
+                  "(sảnh, trong trận, nhận thưởng, popup...). Không bấm gì; dùng cho WAIT_SCREEN / SCREEN_SWITCH.\n"
+                  "Đặt ở đầu script (hoặc 1 file chung rồi INCLUDE).",
+    "WAIT_SCREEN": "WAIT_SCREEN tên giây [lỗi.txt] — Chờ tới khi máy ở đúng màn hình 'tên' (theo SCREEN_DEF).\n"
+                   "Hết giờ: có lỗi.txt → chạy file đó; không có → DỪNG script.",
+    "SCREEN_SWITCH": "SCREEN_SWITCH giây tên1=a.txt tên2=b.txt ... [ELSE=c.txt] — Nhận ra máy đang ở màn hình nào → chạy đúng script của màn đó.\n"
+                     "Không nhận ra trong 'giây' → chạy ELSE (vd KEY BACK / đóng popup) để tự phục hồi.",
+    "APP_START": "APP_START gói — Mở game / app (vd com.abc.game).",
+    "APP_STOP": "APP_STOP gói — Tắt hẳn game / app (force-stop).",
+    "APP_RESTART": "APP_RESTART gói [giây=8] — Tắt rồi mở lại game, chờ 'giây' cho game load. Dùng khi game bị treo.",
+    "ENSURE_APP": "ENSURE_APP gói [giây=8] — Game KHÔNG ở trên cùng (bị văng / sang app khác) → mở lại rồi chờ; đang mở thì bỏ qua.",
+    "OPEN_URL": "OPEN_URL link — Mở 1 đường link (web, hoặc link mở thẳng vào game nếu game hỗ trợ).",
+    "PINCH": "PINCH x y d1 d2 [ms] [góc] — Chạm 2 ngón quanh (x, y): khoảng cách 2 ngón đổi từ d1 → d2 px.\n"
+             "d2 > d1 = phóng to, d2 < d1 = thu nhỏ; góc 0 = 2 ngón nằm ngang, 90 = dọc.\n"
+             "Gửi qua scrcpy nếu bản scrcpy_link hỗ trợ 2 ngón, không thì qua sendevent của Android.",
     "PIXEL_IF": "PIXEL_IF x y màu sai_số a.txt — Điểm (x, y) đúng màu → chạy a.txt.\n⚠ ToolClick CHƯA hỗ trợ (bỏ qua).",
     "LOOP": "LOOP n — Lặp các lệnh tới END_LOOP n lần.\n⚠ ToolClick chưa hiểu: bỏ tick 'Xuất LOOP dạng lệnh LOOP/END_LOOP' để Coord tự trải ra.",
     "END_LOOP": "END_LOOP — Kết thúc khối LOOP.",

@@ -539,7 +539,15 @@ def gray_small(img, k=0.25):
     return np.asarray(g, dtype=np.int16)
 
 
-def match_template(screen_pil, tpl_path, tpl_scale=1.0):
+def _edge_img(bgr):
+    """Ảnh màu → ảnh đường viền đã làm mềm: bỏ qua màu / độ sáng, chỉ so hình dạng (EDGE)."""
+    g = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY) if bgr.ndim == 3 else bgr
+    e = cv2.Canny(cv2.GaussianBlur(g, (3, 3), 0), 50, 150)
+    e = cv2.dilate(e, np.ones((3, 3), np.uint8), iterations=1)
+    return cv2.GaussianBlur(e, (5, 5), 0)
+
+
+def match_template(screen_pil, tpl_path, tpl_scale=1.0, edge=False):
     """Trả về (score, (x, y, w, h)) của vị trí khớp nhất, hoặc None.
     tpl_scale: thu/phóng ảnh mẫu khi máy khác độ phân giải với máy cắt mẫu."""
     if not CV2_AVAILABLE or screen_pil is None or not tpl_path or not os.path.isfile(tpl_path):
@@ -552,6 +560,8 @@ def match_template(screen_pil, tpl_path, tpl_scale=1.0):
         scr = cv2.cvtColor(np.array(screen_pil.convert("RGB")), cv2.COLOR_RGB2BGR)
         if tpl is None or tpl.shape[0] > scr.shape[0] or tpl.shape[1] > scr.shape[1]:
             return None
+        if edge:
+            scr, tpl = _edge_img(scr), _edge_img(tpl)
         res = None
         mp = mask_path(tpl_path)
         if os.path.isfile(mp):                          # có mặt nạ → bỏ qua phần hình động khi so
@@ -561,7 +571,8 @@ def match_template(screen_pil, tpl_path, tpl_scale=1.0):
                 m = np.where(m > 127, 255, 0).astype(np.uint8)
                 if (m > 0).mean() >= 0.15:
                     try:
-                        res = cv2.matchTemplate(scr, tpl, cv2.TM_CCOEFF_NORMED, mask=cv2.merge([m, m, m]))
+                        res = cv2.matchTemplate(scr, tpl, cv2.TM_CCOEFF_NORMED,
+                                                mask=cv2.merge([m, m, m]) if tpl.ndim == 3 else m)
                         res = np.nan_to_num(res, nan=0.0, posinf=0.0, neginf=0.0)
                         res = np.clip(res, -1.0, 1.0)
                     except Exception:
@@ -686,7 +697,8 @@ def color_match(rgb, hex_color, tol):
 # Mô hình script: đọc / xuất (dùng chung cho mọi chức năng mở file)
 # =====================================================================
 AT_TYPES = ("tap_if", "wait_tap_if", "if_img_at")      # ảnh + toạ độ (toolclick v2.5+)
-COORD_TYPES = ("tap", "swipe", "long_press", "tap_random", "pixel_if", "tap_color", "wait_still", "tap_motion") + AT_TYPES
+COORD_TYPES = ("tap", "swipe", "long_press", "tap_random", "pixel_if", "tap_color", "wait_still", "tap_motion",
+               "tap_colors", "if_colors", "screen_def", "pinch") + AT_TYPES
 PATH_KEYS = ("path", "then", "else", "success", "fail")
 IMAGE_TYPES = ("find_tap", "wait_tap", "watch_tap", "if_img", "find_include") + AT_TYPES
 META_PREFIX = "#@acts "
@@ -745,6 +757,192 @@ def expand_loops(actions):
             out.append(a)
             i += 1
     return out
+
+
+# =====================================================================
+# Lệnh mới (dùng chung Coord + ToolClick): nhiều điểm màu · dấu hiệu màn hình · app · 2 ngón (PINCH)
+# =====================================================================
+PT_RE = re.compile(r"^(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?),#?([0-9A-Fa-f]{6})$")
+APP_OPS = ("APP_START", "APP_STOP", "APP_RESTART", "ENSURE_APP", "OPEN_URL")
+PKG_RE = re.compile(r"^[A-Za-z][\w]*(\.[A-Za-z_][\w]*)+$")
+
+
+def split_pts(tokens):
+    """['100,200,FF0000', 'FB', ...] → ([[100, 200, 'FF0000']], ['FB', ...])."""
+    pts, rest = [], []
+    for tk_ in tokens:
+        m = PT_RE.match(str(tk_))
+        if m:
+            pts.append([int(float(m.group(1))), int(float(m.group(2))), m.group(3).upper()])
+        else:
+            rest.append(tk_)
+    return pts, rest
+
+
+def screen_name(s):
+    """Tên màn hình: chỉ chữ, số, _ và - (không dấu cách, để script không bị tách sai)."""
+    return re.sub(r"[^\w\-]+", "_", str(s or "").strip()).strip("_") or "man_hinh"
+
+
+def sh_quote(s):
+    return "'" + str(s).replace("'", "'\\''") + "'"
+
+
+def app_shell(op, arg):
+    """Lệnh shell Android cho APP_* / OPEN_URL."""
+    op = op.upper()
+    if op == "APP_STOP":
+        return f"am force-stop {arg}"
+    if op == "OPEN_URL":
+        return "am start -a android.intent.action.VIEW -d " + sh_quote(arg)
+    return f"monkey -p {arg} -c android.intent.category.LAUNCHER 1"     # mở app không cần biết tên Activity
+
+
+def foreground_pkg(run):
+    """Gói (package) của app đang ở trên cùng màn hình. run(['shell', ...]) → chuỗi kết quả."""
+    out = run(["shell", "dumpsys activity activities | grep -E 'mResumedActivity|topResumedActivity'"]) or ""
+    m = re.search(r"\s([A-Za-z][\w.]*)/", out)
+    if not m:
+        out = run(["shell", "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp'"]) or ""
+        m = re.search(r"\s([A-Za-z][\w.]*)/", out)
+    return m.group(1) if m else ""
+
+
+_TOUCH_INFO = {}
+
+
+def touch_info(serial, run):
+    """Màn cảm ứng của máy (getevent -pl): đường dẫn /dev/input/eventX + giá trị toạ độ tối đa."""
+    if serial in _TOUCH_INFO:
+        return _TOUCH_INFO[serial]
+    out = run(["shell", "getevent", "-pl"]) or ""
+    info = None
+    for blk in re.split(r"\n(?=add device)", out):
+        if "ABS_MT_POSITION_X" not in blk:
+            continue
+        m = re.search(r"add device \d+:\s*(\S+)", blk)
+        mx = re.search(r"ABS_MT_POSITION_X\s*:[^\n]*?max\s+(\d+)", blk)
+        my = re.search(r"ABS_MT_POSITION_Y\s*:[^\n]*?max\s+(\d+)", blk)
+        if m and mx and my:
+            info = {"dev": m.group(1), "maxx": int(mx.group(1)), "maxy": int(my.group(1)),
+                    "major": "ABS_MT_TOUCH_MAJOR" in blk, "pressure": "ABS_MT_PRESSURE" in blk,
+                    "tool": "BTN_TOOL_FINGER" in blk, "btn": "BTN_TOUCH" in blk}
+            break
+    if info:
+        _TOUCH_INFO[serial] = info
+    return info
+
+
+def pinch_frames(cx, cy, d1, d2, angle, n):
+    """Vị trí 2 ngón qua n bước: khoảng cách 2 ngón đổi dần từ d1 → d2, đối xứng quanh (cx, cy)."""
+    import math
+    rad = math.radians(angle)
+    ux, uy = math.cos(rad), math.sin(rad)
+    out = []
+    for k in range(n + 1):
+        h = (d1 + (d2 - d1) * k / float(n)) / 2.0
+        out.append(((cx - ux * h, cy - uy * h), (cx + ux * h, cy + uy * h)))
+    return out
+
+
+def _disp_to_raw(x, y, info, nat, rot):
+    """Toạ độ màn hình (đang xoay rot) → toạ độ thô của màn cảm ứng (luôn theo chiều dọc gốc)."""
+    nw, nh = nat
+    if rot == 1:
+        ux, uy = nw - 1 - y, x
+    elif rot == 2:
+        ux, uy = nw - 1 - x, nh - 1 - y
+    elif rot == 3:
+        ux, uy = y, nh - 1 - x
+    else:
+        ux, uy = x, y
+    ux, uy = max(0.0, min(nw - 1.0, ux)), max(0.0, min(nh - 1.0, uy))
+    rx = int(round(ux * (info["maxx"] + 1) / float(nw)))
+    ry = int(round(uy * (info["maxy"] + 1) / float(nh)))
+    return min(rx, info["maxx"]), min(ry, info["maxy"])
+
+
+def pinch_sendevent(info, frames, nat, rot):
+    """Chuỗi lệnh sendevent (multi-touch kiểu B) cho 2 ngón chạy theo frames — gửi 1 lần adb shell."""
+    dev = info["dev"]
+    cmds = []
+
+    def ev(t, c, v):
+        cmds.append(f"sendevent {dev} {t} {c} {v}")
+    for i, p in enumerate(frames[0]):
+        x, y = _disp_to_raw(p[0], p[1], info, nat, rot)
+        ev(3, 47, i)                 # ABS_MT_SLOT
+        ev(3, 57, 900 + i)           # ABS_MT_TRACKING_ID
+        if info.get("major"):
+            ev(3, 48, 6)             # ABS_MT_TOUCH_MAJOR
+        if info.get("pressure"):
+            ev(3, 58, 40)            # ABS_MT_PRESSURE
+        ev(3, 53, x)                 # ABS_MT_POSITION_X
+        ev(3, 54, y)                 # ABS_MT_POSITION_Y
+    if info.get("btn"):
+        ev(1, 330, 1)                # BTN_TOUCH
+    if info.get("tool"):
+        ev(1, 325, 1)                # BTN_TOOL_FINGER
+    ev(0, 0, 0)
+    for fr in frames[1:]:
+        for i, p in enumerate(fr):
+            x, y = _disp_to_raw(p[0], p[1], info, nat, rot)
+            ev(3, 47, i)
+            ev(3, 53, x)
+            ev(3, 54, y)
+        ev(0, 0, 0)
+    for i in range(len(frames[0])):
+        ev(3, 47, i)
+        ev(3, 57, -1)                # nhấc ngón
+    if info.get("btn"):
+        ev(1, 330, 0)
+    if info.get("tool"):
+        ev(1, 325, 0)
+    ev(0, 0, 0)
+    return ";".join(cmds)
+
+
+def do_pinch(serial, run, link, sl, cx, cy, d1, d2, ms=500, angle=0):
+    """Chạm 2 ngón (phóng to / thu nhỏ). Ưu tiên scrcpy (nếu bản scrcpy_link nhận số ngón), không thì sendevent.
+    → (True/False, 'scrcpy' | 'sendevent' | lý do lỗi)."""
+    n = max(6, min(30, int(ms) // 30))
+    frames = pinch_frames(float(cx), float(cy), float(d1), float(d2), float(angle), n)
+    if link is not None and sl is not None:
+        try:
+            import inspect
+            ps = list(inspect.signature(link.touch).parameters)
+        except Exception:
+            ps = []
+        kw = next((p for p in ps if p in ("pointer_id", "pointerId", "pid", "pointer", "finger", "pointer_index")), None)
+        if kw:
+            try:
+                for i, p in enumerate(frames[0]):
+                    link.touch(sl.ACTION_DOWN, p[0], p[1], **{kw: i})
+                for fr in frames[1:]:
+                    time.sleep(ms / 1000.0 / n)
+                    for i, p in enumerate(fr):
+                        link.touch(sl.ACTION_MOVE, p[0], p[1], **{kw: i})
+                for i, p in enumerate(frames[-1]):
+                    link.touch(sl.ACTION_UP, p[0], p[1], **{kw: i})
+                return True, "scrcpy"
+            except Exception:
+                pass
+    info = touch_info(serial, run)
+    if not info:
+        return False, "không tìm thấy màn cảm ứng (getevent -pl không có ABS_MT_POSITION_X)"
+    sz = run(["shell", "wm", "size"]) or ""
+    m = re.search(r"Override size:\s*(\d+)x(\d+)", sz) or re.search(r"(\d+)x(\d+)", sz)
+    if not m:
+        return False, "không đọc được wm size"
+    nat = (int(m.group(1)), int(m.group(2)))
+    ro = run(["shell", "dumpsys input | grep -m1 SurfaceOrientation"]) or ""
+    mr = re.search(r"SurfaceOrientation:\s*(\d)", ro)
+    rot = int(mr.group(1)) if mr else 0
+    out = run(["shell", pinch_sendevent(info, frames, nat, rot)]) or ""
+    low = out.lower()
+    if "denied" in low or "not found" in low or "could not" in low or "error" in low:
+        return False, "sendevent bị chặn: " + out.strip()[:80]
+    return True, "sendevent"
 
 
 def parse_line(line):
@@ -860,6 +1058,8 @@ def parse_line(line):
                     a["off"] = [int(float(ox)), int(float(oy))]
                 elif tk_.upper() == "STILL":                # chờ vùng quanh nút đứng yên rồi mới tìm
                     a["still"] = True
+                elif tk_.upper() == "EDGE":                 # so theo đường viền (nút đổi màu / nhấp nháy)
+                    a["edge"] = True
                 elif tk_.upper().startswith("LEAD="):       # vật đang chạy → bấm đón đầu
                     a["lead"] = int(float(tk_[5:]))
                 elif tk_.upper().startswith("COL="):        # hoặc đúng màu tại điểm chạm cũng bấm
@@ -882,6 +1082,63 @@ def parse_line(line):
                 a["then"] = files[0] if files else ""
                 a["else"] = files[1] if len(files) > 1 else ""
             return a
+        if op in ("TAP_COLORS", "WAIT_TAP_COLORS") and n >= 5:
+            a = {"type": "tap_colors", "x": int(float(parts[1])), "y": int(float(parts[2])),
+                 "tol": int(float(parts[3])), "timeout": 0.0, "fallback": False, "fail": ""}
+            rest0 = parts[4:]
+            if op == "WAIT_TAP_COLORS" and rest0 and not PT_RE.match(rest0[0]):
+                a["timeout"] = float(rest0[0])
+                rest0 = rest0[1:]
+            pts, rest_ = split_pts(rest0)
+            if not pts:
+                raise ValueError("thiếu điểm màu")
+            a["points"] = pts
+            for tk_ in rest_:
+                if tk_.upper() == "FB":
+                    a["fallback"] = True
+                elif tk_.lower().endswith(".txt"):
+                    a["fail"] = tk_
+            return a
+        if op == "IF_COLORS" and n >= 4:
+            pts, rest_ = split_pts(parts[2:])
+            if not pts:
+                raise ValueError("thiếu điểm màu")
+            files = [q for q in rest_ if q == "-" or q.lower().endswith(".txt")]
+            return {"type": "if_colors", "tol": int(float(parts[1])), "points": pts,
+                    "then": files[0] if files and files[0] != "-" else "",
+                    "else": files[1] if len(files) > 1 and files[1] != "-" else ""}
+        if op == "SCREEN_DEF" and n >= 4:
+            if parts[2].upper() == "IMG" and n >= 8:
+                return {"type": "screen_def", "name": parts[1], "path": parts[3], "x": int(float(parts[4])),
+                        "y": int(float(parts[5])), "radius": int(float(parts[6])), "min_score": float(parts[7]),
+                        **({"edge": True} if any(q.upper() == "EDGE" for q in parts[8:]) else {})}
+            pts, _ = split_pts(parts[3:])
+            if not pts:
+                raise ValueError("thiếu điểm màu")
+            return {"type": "screen_def", "name": parts[1], "tol": int(float(parts[2])), "points": pts}
+        if op == "WAIT_SCREEN" and n >= 2:
+            return {"type": "wait_screen", "name": parts[1], "timeout": float(parts[2]) if n >= 3 else 10.0,
+                    "fail": parts[3] if n >= 4 and parts[3].lower().endswith(".txt") else ""}
+        if op == "SCREEN_SWITCH" and n >= 3:
+            a = {"type": "screen_switch", "timeout": float(parts[1]), "map": [], "else": ""}
+            for tk_ in parts[2:]:
+                k_, _, v_ = tk_.partition("=")
+                if not v_:
+                    continue
+                if k_.upper() == "ELSE":
+                    a["else"] = v_
+                else:
+                    a["map"].append([k_, v_])
+            return a
+        if op in APP_OPS and n >= 2:
+            a = {"type": "app", "op": op, "pkg": parts[1]}
+            if op in ("APP_RESTART", "ENSURE_APP"):
+                a["wait"] = float(parts[2]) if n >= 3 else 8.0
+            return a
+        if op == "PINCH" and n >= 5:
+            v = [float(q) for q in parts[1:7]]
+            return {"type": "pinch", "x": int(v[0]), "y": int(v[1]), "d1": int(v[2]), "d2": int(v[3]),
+                    "ms": int(v[4]) if len(v) > 4 else 500, "angle": int(v[5]) if len(v) > 5 else 0}
         if op == "LOOP" and n >= 2:
             return {"type": "loop", "count": int(parts[1])}
         if op in ("END_LOOP", "ENDLOOP") and n == 1:
@@ -897,6 +1154,11 @@ def parse_line(line):
 
 def resolve_paths(a, base_dir=None):
     """Tìm lại file template/script nếu đường dẫn tương đối hoặc đã bị chuyển máy."""
+    for pair in a.get("map") or []:                    # SCREEN_SWITCH: tên=script.txt
+        if isinstance(pair, list) and len(pair) == 2 and pair[1] and not os.path.isabs(pair[1]) and base_dir:
+            cand = os.path.join(base_dir, pair[1])
+            if os.path.isfile(cand):
+                pair[1] = os.path.abspath(cand)
     for k in PATH_KEYS:
         p = a.get(k)
         if not p or not isinstance(p, str):
@@ -1109,6 +1371,8 @@ def action_lines(a, ctx):
             xy += f" COL={a['color']},{int(a.get('ctol', 30))}"
         if a.get("still"):
             xy += " STILL"
+        if a.get("edge"):
+            xy += " EDGE"
         if a.get("lead") and t in ("tap_if", "wait_tap_if"):
             xy += f" LEAD={int(a['lead'])}"
         if a.get("fallback") and t in ("tap_if", "wait_tap_if"):
@@ -1155,6 +1419,53 @@ def action_lines(a, ctx):
         if to > 0 and a.get("fail"):
             line += f" {script_ref(a['fail'], ctx, True)}"
         return [line]
+    if t in ("tap_colors", "if_colors", "screen_def", "wait_screen", "screen_switch", "app", "pinch"):
+        ctx["needs"].add("TAP_COLORS / IF_COLORS / SCREEN_* / APP_* / PINCH (toolclick bản mới)")
+        ratio = (tgt[0] / float(res[0])) if (res and tgt and res[0]) else 1.0
+        pts = " ".join(f"{px},{py},{str(p[2]).upper()}" for p, (px, py) in
+                       ((p, S(p[0], p[1])) for p in a.get("points") or []))
+        if t == "tap_colors":
+            x, y = S(a["x"], a["y"])
+            to = float(a.get("timeout", 0) or 0)
+            line = (f"WAIT_TAP_COLORS {x} {y} {int(a.get('tol', 30))} {to:g} {pts}" if to > 0
+                    else f"TAP_COLORS {x} {y} {int(a.get('tol', 30))} {pts}")
+            if a.get("fallback"):
+                line += " FB"
+            if to > 0 and a.get("fail"):
+                line += f" {script_ref(a['fail'], ctx, True)}"
+            return [line]
+        if t == "if_colors":
+            line = f"IF_COLORS {int(a.get('tol', 30))} {pts} {script_ref(a.get('then'), ctx, True) or '-'}"
+            if a.get("else"):
+                line += f" {script_ref(a['else'], ctx, True)}"
+            return [line]
+        if t == "screen_def":
+            nm = screen_name(a.get("name"))
+            if a.get("path"):
+                x, y = S(a["x"], a["y"])
+                r = max(5, int(round(float(a.get("radius", 60)) * ratio)))
+                tpl = copy_template(a["path"], ctx, a.get("tpl_res") or res)
+                return [f"SCREEN_DEF {nm} IMG {tpl} {x} {y} {r} {a.get('min_score', 0.8)}"
+                        + (" EDGE" if a.get("edge") else "")]
+            return [f"SCREEN_DEF {nm} {int(a.get('tol', 30))} {pts}"]
+        if t == "wait_screen":
+            line = f"WAIT_SCREEN {screen_name(a.get('name'))} {float(a.get('timeout', 10)):g}"
+            if a.get("fail"):
+                line += f" {script_ref(a['fail'], ctx, True)}"
+            return [line]
+        if t == "screen_switch":
+            parts_ = [f"{screen_name(k)}={script_ref(v, ctx, True)}" for k, v in (a.get("map") or []) if v]
+            if a.get("else"):
+                parts_.append(f"ELSE={script_ref(a['else'], ctx, True)}")
+            return [f"SCREEN_SWITCH {float(a.get('timeout', 10)):g} " + " ".join(parts_)]
+        if t == "app":
+            op = a.get("op", "APP_START")
+            if op in ("APP_RESTART", "ENSURE_APP"):
+                return [f"{op} {a.get('pkg', '')} {float(a.get('wait', 8)):g}"]
+            return [f"{op} {a.get('pkg', '')}"]
+        x, y = S(a["x"], a["y"])                        # pinch
+        return [f"PINCH {x} {y} {int(round(a.get('d1', 200) * ratio))} {int(round(a.get('d2', 600) * ratio))} "
+                f"{int(a.get('ms', 500))} {int(a.get('angle', 0))}"]
     if t == "pixel_if":
         ctx["needs"].add("PIXEL_IF")
         x, y = S(a["x"], a["y"])
@@ -1280,6 +1591,8 @@ def describe_action(a):
             s += f" 🎨#{a['color']}±{a.get('ctol', 30)}"
         if a.get("still"):
             s += " ⏸đứng yên"
+        if a.get("edge"):
+            s += " ✏viền"
         if a.get("lead"):
             s += f" 🏃đón {a['lead']}ms"
         if a.get("fallback"):
@@ -1341,6 +1654,36 @@ def describe_action(a):
         if a.get("fail"):
             s += f" | sai màu → {b(a['fail'])}"
         return s
+    if t == "tap_colors":
+        to = float(a.get("timeout", 0) or 0)
+        s = (f"{'WAIT_TAP_COLORS' if to > 0 else 'TAP_COLORS'} {len(a.get('points') or [])} điểm màu ±{a.get('tol', 30)} "
+             f"→ bấm ({a.get('x')},{a.get('y')})" + (f" ⏱{to:g}s" if to > 0 else ""))
+        if a.get("fallback"):
+            s += " ↪sai màu vẫn bấm"
+        if a.get("fail"):
+            s += f" | sai → {b(a['fail'])}"
+        return s
+    if t == "if_colors":
+        return (f"IF_COLORS {len(a.get('points') or [])} điểm màu ±{a.get('tol', 30)} → {b(a.get('then') or '') or '-'}"
+                + (f" | ELSE → {b(a['else'])}" if a.get("else") else ""))
+    if t == "screen_def":
+        if a.get("path"):
+            return (f"SCREEN_DEF «{screen_name(a.get('name'))}» ảnh {b(a['path'])} @({a.get('x')},{a.get('y')})"
+                    + (" ✏viền" if a.get("edge") else ""))
+        return f"SCREEN_DEF «{screen_name(a.get('name'))}» {len(a.get('points') or [])} điểm màu ±{a.get('tol', 30)}"
+    if t == "wait_screen":
+        return (f"WAIT_SCREEN «{screen_name(a.get('name'))}» ⏱{float(a.get('timeout', 10)):g}s"
+                + (f" | không thấy → {b(a['fail'])}" if a.get("fail") else " | không thấy → DỪNG"))
+    if t == "screen_switch":
+        mp = ", ".join(f"{screen_name(k)}→{b(v)}" for k, v in (a.get("map") or []) if v)
+        return f"SCREEN_SWITCH ⏱{float(a.get('timeout', 10)):g}s {mp}" + (f" | ELSE → {b(a['else'])}" if a.get("else") else "")
+    if t == "app":
+        op = a.get("op", "APP_START")
+        return f"{op} {a.get('pkg', '')}" + (f" (chờ {float(a.get('wait', 8)):g}s)" if op in ("APP_RESTART", "ENSURE_APP") else "")
+    if t == "pinch":
+        d1, d2 = a.get("d1", 200), a.get("d2", 600)
+        return (f"PINCH ({a.get('x')},{a.get('y')}) {d1}→{d2}px {a.get('ms', 500)}ms "
+                + ("phóng to" if d2 > d1 else "thu nhỏ") + (f" góc {a.get('angle')}" if a.get("angle") else ""))
     if t == "pixel_if":
         s = f"PIXEL_IF ({a.get('x')},{a.get('y')}) #{a.get('color')} ±{a.get('tol')} → {b(a.get('then', ''))}"
         return s + (f" | ELSE → {b(a['else'])}" if a.get("else") else "")
@@ -1379,6 +1722,7 @@ CMD_HELP = {
     "TAP_IF": "TAP_IF ảnh x y r điểm [XY] [OFF=dx,dy] [COL=màu,sai_số] [FB] — Chụp màn hình, tìm ảnh quanh (x, y) trong bán kính r.\n"
               "Có COL: thấy ảnh HOẶC (x, y) đúng màu là bấm. 🎭 = có mặt nạ bỏ phần động; '+N ảnh' = nhiều trạng thái.\n"
               "STILL (⏸): chờ đứng yên rồi mới tìm. LEAD=ms (🏃): vật đang chạy → bấm đón đầu.\n"
+              "EDGE (✏): so theo ĐƯỜNG VIỀN, bỏ qua màu/độ sáng → nút đổi màu, nhấp nháy, phát sáng vẫn nhận ra.\n"
               "Thấy → bấm. Không thấy → bỏ qua (có FB thì vẫn bấm theo toạ độ).\n"
               "XY = bấm đúng toạ độ ghi; OFF = ảnh lệch so với điểm bấm.",
     "WAIT_TAP_IF": "WAIT_TAP_IF ảnh x y giây r điểm [XY] [OFF] [FB] [lỗi.txt] — Chờ tối đa 'giây' cho tới khi thấy ảnh quanh (x, y) rồi bấm.\n"
@@ -1402,6 +1746,26 @@ CMD_HELP = {
                   "Dùng sau chuyển cảnh / hiệu ứng nhận thưởng thay cho SLEEP đoán mò. Hết giờ vẫn chạy tiếp.",
     "TAP_MOTION": "TAP_MOTION x y r [giây] [diện_tích] [LEAD=ms] [FB] — Bấm vào vật ĐANG CHUYỂN ĐỘNG trong vùng quanh (x, y).\n"
                   "LEAD = bấm đón đầu (vật chạy tới đâu sau LEAD ms). Không thấy gì động → bỏ qua (FB: bấm toạ độ).",
+    "TAP_COLORS": "TAP_COLORS x y sai_số x1,y1,màu x2,y2,màu ... [FB] — Kiểm tra NHIỀU điểm màu cùng lúc (1 lần chụp). Tất cả đúng → bấm (x, y).\n"
+                  "Chắc chắn hơn 1 điểm màu, nhanh hơn dò ảnh nhiều. Sai → bỏ qua (FB: vẫn bấm toạ độ).",
+    "WAIT_TAP_COLORS": "WAIT_TAP_COLORS x y sai_số giây x1,y1,màu ... [FB] [lỗi.txt] — Chờ tối đa 'giây' tới khi MỌI điểm đúng màu rồi bấm (x, y).\n"
+                       "Hết giờ: FB → bấm toạ độ; lỗi.txt → chạy file đó; không có → DỪNG script.",
+    "IF_COLORS": "IF_COLORS sai_số x1,y1,màu ... a.txt [b.txt] — Mọi điểm đúng màu → chạy a.txt, không → chạy b.txt (dấu - = không chạy gì).",
+    "SCREEN_DEF": "SCREEN_DEF tên sai_số x1,y1,màu ...  hoặc  SCREEN_DEF tên IMG ảnh x y r điểm — Khai báo DẤU HIỆU nhận ra 1 màn hình\n"
+                  "(sảnh, trong trận, nhận thưởng, popup...). Không bấm gì; dùng cho WAIT_SCREEN / SCREEN_SWITCH.\n"
+                  "Đặt ở đầu script (hoặc 1 file chung rồi INCLUDE).",
+    "WAIT_SCREEN": "WAIT_SCREEN tên giây [lỗi.txt] — Chờ tới khi máy ở đúng màn hình 'tên' (theo SCREEN_DEF).\n"
+                   "Hết giờ: có lỗi.txt → chạy file đó; không có → DỪNG script.",
+    "SCREEN_SWITCH": "SCREEN_SWITCH giây tên1=a.txt tên2=b.txt ... [ELSE=c.txt] — Nhận ra máy đang ở màn hình nào → chạy đúng script của màn đó.\n"
+                     "Không nhận ra trong 'giây' → chạy ELSE (vd KEY BACK / đóng popup) để tự phục hồi.",
+    "APP_START": "APP_START gói — Mở game / app (vd com.abc.game).",
+    "APP_STOP": "APP_STOP gói — Tắt hẳn game / app (force-stop).",
+    "APP_RESTART": "APP_RESTART gói [giây=8] — Tắt rồi mở lại game, chờ 'giây' cho game load. Dùng khi game bị treo.",
+    "ENSURE_APP": "ENSURE_APP gói [giây=8] — Game KHÔNG ở trên cùng (bị văng / sang app khác) → mở lại rồi chờ; đang mở thì bỏ qua.",
+    "OPEN_URL": "OPEN_URL link — Mở 1 đường link (web, hoặc link mở thẳng vào game nếu game hỗ trợ).",
+    "PINCH": "PINCH x y d1 d2 [ms] [góc] — Chạm 2 ngón quanh (x, y): khoảng cách 2 ngón đổi từ d1 → d2 px.\n"
+             "d2 > d1 = phóng to, d2 < d1 = thu nhỏ; góc 0 = 2 ngón nằm ngang, 90 = dọc.\n"
+             "Gửi qua scrcpy nếu bản scrcpy_link hỗ trợ 2 ngón, không thì qua sendevent của Android.",
     "PIXEL_IF": "PIXEL_IF x y màu sai_số a.txt — Điểm (x, y) đúng màu → chạy a.txt.\n⚠ ToolClick CHƯA hỗ trợ (bỏ qua).",
     "LOOP": "LOOP n — Lặp các lệnh tới END_LOOP n lần.\n⚠ ToolClick chưa hiểu: bỏ tick 'Xuất LOOP dạng lệnh LOOP/END_LOOP' để Coord tự trải ra.",
     "END_LOOP": "END_LOOP — Kết thúc khối LOOP.",
@@ -1503,6 +1867,15 @@ BTN_HELP = {
     "MÀU (pixel)": "Chế độ MÀU: click lên ảnh → lấy màu điểm đó (PIXEL_IF: đúng màu thì chạy script).\n⚠ ToolClick chưa hỗ trợ PIXEL_IF.",
     "VẬT ĐỘNG → bấm": "Chế độ VẬT ĐỘNG → bấm: click giữa vùng vật hay chạy qua → lệnh TAP_MOTION: thấy vật chuyển động trong vùng là bấm vào nó,\n"
                       "có bấm đón đầu (vật chạy tới đâu sau N ms).",
+    "🎨 Nhiều điểm màu": "Click 3–5 điểm đặc trưng lên ảnh → TAP_COLORS / WAIT_TAP_COLORS / IF_COLORS.\n"
+                        "Mọi điểm đúng màu mới bấm / rẽ nhánh: chắc hơn 1 điểm màu, nhanh hơn dò ảnh nhiều (hợp chạy 40 máy).",
+    "🖥 Dấu hiệu màn hình": "SCREEN_DEF: đặt tên 1 màn hình (sảnh, trận, popup...) + vài điểm màu nhận ra nó. Không bấm gì;\n"
+                           "dùng cho '⏳ Chờ màn hình' và '🔀 Theo màn hình'. Nên để ở đầu script.",
+    "⏳ Chờ màn hình": "WAIT_SCREEN: chờ tới khi máy ở đúng màn hình đã đặt tên (hết giờ → chạy file lỗi hoặc DỪNG).",
+    "🔀 Theo màn hình": "SCREEN_SWITCH: nhận ra máy đang ở màn hình nào → chạy đúng script của màn đó;\n"
+                       "không nhận ra → chạy ELSE (vd BACK / đóng popup) để tự phục hồi.",
+    "📱 App / Link": "Mở / tắt / mở lại game, 'bị văng thì mở lại' (ENSURE_APP), hoặc mở 1 đường link. Không cần chạm.",
+    "🤏 2 ngón (PINCH)": "Chạm 2 ngón để phóng to / thu nhỏ (bản đồ...). Có nút '▶ Thử ngay trên máy'.",
     "⏸ Chờ đứng yên": "Thêm WAIT_STILL: chờ màn hình hết chuyển động (chuyển cảnh, hiệu ứng) rồi mới chạy tiếp — thay SLEEP đoán mò.",
     "MÀU → bấm": "Chế độ MÀU → bấm: click vào giữa nút → lệnh chờ điểm đó đúng màu rồi mới bấm (TAP_COLOR / WAIT_TAP_COLOR).\n"
                  "Nhanh, không cần ảnh mẫu, ít bị ảnh động xung quanh làm sai.",
@@ -1779,6 +2152,8 @@ class CompareWindow(tk.Toplevel):
 
 
 class RecorderApp(tk.Tk):
+    _pick_cb = None          # đang chọn điểm cho hộp thoại (nhiều điểm màu / tâm PINCH): hàm nhận (x, y)
+
     def __init__(self):
         super().__init__()
         self.title(f"ADB Coordinate Recorder {APP_VERSION} - Tìm tọa độ cho toolclick")
@@ -2034,6 +2409,13 @@ class RecorderApp(tk.Tk):
         ttk.Button(test, text="Xoá màu", command=self.clear_run_marks).pack(side="left", padx=2, pady=2)
         ttk.Button(test, text="👁 So máy khác", command=self.open_compare).pack(side="left", padx=6, pady=2)
 
+        adv = ttk.LabelFrame(row3, text="Nâng cao")
+        adv.pack(side="left", padx=4, pady=2)
+        for text, cmd in (("🎨 Nhiều điểm màu", self.add_colors_cmd), ("🖥 Dấu hiệu màn hình", self.add_screen_def),
+                          ("⏳ Chờ màn hình", self.add_wait_screen), ("🔀 Theo màn hình", self.add_screen_switch),
+                          ("📱 App / Link", self.add_app_cmd), ("🤏 2 ngón (PINCH)", self.add_pinch)):
+            ttk.Button(adv, text=text, command=cmd).pack(side="left", padx=2, pady=2)
+
         hist = ttk.LabelFrame(row3, text="Lịch sử")
         hist.pack(side="left", padx=4, pady=2)
         ttk.Button(hist, text="↶ Hoàn tác", command=self.undo).pack(side="left", padx=2, pady=2)
@@ -2203,6 +2585,10 @@ class RecorderApp(tk.Tk):
                                   command=self.toggle_still_selected)
         self.ctx_menu.add_command(label="🏃 Vật đang chạy → bấm đón đầu: BẬT / TẮT (các dòng đang chọn)",
                                   command=self.toggle_lead_selected)
+        self.ctx_menu.add_command(label="✏ So theo đường viền (nút đổi màu / nhấp nháy / phát sáng): BẬT / TẮT",
+                                  command=self.toggle_edge_selected)
+        self.ctx_menu.add_command(label="🖥 Dùng ảnh của lệnh này làm dấu hiệu màn hình (SCREEN_DEF)",
+                                  command=self.screen_def_from_image)
         self.ctx_menu.add_command(label="🔍 Thử template", command=self.test_template)
         self.ctx_menu.add_command(label="🔍 Thử template trên TẤT CẢ máy", command=self.test_template_all)
         self.ctx_menu.add_separator()
@@ -2609,6 +2995,8 @@ class RecorderApp(tk.Tk):
     # Device
     # ------------------------------------------------------------------
     def cancel_mode(self):
+        self._pick_cb = None
+        self.canvas.delete("pick")
         if self.temp_line:
             self.canvas.delete(self.temp_line)
             self.temp_line = None
@@ -2909,6 +3297,38 @@ class RecorderApp(tk.Tk):
                 c.create_text(cx + rr + 3, cy - rr - 2, text=label, anchor="w", tags=("marker", "msel") if hi else "marker",
                               fill="yellow" if hi else "#9fe8ff",
                               font=("Segoe UI", 9, "bold") if hi else ("Segoe UI", 8))
+            elif t in ("tap_colors", "if_colors", "screen_def") and (a.get("points") or "x" in a):
+                tg = ("marker", "msel") if hi else "marker"
+                for p in a.get("points") or []:
+                    px_, py_ = P(a, p[0], p[1])
+                    try:
+                        fill = "#" + str(p[2])[:6]
+                        c.winfo_rgb(fill)
+                    except Exception:
+                        fill = ""
+                    c.create_rectangle(px_ - 4, py_ - 4, px_ + 4, py_ + 4, fill=fill,
+                                       outline="red" if hi else "#ff4fd8", width=w, tags=tg)
+                if "x" in a:
+                    cx, cy = P(a, a["x"], a["y"])
+                    c.create_oval(cx - r, cy - r, cx + r, cy + r, outline=col, width=w + 1, tags=tg)
+                else:
+                    cx, cy = P(a, a["points"][0][0], a["points"][0][1])
+                lbl = f"#{i + 1} " + (f"🖥{screen_name(a.get('name'))}" if t == "screen_def" else "🎨")
+                c.create_text(cx + 8, cy - 9, text=lbl, anchor="w", tags=tg, fill="yellow" if hi else "#ff9ff0",
+                              font=("Segoe UI", 9, "bold") if hi else ("Segoe UI", 8))
+            elif t == "pinch":
+                import math
+                tg = ("marker", "msel") if hi else "marker"
+                ux, uy = math.cos(math.radians(a.get("angle", 0))), math.sin(math.radians(a.get("angle", 0)))
+                for sg in (-1, 1):
+                    h1, h2 = a.get("d1", 200) / 2.0 * sg, a.get("d2", 600) / 2.0 * sg
+                    p1 = P(a, a["x"] + ux * h1, a["y"] + uy * h1)
+                    p2 = P(a, a["x"] + ux * h2, a["y"] + uy * h2)
+                    c.create_line(p1[0], p1[1], p2[0], p2[1], fill="red" if hi else "#00ff9c", width=w + 1,
+                                  arrow="last", tags=tg)
+                cx, cy = P(a, a["x"], a["y"])
+                c.create_text(cx + 6, cy - 10, text=f"#{i + 1} 🤏", anchor="w", tags=tg, fill="#ddd",
+                              font=("Segoe UI", 8))
 
     # ------------------------------------------------------------------
     # Rê chuột: tọa độ, %, màu, kính lúp
@@ -3010,6 +3430,10 @@ class RecorderApp(tk.Tk):
     # ------------------------------------------------------------------
     def on_canvas_click(self, event):
         if self.original_img is None:
+            return
+        if getattr(self, "_pick_cb", None):              # đang chọn điểm cho hộp thoại (nhiều điểm màu / tâm PINCH)
+            dx, dy = self._canvas_to_device(event.x, event.y)
+            self._pick_cb(dx, dy)
             return
         dx, dy = self._canvas_to_device(event.x, event.y)
         mode = self.mode.get()
@@ -3383,6 +3807,668 @@ class RecorderApp(tk.Tk):
             self.actions[i]["ms"] = int(self.actions[i].pop("rec_ms"))
         self._refresh_list(select=idx)
         self.info_label.config(text=f"⏱ Đã trả {len(idx)} dòng SLEEP về thời gian chờ thật lúc ghi.")
+
+    # ------------------------------------------------------------------
+    # Lệnh mới: nhiều điểm màu · dấu hiệu màn hình · app / link · 2 ngón · so viền
+    # ------------------------------------------------------------------
+    def _draw_picks(self, pts):
+        """Vẽ các điểm đang chọn (hộp thoại nhiều điểm màu) lên ảnh."""
+        c = self.canvas
+        c.delete("pick")
+        for k, p in enumerate(pts):
+            cx, cy = self._device_to_canvas(p[0], p[1])
+            try:
+                fill = "#" + str(p[2])[:6]
+                c.winfo_rgb(fill)
+            except Exception:
+                fill = ""
+            c.create_rectangle(cx - 6, cy - 6, cx + 6, cy + 6, fill=fill, outline="#ff00ff", width=2, tags="pick")
+            c.create_text(cx + 9, cy - 9, text=str(k + 1), fill="#ff00ff", anchor="w",
+                          font=("Segoe UI", 10, "bold"), tags="pick")
+
+    def _script_row(self, parent, row, label, var):
+        ttk.Label(parent, text=label).grid(row=row, column=0, sticky="w", pady=1)
+        ttk.Entry(parent, textvariable=var, width=40).grid(row=row, column=1, sticky="we", padx=4, pady=1)
+
+        def pick():
+            p = filedialog.askopenfilename(parent=parent, title=label,
+                                           filetypes=[("Script", "*.txt"), ("Tất cả", "*.*")])
+            if p:
+                var.set(p)
+        ttk.Button(parent, text="…", width=3, command=pick).grid(row=row, column=2, pady=1)
+
+    def _put_action(self, a, index, a0=None):
+        """Thêm mới (index None) hoặc thay dòng index; giữ ghi chú cũ."""
+        if index is not None and 0 <= index < len(self.actions):
+            if a0 and a0.get("note"):
+                a["note"] = a0["note"]
+            self.actions[index] = a
+            self._refresh_list(select=[index])
+            self.info_label.config(text=f"Đã sửa lệnh #{index + 1}")
+        else:
+            self._add_action(a)
+
+    def _screen_names(self):
+        out = []
+        for a in self.actions:
+            if a.get("type") == "screen_def":
+                nm = screen_name(a.get("name"))
+                if nm not in out:
+                    out.append(nm)
+        return out
+
+    def add_colors_cmd(self):
+        self._colors_dialog("colors")
+
+    def add_screen_def(self):
+        self._colors_dialog("screen")
+
+    def _colors_dialog(self, kind="colors", index=None):
+        """Hộp thoại NHIỀU ĐIỂM MÀU: click các điểm đặc trưng lên ảnh → TAP_COLORS / WAIT_TAP_COLORS / IF_COLORS,
+        hoặc dấu hiệu màn hình SCREEN_DEF (kind='screen')."""
+        if self.original_img is None:
+            messagebox.showwarning("Chưa có ảnh", "Chụp màn hình trước, rồi click các điểm đặc trưng lên ảnh.")
+            return
+        a0 = copy.deepcopy(self.actions[index]) if index is not None else {}
+        cur = (self.screen_w, self.screen_h)
+        pts = [list(scale_xy(a0.get("res"), cur, p[0], p[1])) + [str(p[2]).upper()] for p in a0.get("points", [])]
+        win = tk.Toplevel(self)
+        win.title("🖥 Dấu hiệu màn hình (SCREEN_DEF)" if kind == "screen" else "🎨 Nhiều điểm màu")
+        win.transient(self)
+        win.resizable(False, False)
+        f = ttk.Frame(win, padding=8)
+        f.pack(fill="both", expand=True)
+        r = 0
+        name_v = tk.StringVar(value=a0.get("name", "sanh" if not self._screen_names() else ""))
+        if kind == "screen":
+            ttk.Label(f, text="Tên màn hình:").grid(row=r, column=0, sticky="w")
+            ttk.Entry(f, textvariable=name_v, width=24).grid(row=r, column=1, sticky="w", padx=4)
+            r += 1
+        ttk.Label(f, foreground="gray", wraplength=470, justify="left",
+                  text="Click 3–5 điểm ĐẶC TRƯNG, KHÔNG chuyển động lên ảnh (viền nút, chữ tiêu đề, góc khung...). "
+                       "Màu được lấy từ ảnh đang hiện. Nên tránh nền trời / nhân vật / hiệu ứng.").grid(
+            row=r, column=0, columnspan=3, sticky="w", pady=(0, 4))
+        r += 1
+        lb = tk.Listbox(f, height=7, width=50, font=("Consolas", 10))
+        lb.grid(row=r, column=0, columnspan=3, sticky="we")
+        r += 1
+
+        def fill():
+            lb.delete(0, "end")
+            for k, p in enumerate(pts):
+                lb.insert("end", f"{k + 1}. ({p[0]},{p[1]})  #{p[2]}")
+            self._draw_picks(pts)
+
+        def on_pick(x, y):
+            if self.original_img is None:
+                return
+            rgb = avg_color(self.original_img, x, y)
+            pts.append([int(x), int(y), "%02X%02X%02X" % tuple(rgb[:3])])
+            fill()
+
+        bf = ttk.Frame(f)
+        bf.grid(row=r, column=0, columnspan=3, sticky="w", pady=3)
+        r += 1
+        pick_btn = ttk.Button(bf, text="➕ Chọn điểm trên ảnh")
+
+        def toggle_pick():
+            if self._pick_cb:
+                self._pick_cb = None
+                pick_btn.config(text="➕ Chọn điểm trên ảnh")
+            else:
+                self.mode.set("tap")
+                self._pick_cb = on_pick
+                pick_btn.config(text="■ Xong chọn điểm")
+                self.info_label.config(text="🎨 Click các điểm đặc trưng lên ảnh (bấm '■ Xong chọn điểm' khi đủ).")
+        pick_btn.config(command=toggle_pick)
+        pick_btn.pack(side="left", padx=2)
+
+        def delete():
+            for k in sorted(lb.curselection(), reverse=True):
+                del pts[k]
+            fill()
+        ttk.Button(bf, text="Xoá điểm", command=delete).pack(side="left", padx=2)
+
+        def recolor():
+            if self.original_img is None:
+                return
+            for p in pts:
+                p[2] = "%02X%02X%02X" % tuple(avg_color(self.original_img, p[0], p[1])[:3])
+            fill()
+        ttk.Button(bf, text="🎨 Lấy lại màu từ ảnh", command=recolor).pack(side="left", padx=2)
+
+        def test_now():
+            if not pts or self.original_img is None:
+                return
+            tol = self._int(tol_v, 30)
+            lines, ok = [], True
+            for k, p in enumerate(pts):
+                rgb = avg_color(self.original_img, p[0], p[1])
+                d = color_diff(rgb, p[2])
+                ok = ok and d <= tol
+                lines.append(f"{k + 1}. ({p[0]},{p[1]}) ảnh #{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X} / cần #{p[2]} "
+                             f"→ lệch {d} {'✅' if d <= tol else '❌'}")
+            messagebox.showinfo("Thử trên ảnh đang hiện", ("✅ KHỚP" if ok else "❌ KHÔNG khớp") + f" (sai số ±{tol})\n\n"
+                                + "\n".join(lines), parent=win)
+        ttk.Button(bf, text="🔍 Thử trên ảnh đang hiện", command=test_now).pack(side="left", padx=2)
+
+        tol_v = tk.StringVar(value=str(a0.get("tol", 30)))
+        ttk.Label(f, text="Sai số màu (±):").grid(row=r, column=0, sticky="w")
+        ttk.Entry(f, textvariable=tol_v, width=6).grid(row=r, column=1, sticky="w", padx=4)
+        r += 1
+        mode_v = tk.StringVar(value="wait")
+        xy_v = tk.StringVar()
+        to_v = tk.StringVar(value=f"{float(a0.get('timeout', 10) or 10):g}")
+        fb_v = tk.BooleanVar(value=bool(a0.get("fallback")))
+        fail_v = tk.StringVar(value=a0.get("fail", ""))
+        then_v = tk.StringVar(value=a0.get("then", ""))
+        else_v = tk.StringVar(value=a0.get("else", ""))
+        if kind == "colors":
+            t0 = a0.get("type")
+            if t0 == "if_colors":
+                mode_v.set("if")
+            elif t0 == "tap_colors":
+                mode_v.set("wait" if float(a0.get("timeout", 0) or 0) > 0 else "tap")
+            if "x" in a0:
+                xy_v.set("%d %d" % scale_xy(a0.get("res"), cur, a0["x"], a0["y"]))
+            mf = ttk.LabelFrame(f, text="Làm gì")
+            mf.grid(row=r, column=0, columnspan=3, sticky="we", pady=4)
+            r += 1
+            for txt, val in (("Đúng hết thì bấm (TAP_COLORS, kiểm 1 lần)", "tap"),
+                             ("Chờ tới khi đúng hết rồi bấm (WAIT_TAP_COLORS)", "wait"),
+                             ("Rẽ nhánh: đúng → chạy a.txt, sai → b.txt (IF_COLORS)", "if")):
+                ttk.Radiobutton(mf, text=txt, variable=mode_v, value=val).pack(anchor="w")
+            ttk.Label(f, text="Điểm bấm X Y (trống = điểm 1):").grid(row=r, column=0, sticky="w")
+            ttk.Entry(f, textvariable=xy_v, width=14).grid(row=r, column=1, sticky="w", padx=4)
+            r += 1
+            ttk.Label(f, text="Chờ tối đa (giây):").grid(row=r, column=0, sticky="w")
+            ttk.Entry(f, textvariable=to_v, width=6).grid(row=r, column=1, sticky="w", padx=4)
+            r += 1
+            ttk.Checkbutton(f, text="Sai màu / hết giờ → vẫn bấm theo toạ độ (FB)", variable=fb_v).grid(
+                row=r, column=0, columnspan=3, sticky="w")
+            r += 1
+            self._script_row(f, r, "Hết giờ → chạy (tuỳ chọn):", fail_v)
+            r += 1
+            self._script_row(f, r, "IF: đúng → chạy:", then_v)
+            r += 1
+            self._script_row(f, r, "IF: sai → chạy:", else_v)
+            r += 1
+
+        def close():
+            self._pick_cb = None
+            self.canvas.delete("pick")
+            win.destroy()
+
+        def ok():
+            if not pts:
+                messagebox.showwarning("Chưa có điểm", "Click ít nhất 1 điểm (nên 3–5) lên ảnh.", parent=win)
+                return
+            tol = max(0, min(255, self._int(tol_v, 30)))
+            res = [self.screen_w, self.screen_h]
+            if kind == "screen":
+                nm = screen_name(name_v.get())
+                if index is None and nm in self._screen_names() and not messagebox.askyesno(
+                        "Trùng tên", f"Đã có màn hình «{nm}». Vẫn thêm (dấu hiệu sau sẽ thay dấu hiệu trước)?", parent=win):
+                    return
+                a = {"type": "screen_def", "name": nm, "tol": tol, "points": [list(p) for p in pts], "res": res}
+            else:
+                m = mode_v.get()
+                if m == "if":
+                    if not then_v.get().strip() and not else_v.get().strip():
+                        messagebox.showwarning("Thiếu script", "Chọn script chạy khi ĐÚNG và/hoặc khi SAI.", parent=win)
+                        return
+                    a = {"type": "if_colors", "tol": tol, "points": [list(p) for p in pts],
+                         "then": then_v.get().strip(), "else": else_v.get().strip(), "res": res}
+                else:
+                    try:
+                        v = [int(float(q)) for q in xy_v.get().split()]
+                        tx, ty = (v[0], v[1]) if len(v) >= 2 else (pts[0][0], pts[0][1])
+                    except ValueError:
+                        messagebox.showerror("Sai định dạng", "Điểm bấm: 2 số X Y, ví dụ 540 1200", parent=win)
+                        return
+                    try:
+                        to = max(0.0, float(to_v.get() or 0)) if m == "wait" else 0.0
+                    except ValueError:
+                        to = 10.0
+                    if m == "wait" and to <= 0:
+                        to = 10.0
+                    a = {"type": "tap_colors", "x": tx, "y": ty, "tol": tol, "points": [list(p) for p in pts],
+                         "timeout": to, "fallback": bool(fb_v.get()), "fail": fail_v.get().strip() if m == "wait" else "",
+                         "res": res}
+            close()
+            self._put_action(a, index, a0)
+
+        ttk.Button(f, text="✔ OK", command=ok).grid(row=r, column=1, sticky="e", pady=6)
+        ttk.Button(f, text="Huỷ", command=close).grid(row=r, column=2, pady=6)
+        win.protocol("WM_DELETE_WINDOW", close)
+        fill()
+        if not pts:
+            toggle_pick()
+
+    def add_wait_screen(self, index=None):
+        names = self._screen_names()
+        if not names:
+            messagebox.showwarning("Chưa có màn hình", "Chưa có dấu hiệu màn hình nào.\n"
+                                                      "Bấm '🖥 Dấu hiệu màn hình' để tạo trước (đặt ở đầu script).")
+            return
+        a0 = self.actions[index] if index is not None else {}
+        win = tk.Toplevel(self)
+        win.title("⏳ Chờ màn hình (WAIT_SCREEN)")
+        win.transient(self)
+        f = ttk.Frame(win, padding=8)
+        f.pack(fill="both", expand=True)
+        nm_v = tk.StringVar(value=screen_name(a0.get("name")) if a0 else names[0])
+        to_v = tk.StringVar(value=f"{float(a0.get('timeout', 15)):g}")
+        fail_v = tk.StringVar(value=a0.get("fail", ""))
+        ttk.Label(f, text="Chờ tới màn hình:").grid(row=0, column=0, sticky="w")
+        ttk.Combobox(f, textvariable=nm_v, values=names, width=22).grid(row=0, column=1, sticky="w", padx=4)
+        ttk.Label(f, text="Chờ tối đa (giây):").grid(row=1, column=0, sticky="w")
+        ttk.Entry(f, textvariable=to_v, width=6).grid(row=1, column=1, sticky="w", padx=4)
+        self._script_row(f, 2, "Hết giờ → chạy (trống = DỪNG):", fail_v)
+
+        def ok():
+            try:
+                to = max(0.5, float(to_v.get()))
+            except ValueError:
+                to = 15.0
+            win.destroy()
+            self._put_action({"type": "wait_screen", "name": screen_name(nm_v.get()), "timeout": to,
+                              "fail": fail_v.get().strip()}, index, a0)
+        ttk.Button(f, text="✔ OK", command=ok).grid(row=3, column=1, sticky="e", pady=6)
+        ttk.Button(f, text="Huỷ", command=win.destroy).grid(row=3, column=2, pady=6)
+
+    def add_screen_switch(self, index=None):
+        a0 = self.actions[index] if index is not None else {}
+        old = {screen_name(k): v for k, v in (a0.get("map") or [])}
+        names = self._screen_names()
+        for k in old:
+            if k not in names:
+                names.append(k)
+        if not names:
+            messagebox.showwarning("Chưa có màn hình", "Chưa có dấu hiệu màn hình nào.\n"
+                                                      "Bấm '🖥 Dấu hiệu màn hình' để tạo vài màn (sảnh, trận, popup...).")
+            return
+        win = tk.Toplevel(self)
+        win.title("🔀 Theo màn hình (SCREEN_SWITCH)")
+        win.transient(self)
+        f = ttk.Frame(win, padding=8)
+        f.pack(fill="both", expand=True)
+        ttk.Label(f, foreground="gray", wraplength=520, justify="left",
+                  text="Máy đang ở màn hình nào thì chạy script của màn đó (để trống = không xử lý màn đó). "
+                       "Không nhận ra màn nào → chạy ELSE (vd 1 script KEY BACK / bấm đóng popup) để tự phục hồi.").grid(
+            row=0, column=0, columnspan=3, sticky="w", pady=(0, 4))
+        vars_ = []
+        for k, nm in enumerate(names):
+            v = tk.StringVar(value=old.get(nm, ""))
+            vars_.append((nm, v))
+            self._script_row(f, k + 1, f"«{nm}» → chạy:", v)
+        else_v = tk.StringVar(value=a0.get("else", ""))
+        n = len(names) + 1
+        self._script_row(f, n, "ELSE (không nhận ra) →", else_v)
+        to_v = tk.StringVar(value=f"{float(a0.get('timeout', 10)):g}")
+        ttk.Label(f, text="Chờ nhận ra tối đa (giây):").grid(row=n + 1, column=0, sticky="w")
+        ttk.Entry(f, textvariable=to_v, width=6).grid(row=n + 1, column=1, sticky="w", padx=4)
+
+        def ok():
+            mp = [[nm, v.get().strip()] for nm, v in vars_ if v.get().strip()]
+            if not mp:
+                messagebox.showwarning("Chưa gán script", "Gán script cho ít nhất 1 màn hình.", parent=win)
+                return
+            try:
+                to = max(0.5, float(to_v.get()))
+            except ValueError:
+                to = 10.0
+            win.destroy()
+            self._put_action({"type": "screen_switch", "timeout": to, "map": mp, "else": else_v.get().strip()}, index, a0)
+        ttk.Button(f, text="✔ OK", command=ok).grid(row=n + 2, column=1, sticky="e", pady=6)
+        ttk.Button(f, text="Huỷ", command=win.destroy).grid(row=n + 2, column=2, pady=6)
+
+    def screen_def_from_image(self):
+        """Lệnh ảnh đang chọn → dấu hiệu màn hình bằng ảnh (SCREEN_DEF tên IMG ...)."""
+        idx = [i for i in self._sel_actions() if self.actions[i].get("type") in AT_TYPES and self.actions[i].get("path")]
+        if not idx:
+            self.info_label.config(text="Chọn 1 dòng TAP_IF / WAIT_TAP_IF / IF_IMG_AT có ảnh để làm dấu hiệu màn hình.")
+            return
+        a = self.actions[idx[0]]
+        nm = simpledialog.askstring("🖥 Dấu hiệu màn hình", "Tên màn hình (vd sanh, tran, nhan_thuong):", parent=self)
+        if not nm:
+            return
+        off = a.get("off") or [0, 0]
+        d = {"type": "screen_def", "name": screen_name(nm), "path": a["path"],
+             "x": a["x"] + off[0], "y": a["y"] + off[1], "radius": a.get("radius", 60),
+             "min_score": a.get("min_score", 0.8), "res": a.get("res") or [self.screen_w, self.screen_h],
+             "tpl_res": a.get("tpl_res") or a.get("res") or [self.screen_w, self.screen_h]}
+        if a.get("edge"):
+            d["edge"] = True
+        self.actions.insert(0, d)                     # dấu hiệu nên nằm ở đầu script
+        self._refresh_list(select=[0])
+        self.info_label.config(text=f"Đã thêm SCREEN_DEF «{d['name']}» (ảnh) ở ĐẦU script.")
+
+    def toggle_edge_selected(self):
+        idx = self._sel_at()
+        if not idx:
+            self.info_label.config(text="Chọn các dòng TAP_IF / WAIT_TAP_IF / IF_IMG_AT.")
+            return
+        on = not all(self.actions[i].get("edge") for i in idx)
+        for i in idx:
+            if on:
+                self.actions[i]["edge"] = True
+            else:
+                self.actions[i].pop("edge", None)
+        self._refresh_list(select=idx)
+        self.info_label.config(text=f"✏ So theo đường viền: {'BẬT' if on else 'TẮT'} cho {len(idx)} lệnh "
+                                    "(nút đổi màu / nhấp nháy / phát sáng vẫn nhận ra).")
+
+    def add_app_cmd(self, index=None):
+        a0 = self.actions[index] if index is not None else {}
+        win = tk.Toplevel(self)
+        win.title("📱 App / Link")
+        win.transient(self)
+        f = ttk.Frame(win, padding=8)
+        f.pack(fill="both", expand=True)
+        labels = {"APP_START": "Mở app (APP_START)", "APP_STOP": "Tắt hẳn app (APP_STOP)",
+                  "APP_RESTART": "Tắt rồi mở lại (APP_RESTART)", "ENSURE_APP": "Bị văng thì mở lại (ENSURE_APP)",
+                  "OPEN_URL": "Mở link (OPEN_URL)"}
+        op_v = tk.StringVar(value=labels.get(a0.get("op", "ENSURE_APP"), labels["ENSURE_APP"]))
+        arg_v = tk.StringVar(value=a0.get("pkg", load_config().get("last_pkg", "")))
+        wait_v = tk.StringVar(value=f"{float(a0.get('wait', 8)):g}")
+        ttk.Label(f, text="Làm gì:").grid(row=0, column=0, sticky="w")
+        ttk.Combobox(f, textvariable=op_v, values=list(labels.values()), state="readonly", width=34).grid(
+            row=0, column=1, columnspan=2, sticky="w", padx=4)
+        ttk.Label(f, text="Gói app / link:").grid(row=1, column=0, sticky="w")
+        ttk.Entry(f, textvariable=arg_v, width=36).grid(row=1, column=1, sticky="w", padx=4)
+
+        def grab_fg():
+            if not self.serial:
+                messagebox.showwarning("Chưa chọn máy", "Chọn máy trước.", parent=win)
+                return
+            serial = self.serial
+
+            def work():
+                pkg = foreground_pkg(lambda args: (adb(serial, *args, timeout=15).stdout or ""))
+                self.after(0, lambda: arg_v.set(pkg) if pkg else messagebox.showwarning(
+                    "Không đọc được", "Không đọc được app đang mở trên máy.", parent=win))
+            threading.Thread(target=work, daemon=True).start()
+        ttk.Button(f, text="📥 Lấy app đang mở trên máy", command=grab_fg).grid(row=1, column=2, padx=2)
+        ttk.Label(f, text="Chờ game load (giây):").grid(row=2, column=0, sticky="w")
+        ttk.Entry(f, textvariable=wait_v, width=6).grid(row=2, column=1, sticky="w", padx=4)
+        ttk.Label(f, foreground="gray", text="(chỉ dùng cho 'Tắt rồi mở lại' và 'Bị văng thì mở lại')").grid(
+            row=3, column=0, columnspan=3, sticky="w")
+
+        def ok():
+            op = next(k for k, v in labels.items() if v == op_v.get())
+            arg = arg_v.get().strip()
+            if op == "OPEN_URL":
+                if not arg or " " in arg:
+                    messagebox.showwarning("Sai link", "Nhập 1 đường link, không có dấu cách.", parent=win)
+                    return
+            elif not PKG_RE.match(arg):
+                messagebox.showwarning("Sai tên gói", "Tên gói app dạng com.abc.game\n"
+                                                      "(mở game trên máy rồi bấm '📥 Lấy app đang mở').", parent=win)
+                return
+            a = {"type": "app", "op": op, "pkg": arg}
+            if op in ("APP_RESTART", "ENSURE_APP"):
+                try:
+                    a["wait"] = max(0.0, float(wait_v.get()))
+                except ValueError:
+                    a["wait"] = 8.0
+            if op != "OPEN_URL":
+                c_ = load_config()
+                c_["last_pkg"] = arg
+                save_config(c_)
+            win.destroy()
+            self._put_action(a, index, a0)
+        ttk.Button(f, text="✔ OK", command=ok).grid(row=4, column=1, sticky="e", pady=6)
+        ttk.Button(f, text="Huỷ", command=win.destroy).grid(row=4, column=2, pady=6)
+
+    def add_pinch(self, index=None):
+        a0 = self.actions[index] if index is not None else {}
+        cur = (self.screen_w or 1080, self.screen_h or 2220)
+        if a0:
+            cx, cy = scale_xy(a0.get("res"), cur, a0["x"], a0["y"])
+        else:
+            cx, cy = cur[0] // 2, cur[1] // 2
+        win = tk.Toplevel(self)
+        win.title("🤏 Chạm 2 ngón (PINCH)")
+        win.transient(self)
+        f = ttk.Frame(win, padding=8)
+        f.pack(fill="both", expand=True)
+        xy_v = tk.StringVar(value=f"{cx} {cy}")
+        d1_v = tk.StringVar(value=str(a0.get("d1", 200)))
+        d2_v = tk.StringVar(value=str(a0.get("d2", 600)))
+        ms_v = tk.StringVar(value=str(a0.get("ms", 500)))
+        ang_v = tk.StringVar(value=str(a0.get("angle", 0)))
+        rows = (("Tâm X Y:", xy_v, 14), ("Khoảng cách 2 ngón lúc đầu (px):", d1_v, 6),
+                ("Khoảng cách 2 ngón lúc cuối (px):", d2_v, 6), ("Thời gian (ms):", ms_v, 6),
+                ("Góc (0 = ngang, 90 = dọc):", ang_v, 6))
+        for k, (lbl, var, w_) in enumerate(rows):
+            ttk.Label(f, text=lbl).grid(row=k, column=0, sticky="w")
+            ttk.Entry(f, textvariable=var, width=w_).grid(row=k, column=1, sticky="w", padx=4)
+
+        def pick_center():
+            if self.original_img is None:
+                return
+            self.mode.set("tap")
+
+            def cb(x, y):
+                xy_v.set(f"{x} {y}")
+                self._pick_cb = None
+                self._draw_picks([[x, y, "FF00FF"]])
+            self._pick_cb = cb
+            self.info_label.config(text="🤏 Click tâm phóng to / thu nhỏ lên ảnh.")
+        ttk.Button(f, text="🎯 Chọn tâm trên ảnh", command=pick_center).grid(row=0, column=2, padx=2)
+        pf = ttk.Frame(f)
+        pf.grid(row=len(rows), column=0, columnspan=3, sticky="w", pady=4)
+        ttk.Button(pf, text="🔍+ Phóng to", command=lambda: (d1_v.set("200"), d2_v.set("600"))).pack(side="left", padx=2)
+        ttk.Button(pf, text="🔍− Thu nhỏ", command=lambda: (d1_v.set("600"), d2_v.set("200"))).pack(side="left", padx=2)
+
+        def read():
+            try:
+                v = [int(float(q)) for q in xy_v.get().split()]
+                return {"type": "pinch", "x": v[0], "y": v[1], "d1": max(20, int(float(d1_v.get()))),
+                        "d2": max(20, int(float(d2_v.get()))), "ms": max(100, int(float(ms_v.get()))),
+                        "angle": int(float(ang_v.get() or 0)) % 180, "res": [self.screen_w, self.screen_h]}
+            except (ValueError, IndexError):
+                messagebox.showerror("Sai định dạng", "Tâm: 2 số X Y; các ô còn lại là số.", parent=win)
+                return None
+
+        def try_now():
+            a = read()
+            if not a or not self.serial:
+                return
+            serial = self.serial
+
+            def work():
+                ok_, how = do_pinch(serial, lambda args: (adb(serial, *args, timeout=25).stdout or ""),
+                                    scrcpy_link(serial, 0.5), globals().get("_SL") if SCRCPY_OK else None,
+                                    a["x"], a["y"], a["d1"], a["d2"], a["ms"], a["angle"])
+                self.after(0, lambda: self.info_label.config(
+                    text=f"🤏 PINCH: {'OK qua ' + how if ok_ else 'LỖI ' + how}"))
+                self.after(int(a["ms"]) + 400, lambda: self.capture_screen(silent=True))
+            threading.Thread(target=work, daemon=True).start()
+        ttk.Button(pf, text="▶ Thử ngay trên máy", command=try_now).pack(side="left", padx=8)
+
+        def close():
+            self._pick_cb = None
+            self.canvas.delete("pick")
+            win.destroy()
+
+        def ok():
+            a = read()
+            if not a:
+                return
+            close()
+            self._put_action(a, index, a0)
+        ttk.Button(f, text="✔ OK", command=ok).grid(row=len(rows) + 1, column=1, sticky="e", pady=6)
+        ttk.Button(f, text="Huỷ", command=close).grid(row=len(rows) + 1, column=2, pady=6)
+        win.protocol("WM_DELETE_WINDOW", close)
+
+    # ---------- chạy thử các lệnh mới ----------
+    def _colors_check(self, a, pts, tol, serial, screen):
+        """Mọi điểm [x, y, màu] (toạ độ script) đều đúng màu trên 1 khung hình? → (đúng?, lệch lớn nhất, điểm sai)."""
+        img = grab_screen(serial, fast=True, live=True)
+        if img is None:
+            return False, 999, "không chụp được màn hình"
+        k = img.size[0] / float(screen[0]) if screen and screen[0] else 1.0
+        worst, bad = 0, []
+        for p in pts:
+            x, y = to_device(a, p[0], p[1], screen, serial, self._calib_on)
+            rgb = avg_color(img, min(int(x * k), img.size[0] - 1), min(int(y * k), img.size[1] - 1))
+            d = color_diff(rgb, p[2])
+            worst = max(worst, d)
+            if d > tol:
+                bad.append(f"({p[0]},{p[1]}) đang #{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X} cần #{p[2]}")
+        return not bad, worst, "; ".join(bad[:3])
+
+    def _scr_defs(self):
+        d = getattr(self._tls, "screens", None)
+        if d is None:
+            d = self._tls.screens = {}
+        return d
+
+    def _find_screen_def(self, name):
+        nm = screen_name(name)
+        d = self._scr_defs().get(nm)
+        if d is None:                                   # chạy thử 1 dòng: lấy SCREEN_DEF trong script đang mở
+            for a in self.actions:
+                if a.get("type") == "screen_def" and screen_name(a.get("name")) == nm:
+                    d = a
+        return d
+
+    def _screen_is(self, d, serial, screen):
+        if d.get("path"):
+            self._tls.quiet = True
+            try:
+                hit = self._find_near(d, serial, screen, 0, frames=1)
+            finally:
+                self._tls.quiet = False
+            return bool(hit), f"điểm ảnh {getattr(self._tls, 'last_best', 0.0):.3f}"
+        ok, worst, bad = self._colors_check(d, d.get("points") or [], int(d.get("tol", 30)), serial, screen)
+        return ok, (bad or f"lệch {worst}")
+
+    def _exec_new(self, a, serial, screen, depth, sh, XY):
+        """Chạy thử TAP_COLORS / IF_COLORS / SCREEN_* / APP_* / PINCH (giống toolclick)."""
+        t = a.get("type")
+        b = os.path.basename
+
+        def run_(args):
+            return adb(serial, *args, timeout=25).stdout or ""
+        if t in ("tap_colors", "if_colors"):
+            tol, pts = int(a.get("tol", 30)), a.get("points") or []
+            if not pts:
+                return "thiếu điểm màu"
+            to = float(a.get("timeout", 0) or 0) if t == "tap_colors" else 0.0
+            end = time.time() + to
+            while True:
+                ok, worst, bad = self._colors_check(a, pts, tol, serial, screen)
+                if ok or self._test_stop.is_set() or time.time() >= end:
+                    break
+                self._sleep(0.15)
+            if t == "if_colors":
+                tgt = a.get("then") if ok else a.get("else")
+                self._log(f"IF_COLORS {'ĐÚNG' if ok else 'KHÔNG đúng'} {len(pts)} điểm" + ("" if ok else f" ({bad})")
+                          + (f" → {b(tgt)}" if tgt else ""))
+                self._run_script(tgt, serial, screen, depth)
+                return None
+            x, y = XY(a["x"], a["y"])
+            if ok:
+                self._log(f"{len(pts)} điểm đúng màu (lệch ≤ {worst}) → tap ({x},{y})")
+                sh("input", "tap", x, y)
+                return None
+            if self._test_stop.is_set():
+                return None
+            msg = f"{len(pts)} điểm chưa đúng màu ±{tol}: {bad}"
+            if a.get("fallback"):
+                sh("input", "tap", x, y)
+                return f"~{msg} → đã bấm theo toạ độ"
+            if to > 0 and a.get("fail"):
+                self._log(msg + f" → chạy {b(a['fail'])}")
+                self._run_script(a["fail"], serial, screen, depth)
+                return None
+            return (f"chờ {to:g}s — " + msg) if to > 0 else "~" + msg + " (bỏ qua)"
+        if t == "screen_def":
+            nm = screen_name(a.get("name"))
+            self._scr_defs()[nm] = a
+            self._log(f"Nhớ màn hình «{nm}»")
+            return None
+        if t == "wait_screen":
+            nm = screen_name(a.get("name"))
+            d = self._find_screen_def(nm)
+            if d is None:
+                return f"~chưa có SCREEN_DEF «{nm}» → bỏ qua"
+            to = float(a.get("timeout", 10))
+            end, note = time.time() + to, ""
+            while True:
+                ok, note = self._screen_is(d, serial, screen)
+                if ok:
+                    self._log(f"Đã ở màn hình «{nm}»")
+                    return None
+                if self._test_stop.is_set():
+                    return None
+                if time.time() >= end:
+                    break
+                self._sleep(0.2)
+            msg = f"chờ {to:g}s chưa thấy màn hình «{nm}» ({note})"
+            if a.get("fail"):
+                self._log(msg + f" → chạy {b(a['fail'])}")
+                self._run_script(a["fail"], serial, screen, depth)
+                return None
+            return msg
+        if t == "screen_switch":
+            mp = [(screen_name(k), v) for k, v in (a.get("map") or []) if v]
+            end, hit = time.time() + float(a.get("timeout", 10)), None
+            while not self._test_stop.is_set():
+                for nm, path in mp:
+                    d = self._find_screen_def(nm)
+                    if d is not None and self._screen_is(d, serial, screen)[0]:
+                        hit = (nm, path)
+                        break
+                if hit or time.time() >= end:
+                    break
+                self._sleep(0.2)
+            if hit:
+                self._log(f"Đang ở «{hit[0]}» → chạy {b(hit[1])}")
+                self._run_script(hit[1], serial, screen, depth)
+            elif self._test_stop.is_set():
+                return None
+            elif a.get("else"):
+                self._log(f"Không nhận ra màn hình nào → chạy ELSE {b(a['else'])}")
+                self._run_script(a["else"], serial, screen, depth)
+            else:
+                return "~không nhận ra màn hình nào (không có ELSE) → chạy tiếp"
+            return None
+        if t == "app":
+            op, arg = a.get("op", "APP_START"), a.get("pkg", "")
+            if op != "OPEN_URL" and not PKG_RE.match(arg):
+                return f"'{arg}' không phải tên gói app"
+            if op == "ENSURE_APP":
+                fg = foreground_pkg(run_)
+                if fg == arg:
+                    self._log(f"ENSURE_APP: {arg} đang mở → bỏ qua")
+                    return None
+                run_(["shell", app_shell("APP_START", arg)])
+                self._log(f"ENSURE_APP: đang ở '{fg or '?'}' → mở lại {arg}")
+                self._sleep(float(a.get("wait", 8)))
+            elif op == "APP_RESTART":
+                run_(["shell", app_shell("APP_STOP", arg)])
+                self._sleep(1.0)
+                run_(["shell", app_shell("APP_START", arg)])
+                self._sleep(float(a.get("wait", 8)))
+            else:
+                out = run_(["shell", app_shell(op, arg)])
+                if any(w in out.lower() for w in ("error", "no activities found", "exception")):
+                    return f"{op} lỗi: {out.strip()[:80]}"
+            return None
+        if t == "pinch":
+            x, y = XY(a["x"], a["y"])
+            res = a.get("res") or screen
+            k = screen[0] / float(res[0]) if res and res[0] and screen and screen[0] else 1.0
+            ok, how = do_pinch(serial, run_, scrcpy_link(serial, 0.5), globals().get("_SL") if SCRCPY_OK else None,
+                               x, y, float(a.get("d1", 200)) * k, float(a.get("d2", 600)) * k,
+                               int(a.get("ms", 500)), float(a.get("angle", 0)))
+            self._log(f"PINCH ({x},{y}): " + (f"OK qua {how}" if ok else f"LỖI {how}"))
+            return None if ok else f"PINCH lỗi: {how}"
+        return None
 
     def toggle_still_selected(self):
         idx = self._sel_at()
@@ -4218,13 +5304,14 @@ class RecorderApp(tk.Tk):
         if self.original_img is None:
             messagebox.showwarning("Chưa có ảnh", "Hãy chụp màn hình trước.")
             return
-        path, min_score, tres = None, 0.65, None
+        path, min_score, tres, edge = None, 0.65, None, False
         idx = self._sel_actions()
         if idx:
             a = self.actions[idx[0]]
             if a.get("type") in IMAGE_TYPES and a.get("path"):
                 path, min_score = a["path"], float(a.get("min_score", 0.65))
                 tres = a.get("tpl_res") or a.get("res")
+                edge = bool(a.get("edge"))
         if not path or not os.path.isfile(path):
             path = self._ask_image("Chọn ảnh template để thử")
             if not path:
@@ -4234,7 +5321,7 @@ class RecorderApp(tk.Tk):
         # Thử đúng tỉ lệ lúc cắt ảnh trước, rồi dò thêm vài tỉ lệ (máy đổi độ phân giải / DPI)
         best, best_k = None, k0
         for k in [k0] + [k0 * f for f in (0.75, 0.8, 0.9, 1.1, 1.25, 1.333)] + [1.0, 1440 / 1080.0, 1080 / 1440.0]:
-            r = match_template(self.original_img, path, k)
+            r = match_template(self.original_img, path, k, edge=edge)
             if r is not None and (best is None or r[0] > best[0] + 0.02):
                 best, best_k = r, k
             if best is not None and best[0] >= max(min_score, 0.9):
@@ -4244,7 +5331,7 @@ class RecorderApp(tk.Tk):
             messagebox.showerror("Lỗi", "Không đọc được template, hoặc template lớn hơn ảnh màn hình.")
             return
         score, (x, y, w, h) = r
-        r0 = match_template(self.original_img, path, k0)
+        r0 = match_template(self.original_img, path, k0, edge=edge)
         score0 = r0[0] if r0 else 0.0
         self._display_image()
         ok = score >= min_score
@@ -4645,6 +5732,7 @@ class RecorderApp(tk.Tk):
     def _test_main(self, acts, serial, screen):
         self._log("▶ Bắt đầu chạy thử...")
         self._test_err = None
+        self._tls.screens = {}
         self._tls.single = True
         try:
             self._run_actions(acts, serial, screen, 0)
@@ -4886,7 +5974,7 @@ class RecorderApp(tk.Tk):
                 else:
                     r = None
                     for q in paths:
-                        rq = match_template(crop, q, ratio)
+                        rq = match_template(crop, q, ratio, edge=bool(a.get("edge")))
                         if rq is not None and (r is None or rq[0] > r[0]):
                             r = rq
                             self._tls.last_used = os.path.basename(q)
@@ -4914,7 +6002,7 @@ class RecorderApp(tk.Tk):
         # Không thấy quanh điểm → dò cả màn hình để biết ảnh có nằm chỗ khác không
         if not reason and last_img is not None and screen and screen[0]:
             k = last_img.size[0] / float(screen[0])
-            r = match_template(last_img, path, last_img.size[0] / float(tpl_res[0]))
+            r = match_template(last_img, path, last_img.size[0] / float(tpl_res[0]), edge=bool(a.get("edge")))
             if r:
                 sc, (mx, my, mw, mh) = r
                 gx, gy = int((mx + mw / 2.0) / k), int((my + mh / 2.0) / k)
@@ -4924,8 +6012,9 @@ class RecorderApp(tk.Tk):
                               f"→ Sửa toạ độ hoặc tăng bán kính r")
                 else:
                     reason = f"cả màn hình cũng không giống (cao nhất {sc:.2f}) → màn hình chưa tới bước này hoặc ảnh mẫu cũ"
-        self._log(f"Không thấy {os.path.basename(path)} quanh ({x},{y}) — điểm cao nhất {best:.3f}"
-                  + (f" — {reason}" if reason else ""))
+        if not getattr(self._tls, "quiet", False):
+            self._log(f"Không thấy {os.path.basename(path)} quanh ({x},{y}) — điểm cao nhất {best:.3f}"
+                      + (f" — {reason}" if reason else ""))
         self._tls.last_best, self._tls.last_reason = best, reason
         return None
 
@@ -5185,6 +6274,8 @@ class RecorderApp(tk.Tk):
             ok = color_match(rgb, a.get("color", "000000"), int(a.get("tol", 20)))
             self._log(f"Màu tại ({x},{y}) = #{rgb[0]:02X}{rgb[1]:02X}{rgb[2]:02X} → {'ĐÚNG' if ok else 'KHÔNG đúng'}")
             self._run_script(a.get("then") if ok else a.get("else"), serial, screen, depth)
+        elif t in ("tap_colors", "if_colors", "screen_def", "wait_screen", "screen_switch", "app", "pinch"):
+            return self._exec_new(a, serial, screen, depth, sh, XY)
         elif t == "include":
             self._run_script(a.get("path"), serial, screen, depth)
         elif t in ("notify_after", "watch_tap"):
@@ -5552,7 +6643,7 @@ class RecorderApp(tk.Tk):
 
     def image_to_tap(self):
         """Lệnh ảnh / màu (+ toạ độ) → TAP thường đúng toạ độ đó. Không chọn dòng nào → hỏi đổi cả script."""
-        kinds = ("tap_if", "wait_tap_if", "find_tap", "wait_tap", "tap_color")
+        kinds = ("tap_if", "wait_tap_if", "find_tap", "wait_tap", "tap_color", "tap_colors")
         sel = self._sel_actions()
         pool = sel
         if not sel:
@@ -5573,8 +6664,10 @@ class RecorderApp(tk.Tk):
         added = restored = 0
         for i in sorted(idx, reverse=True):
             a = self.actions[i]
-            waited = a.get("type") in ("wait_tap_if", "wait_tap") or (a.get("type") == "tap_color" and a.get("timeout"))
-            new = {"type": "tap", "x": a["x"], "y": a["y"], "note": "từ ảnh" if a.get("type") != "tap_color" else "từ màu"}
+            waited = a.get("type") in ("wait_tap_if", "wait_tap") or \
+                (a.get("type") in ("tap_color", "tap_colors") and a.get("timeout"))
+            new = {"type": "tap", "x": a["x"], "y": a["y"],
+                   "note": "từ màu" if a.get("type") in ("tap_color", "tap_colors") else "từ ảnh"}
             if a.get("res"):
                 new["res"] = a["res"]
             self.actions[i] = new
@@ -5844,6 +6937,33 @@ class RecorderApp(tk.Tk):
             except Exception:
                 messagebox.showerror("Sai định dạng", "Ví dụ: 540 1200 FF3300 20")
                 return
+        elif t in ("tap_colors", "if_colors") or (t == "screen_def" and a.get("points")):
+            self._colors_dialog("screen" if t == "screen_def" else "colors", index=i)
+            return
+        elif t == "screen_def":
+            s_ = A.askstring("Sửa dấu hiệu màn hình (ảnh)", "Tên  bán_kính(px)  độ_giống(0.5–0.95):",
+                             initialvalue=f"{screen_name(a.get('name'))} {a.get('radius', 60)} {a.get('min_score', 0.8)}")
+            if not s_:
+                return
+            try:
+                p_ = s_.split()
+                a.update(name=screen_name(p_[0]), radius=max(5, int(float(p_[1]))),
+                         min_score=round(max(0.3, min(0.99, float(p_[2]))), 3))
+            except (ValueError, IndexError):
+                messagebox.showerror("Sai định dạng", "Ví dụ: sanh 60 0.8")
+                return
+        elif t == "wait_screen":
+            self.add_wait_screen(index=i)
+            return
+        elif t == "screen_switch":
+            self.add_screen_switch(index=i)
+            return
+        elif t == "app":
+            self.add_app_cmd(index=i)
+            return
+        elif t == "pinch":
+            self.add_pinch(index=i)
+            return
         elif t == "loop":
             n = A.askinteger("Sửa LOOP", "Số lần lặp:", initialvalue=a.get("count", 1), minvalue=1)
             if n is None:
@@ -6107,6 +7227,17 @@ class RecorderApp(tk.Tk):
                 a["x2"], a["y2"] = scale_xy(res, cur, a["x2"], a["y2"])
             elif t == "tap_random":
                 a["points"] = [list(scale_xy(res, cur, p[0], p[1])) for p in a.get("points", [])]
+            if t in ("tap_colors", "if_colors", "screen_def", "pinch"):
+                if a.get("points"):
+                    a["points"] = [list(scale_xy(res, cur, p[0], p[1])) + [p[2]] for p in a["points"]]
+                if "x" in a:
+                    a["x"], a["y"] = scale_xy(res, cur, a["x"], a["y"])
+                k_ = cur[0] / float(res[0])
+                if t == "pinch":
+                    a["d1"], a["d2"] = int(round(a.get("d1", 200) * k_)), int(round(a.get("d2", 600) * k_))
+                if t == "screen_def" and a.get("path"):
+                    a.setdefault("tpl_res", list(res))
+                    a["radius"] = max(5, int(round(float(a.get("radius", 60)) * k_)))
             a["res"] = list(cur)
             n += 1
         self._refresh_list()
@@ -6418,6 +7549,49 @@ class RecorderApp(tk.Tk):
                 add("⚠ Nên sửa", i, "WAIT_TAP chờ vô hạn: ảnh không hiện là script đứng mãi → đặt thời gian chờ")
             if t == "tap" and str(a.get("note", "")).startswith("rec"):
                 add("⚠ Nên sửa", i, "TAP mù theo toạ độ (không kèm ảnh) → lag/popup là bấm sai; nên đổi thành lệnh ảnh")
+            # lệnh mới: nhiều điểm màu / màn hình / app / 2 ngón
+            if t in ("tap_colors", "if_colors") or (t == "screen_def" and not a.get("path")):
+                if not a.get("points"):
+                    add("❌ Lỗi", i, "Chưa có điểm màu nào")
+                elif len(a["points"]) == 1:
+                    add("⚠ Nên sửa", i, "Chỉ 1 điểm màu → nên 3–5 điểm đặc trưng cho chắc")
+                elif any(out(p[0], p[1]) for p in a["points"]):
+                    add("❌ Lỗi", i, "Có điểm màu nằm NGOÀI màn hình")
+            if t == "tap_colors" and out(a.get("x", -1), a.get("y", -1)):
+                add("❌ Lỗi", i, "Điểm bấm nằm ngoài màn hình")
+            if t == "if_colors" and not a.get("then") and not a.get("else"):
+                add("❌ Lỗi", i, "IF_COLORS chưa chọn script chạy khi đúng / sai")
+            if t in ("wait_screen", "screen_switch"):
+                defined = {screen_name(q.get("name")) for q in acts[:i] if q.get("type") == "screen_def"}
+                need = [screen_name(a.get("name"))] if t == "wait_screen" else \
+                    [screen_name(k) for k, v in (a.get("map") or []) if v]
+                miss = [n_ for n_ in need if n_ not in defined]
+                if miss:
+                    later = {screen_name(q.get("name")) for q in acts[i + 1:] if q.get("type") == "screen_def"}
+                    add("❌ Lỗi" if not any(q.get("type") == "include" for q in acts[:i]) else "⚠ Nên sửa", i,
+                        f"Chưa có SCREEN_DEF {', '.join(miss)} ở TRƯỚC dòng này"
+                        + (" (đang nằm phía sau → kéo lên đầu script)" if set(miss) & later else ""))
+            if t == "screen_switch":
+                if not [v for k, v in (a.get("map") or []) if v]:
+                    add("❌ Lỗi", i, "SCREEN_SWITCH chưa gán script cho màn hình nào")
+                if not a.get("else"):
+                    add("⚠ Nên sửa", i, "SCREEN_SWITCH không có ELSE → không nhận ra màn hình thì không tự phục hồi")
+            if t == "wait_screen" and not a.get("fail"):
+                add("⚠ Nên sửa", i, "WAIT_SCREEN hết giờ sẽ DỪNG script → chọn file chạy khi lỗi nếu muốn chạy tiếp")
+            if t == "app" and a.get("op") != "OPEN_URL" and not PKG_RE.match(str(a.get("pkg", ""))):
+                add("❌ Lỗi", i, f"'{a.get('pkg', '')}' không phải tên gói app (vd com.abc.game)")
+            if t == "pinch":
+                if abs(int(a.get("d1", 0)) - int(a.get("d2", 0))) < 30:
+                    add("⚠ Nên sửa", i, "PINCH: 2 khoảng cách gần bằng nhau → gần như không phóng / thu")
+                if out(a.get("x", -1), a.get("y", -1)):
+                    add("❌ Lỗi", i, "Tâm PINCH nằm ngoài màn hình")
+            for k_ in ("then", "else", "fail"):
+                if t in ("tap_colors", "if_colors", "wait_screen", "screen_switch") and a.get(k_) \
+                        and not os.path.isfile(a[k_]):
+                    add("❌ Lỗi", i, f"Không thấy file script: {a[k_]}")
+            for k_, v_ in (a.get("map") or []) if t == "screen_switch" else []:
+                if v_ and not os.path.isfile(v_):
+                    add("❌ Lỗi", i, f"«{k_}» → không thấy file script: {v_}")
             # 3. bấm liền nhau không chờ (máy lag dễ mất cú bấm)
             if i > 0 and t in ("tap", "long_press") + AT_TYPES[:1] and acts[i - 1].get("type") in ("tap", "long_press"):
                 add("⚠ Nên sửa", i, "2 cú bấm liền nhau không có chờ → máy lag dễ mất cú bấm thứ 2")
